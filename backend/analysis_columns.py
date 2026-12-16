@@ -268,7 +268,6 @@ def _prompt_for_scored(
     )
     v3_clause = ""
     if row.get("credibility_score") is not None:
-        evidence = _clean(row.get("risk_evidence"))
         v3_clause = (
             f"Marketplace credibility engine: score "
             f"{_clean(row.get('credibility_score'))}/100, risk "
@@ -281,7 +280,8 @@ def _prompt_for_scored(
             f"{_clean(row.get('revised_investment_score'))}/100, "
             f"credibility-adjusted score {_clean(row.get('adjusted_score'))}/100; "
             f"verification status {_clean(row.get('verification_status'))}. "
-            f"Risk evidence: {evidence[:1600]}. "
+            f"See risk_evidence and suspicious/audit outputs for the detailed "
+            f"matched fields and comparable-unit records. "
             f"Default shortlist eligible: "
             f"{_clean(row.get('default_shortlist_eligible')) or 'no'}. "
         )

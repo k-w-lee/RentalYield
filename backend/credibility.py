@@ -421,7 +421,6 @@ def _robust_comparables(
         "mad_psf": round(mad_psf, 2),
         "iqr_psf": round(iqr, 2) if iqr is not None else None,
         "price_anomaly_pct": round(anomaly, 2) if anomaly is not None else None,
-        "comp_unit_ids": sorted({str(item.get("canonical_unit_id")) for item in candidates})[:50],
         "insufficient_evidence": len(candidates) < min_comps,
     })
     if len(candidates) >= min_comps and anomaly is not None:
@@ -705,6 +704,16 @@ def evaluate_listings(
             if _bedroom_area_mismatch(row, min_area_per_bed):
                 consistency = max(consistency, float(penalties_cfg.get("data_inconsistency", 0)))
                 reasons.append("bedroom_area_mismatch")
+            gross_yield = _as_float(row.get("gross_yield_pct"))
+            if (
+                gross_yield is not None
+                and gross_yield > float(cfg.get("implausible_gross_yield_pct", 15.0))
+            ):
+                consistency = max(
+                    consistency,
+                    float(penalties_cfg.get("implausible_gross_yield", 0)),
+                )
+                reasons.append("implausible_gross_yield")
             if _is_area_outlier(row, representatives):
                 consistency = max(consistency, float(penalties_cfg.get("data_inconsistency", 0)))
                 reasons.append("floor_area_outlier")

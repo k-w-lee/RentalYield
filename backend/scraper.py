@@ -39,6 +39,7 @@ from tqdm import tqdm
 import analysis_columns as analysis
 import discover_districts as dd
 import env_utils
+import excel_export
 import history as history_mod
 import loan as loan_mod
 import pg_common as pgb
@@ -65,6 +66,7 @@ BEST_PROJECTS_CSV = OUTPUT_DIR / "best_project_ranking.csv"
 SUSPICIOUS_CSV = OUTPUT_DIR / "suspicious_listings.csv"
 PROJECT_HISTORY_CSV = OUTPUT_DIR / "project_history.csv"
 VERIFICATION_AUDIT_CSV = OUTPUT_DIR / "verification_audit.csv"
+WORKBOOK_PATH = OUTPUT_DIR / "rental_yield_v3.xlsx"
 AREA_PROGRESS_CSV = OUTPUT_DIR / "area_progress.csv"
 RUN_METADATA_JSON = OUTPUT_DIR / "run_metadata.json"
 
@@ -1699,6 +1701,31 @@ def run_scraper(
     )
     audit_fields = list(v3_result["verification_audit_rows"][0].keys()) if v3_result["verification_audit_rows"] else []
     write_csv(v3_result["verification_audit_rows"], VERIFICATION_AUDIT_CSV, audit_fields)
+    project_rank_rows = [
+        {**row, "Rank": row.get("Rank") if isinstance(row.get("Rank"), int) else "—"}
+        for row in v3_result["project_rows"]
+    ]
+    wrote_workbook = excel_export.export_workbook(
+        WORKBOOK_PATH,
+        [
+            ("Best Projects", project_rank_rows, project_ranking.PROJECT_COLUMNS),
+            ("Top Shortlist", shortlist, SCORED_FIELDS),
+            ("Suspicious Listings", v3_result["suspicious_rows"], v3_pipeline.SUSPICIOUS_FIELDS),
+            ("Project History", v3_result["project_history_rows"],
+             ["Snapshot Month"] + project_ranking.PROJECT_COLUMNS),
+            ("Verification Audit", v3_result["verification_audit_rows"], audit_fields),
+        ],
+        notes=[
+            "Asking prices and rents are not achieved transaction/tenancy data.",
+            "A live listing page is not proof that the unit is genuinely available at that price.",
+            "Project ranking is provisional until at least 3 independent monthly completed snapshots exist.",
+            "Review suspicious_listings.csv and verification_audit.csv before contacting agents.",
+        ],
+    )
+    if wrote_workbook:
+        log.info("Wrote Excel workbook to %s", WORKBOOK_PATH)
+    else:
+        log.warning("openpyxl unavailable; skipped workbook export (CSV outputs are complete).")
     write_rent_listings_csv(str(RENT_CACHE_DB), ALL_RENTALS_CSV)
 
     # On rescore-only runs, recover codes already stored on sale listings.

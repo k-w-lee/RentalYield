@@ -86,6 +86,7 @@ credibility:
   iqr_multiplier: 1.5
   bait_price_min_discount_pct: 45
   starting_price_min_discount_pct: 25
+  implausible_gross_yield_pct: 15.0
   price_anomaly_bands:
     - {min_discount_pct: 45, penalty: 60}
     - {min_discount_pct: 35, penalty: 40}
@@ -99,6 +100,7 @@ credibility:
     rental_evidence_weak: 10
     duplicate_advertisement: 10
     data_inconsistency: 15
+    implausible_gross_yield: 20
     insufficient_comparables: 5
     # Group caps prevent correlated signals (e.g., an ad-like title plus ROI
     # hyperbole, or stale + weak rent evidence) being added repeatedly.
@@ -150,7 +152,10 @@ ranking:
     require_credible: true
     require_positive_net_worth: true
     require_active: true
-    max_gross_yield_pct: 0.0        # 0 disables the old blunt gross-yield cap
+    # Retain the v2.1 market-plausibility guard: genuine Klang Valley
+    # high-rise gross yields are far below this. It is a guard on rent data,
+    # not a price-anomaly exclusion. Set 0 to disable.
+    max_gross_yield_pct: 15.0
 
 # Best-project aggregation. Current-evidence qualification uses the two unit
 # minima; historical consistency requires independent monthly snapshots.
@@ -166,6 +171,8 @@ project_ranking:
   thresholds:
     min_credible_sale_units: 5
     min_rental_comparables: 5
+    min_unit_rent_confidence: medium
+    max_median_gross_yield_pct: 15.0
     min_snapshots: 3
     strong_snapshots: 6
     positive_month_weight: 0.60

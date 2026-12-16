@@ -37,6 +37,7 @@ def unit_row(idx, *, nw=100, price=600_000, agent="Agent A", project_id="selango
         "net_yield_pct": 2.0,
         "cash_on_cash_return_pct": 5.0,
         "rental_evidence_score": 8.0,
+        "rent_confidence": "high",
         "stress_resilience_score": 7.0,
         "listing_agent": agent,
         "listing_status": "active",
@@ -80,6 +81,7 @@ class ProjectRankingTests(unittest.TestCase):
             rows, CONFIG, {"Test Project": 10}, "2026-12-16",
         )
         project = projects[0]
+        self.assertEqual(project["Project Name"], "Test Project")
         self.assertEqual(project["Median Monthly Net Worth Improvement (First 5 Years)"], 100)
         self.assertEqual(project["Typical Purchase Price"], 600000)
         self.assertEqual(project["Unique Credible Sale Units"], 6)
@@ -126,6 +128,25 @@ class ProjectRankingTests(unittest.TestCase):
         )
         self.assertFalse(projects[0]["_qualified_current"])
 
+    def test_low_confidence_unit_rents_are_not_credible_project_units(self):
+        rows = project_rows()
+        rows[0]["rent_confidence"] = "low"
+        projects = project_ranking.build_current_project_metrics(
+            rows, CONFIG, {"Test Project": 10}, "2026-12-16",
+        )
+        self.assertEqual(projects[0]["Unique Credible Sale Units"], 4)
+        self.assertFalse(projects[0]["_qualified_current"])
+
+    def test_implausible_median_gross_yield_is_not_ranked(self):
+        rows = project_rows()
+        for row in rows:
+            row["gross_yield_pct"] = 30.0
+        projects = project_ranking.build_current_project_metrics(
+            rows, CONFIG, {"Test Project": 10}, "2026-12-16",
+        )
+        self.assertFalse(projects[0]["_qualified_current"])
+        self.assertEqual(projects[0]["Median Gross Yield (%)"], 30.0)
+
     def test_provisional_then_three_month_history(self):
         projects = project_ranking.build_current_project_metrics(
             project_rows(), CONFIG, {"Test Project": 10}, "2026-12-16",
@@ -157,6 +178,14 @@ class ProjectRankingTests(unittest.TestCase):
         projects = project_ranking.apply_history_to_projects(projects, prior, CONFIG, "2027-05")
         self.assertEqual(projects[0]["Historical Months Observed"], 7)
         self.assertEqual(projects[0]["Ranking Confidence"], "HISTORICAL_STRONG")
+
+    def test_project_score_uses_every_configured_component(self):
+        projects = project_ranking.build_current_project_metrics(
+            project_rows(), CONFIG, {"Test Project": 10}, "2026-12-16",
+        )
+        projects = project_ranking.apply_history_to_projects(projects, [], CONFIG, "2026-12")
+        components = projects[0]["_components"]
+        self.assertEqual(set(components), set(CONFIG["project_ranking"]["weights"]))
 
     def test_historical_consistency_formula(self):
         stable = project_ranking.historical_consistency([100, 100, 100], CONFIG)

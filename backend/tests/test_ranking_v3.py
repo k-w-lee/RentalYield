@@ -73,17 +73,17 @@ class RankingV3Tests(unittest.TestCase):
             scored_row(listing_id=3, listing_status="inactive"),
             scored_row(listing_id=4, credibility_eligible="no"),
             scored_row(listing_id=5, verification_status="AI_FLAGGED"),
-            scored_row(listing_id=6, listing_id_placeholder=None) if False else scored_row(listing_id=6),
+            scored_row(listing_id=6),
         ]
         rows[3]["shortlist_eligible"] = "yes"
         ranking_v3.apply_v3_scores(rows, CONFIG)
         for row in rows[:5]:
             self.assertEqual(row["default_shortlist_eligible"], "no", row["listing_id"])
 
-    def test_gross_yield_cap_is_disabled_but_old_eligibility_preserved(self):
+    def test_gross_yield_plausibility_cap_is_preserved(self):
         row = scored_row(gross_yield_pct=29.0, shortlist_eligible="no")
         ranking_v3.apply_v3_scores([row], CONFIG)
-        self.assertEqual(row["default_shortlist_eligible"], "yes")
+        self.assertEqual(row["default_shortlist_eligible"], "no")
         self.assertEqual(row["shortlist_eligible"], "no")
 
     def test_price_anomaly_does_not_auto_exclude(self):

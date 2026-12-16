@@ -88,10 +88,11 @@ def _mode(values: Iterable[Any]) -> Any:
 
 
 def _is_risk_high(row: Mapping[str, Any]) -> bool:
+    # "requires_manual" is also set for ordinary missing comparables; it is an
+    # uncertainty flag, not evidence of a suspicious listing.
     return (
         row.get("credibility_eligible") != "yes"
         or str(row.get("risk_level") or "").upper() in {"HIGH", "CRITICAL"}
-        or row.get("requires_manual_verification") == "yes"
     )
 
 
@@ -116,15 +117,23 @@ def _sample_units_by_agent(
     return selected
 
 
-def _unit_representatives(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+_CONFIDENCE_RANK = {"none": 0, "low": 1, "medium": 2, "high": 3}
+
+
+def _unit_representatives(
+    rows: list[dict[str, Any]], min_rent_confidence: str = "medium",
+) -> list[dict[str, Any]]:
     """One representative per canonical unit among credible, scored listings."""
     groups: dict[str, list[dict[str, Any]]] = {}
+    minimum_confidence = _CONFIDENCE_RANK.get(str(min_rent_confidence or "medium").lower(), 2)
     for row in rows:
         if row.get("credibility_eligible") != "yes":
             continue
         if _float(row.get("monthly_rent")) is None:
             continue
         if _float(row.get("net_worth_monthly")) is None:
+            continue
+        if _CONFIDENCE_RANK.get(str(row.get("rent_confidence") or "none").lower(), 0) < minimum_confidence:
             continue
         unit_id = row.get("canonical_unit_id")
         if not unit_id:
@@ -259,6 +268,7 @@ def build_current_project_metrics(
     min_units = int(thresholds.get("min_credible_sale_units", 5))
     min_rent = int(thresholds.get("min_rental_comparables", 5))
     max_per_agent = int(pr_cfg.get("max_units_per_agent", 5) or 0)
+    max_gross_yield = thresholds.get("max_median_gross_yield_pct", 15.0)
     groups: dict[str, list[dict[str, Any]]] = {}
     for row in all_rows:
         project_id = row.get("canonical_project_id")
@@ -268,12 +278,15 @@ def build_current_project_metrics(
 
     projects: list[dict[str, Any]] = []
     for project_id, ads in groups.items():
-        units = _unit_representatives(ads)
+        units = _unit_representatives(
+            ads, str(thresholds.get("min_unit_rent_confidence", "medium")),
+        )
         if not units:
             continue
         sample = _sample_units_by_agent(units, max_per_agent)
         nw_values = [float(u["net_worth_monthly"]) for u in sample if _float(u.get("net_worth_monthly")) is not None]
         nw_q25 = _quantile(nw_values, 0.25)
+        median_gross_yield = _median(u.get("gross_yield_pct") for u in sample)
         nw_positive = (
             round(sum(1 for value in nw_values if value > 0) / len(nw_values) * 100.0, 2)
             if nw_values else None
@@ -283,6 +296,14 @@ def build_current_project_metrics(
         rental_count = max(
             (int(rent_counts.get(str(a.get("project_name") or ""), 0)) for a in ads),
             default=0,
+        )
+        qualified_current = bool(
+            len(units) >= min_units and rental_count >= min_rent
+            and (
+                max_gross_yield in (None, 0, 0.0)
+                or (median_gross_yield is not None
+                    and float(median_gross_yield) <= float(max_gross_yield))
+            )
         )
         agents = {str(u.get("agent") or "Unknown") for u in units}
         suspicious = sum(1 for a in ads if _is_risk_high(a))
@@ -302,13 +323,14 @@ def build_current_project_metrics(
         project = {
             "canonical_project_id": project_id,
             "project_name": project_name,
+            "Project Name": project_name,
             "Location": _location(ads),
             "Build Year": _median(float(u["build_year"]) for u in sample if _float(u.get("build_year")) is not None),
             "Tenure": _mode(u.get("tenure") for u in sample),
             "Typical Purchase Price": _median(u.get("price") for u in sample),
             "Median PSF": _median(u.get("psf") for u in sample),
             "Median Monthly Rent": _median(u.get("monthly_rent") for u in sample),
-            "Median Gross Yield (%)": _median(u.get("gross_yield_pct") for u in sample),
+            "Median Gross Yield (%)": median_gross_yield,
             "Median Net Monthly Cash Flow": _median(u.get("net_monthly_cash_flow") for u in sample),
             "Median Net Yield (%)": _median(u.get("net_yield_pct") for u in sample),
             "Median Cash-on-Cash ROI (%)": _median(u.get("cash_on_cash_return_pct") for u in sample),
@@ -325,13 +347,12 @@ def build_current_project_metrics(
             "Suspicious Listing Rate (%)": suspicious_rate,
             "Project Credibility Score": rep_cred,
             "Project Investment Score": None,
-            "Ranking Confidence": "PROVISIONAL" if len(units) >= min_units and rental_count >= min_rent else "INSUFFICIENT_EVIDENCE",
+            "Ranking Confidence": "PROVISIONAL" if qualified_current else "INSUFFICIENT_EVIDENCE",
             "Best Credible Listing URL": best.get("url") or "",
             "Last Refreshed": snapshot_date,
             "_rental_evidence_score": rental_evidence or 0.0,
             "_stress_resilience_score": stress_resilience or 0.0,
-            "_qualified_current": len(units) >= min_units and rental_count >= min_rent,
-            "_nw_series": {snapshot_date[:7]: _median(nw_values)},
+            "_qualified_current": qualified_current,
             "_unit_ids": sorted(str(u.get("canonical_unit_id") or "") for u in units),
         }
         projects.append(project)
