@@ -225,6 +225,56 @@ class DeepSeekTests(unittest.TestCase):
         self.assertEqual(retry.calls, 3)
         self.assertEqual(result["classification"], "REAL")
 
+    def test_content_hash_cache_fallback_and_legacy_key(self):
+        from backend import history as hist
+        hist.put_ai_cache(
+            self.db, "legacy-key", listing_id=101, provider="deepseek",
+            model=self.cfg["verification"]["ai"]["model"],
+            prompt_version=self.cfg["verification"]["ai"]["prompt_version"],
+            content_hash="content-abc",
+            response={
+                "classification": "MISREPRESENTED", "confidence": 0.78,
+                "detected_red_flags": ["bait price"], "evidence": ["comparable gap"],
+                "corrected_price_if_supported": None, "source_urls": ["https://example.test"],
+                "recommended_action": "MANUAL_VERIFY",
+            },
+            source_urls=["https://example.test"],
+        )
+        class Session:
+            calls = 0
+            def post(self, *a, **k):
+                self.calls += 1
+                raise AssertionError("cache fallback should prevent a request")
+        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-key"}):
+            client = verification.DeepSeekClient(self.cfg, self.db, session=Session())
+            result = client.call(self.row, content_hash="content-abc")
+        self.assertEqual(result["classification"], "MISREPRESENTED")
+        self.assertEqual(result["_meta"].get("cache"), True)
+
+    def test_listing_id_cache_fallback_when_detail_missing(self):
+        from backend import history as hist
+        hist.put_ai_cache(
+            self.db, "no-detail-key", listing_id=101, provider="deepseek",
+            model=self.cfg["verification"]["ai"]["model"],
+            prompt_version=self.cfg["verification"]["ai"]["prompt_version"],
+            content_hash="",
+            response={
+                "classification": "UNVERIFIED", "confidence": 0.55,
+                "detected_red_flags": ["no detail"], "evidence": ["no detail page"],
+                "corrected_price_if_supported": None, "source_urls": [],
+                "recommended_action": "MANUAL_VERIFY",
+            },
+            source_urls=[],
+        )
+        class Session:
+            def post(self, *a, **k):
+                raise AssertionError("cache fallback should prevent a request")
+        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-key"}):
+            client = verification.DeepSeekClient(self.cfg, self.db, session=Session())
+            result = client.call(self.row)
+        self.assertEqual(result["classification"], "UNVERIFIED")
+        self.assertEqual(result["_meta"].get("cache"), True)
+
     def test_budget_exhaustion_degrades(self):
         class Session:
             calls = 0
@@ -268,6 +318,23 @@ class DeepSeekTests(unittest.TestCase):
         }, self.cfg)
         self.assertEqual(self.row["verification_status"], "AI_FLAGGED")
         self.assertEqual(self.row["requires_manual_verification"], "yes")
+
+    def test_flag_confidence_threshold_distinguishes_manual(self):
+        verification.apply_ai_result(self.row, {
+            "classification": "MISREPRESENTED", "confidence": 0.75,
+            "detected_red_flags": ["bait price"], "evidence": ["comparable gap"],
+            "corrected_price_if_supported": None, "source_urls": [],
+            "recommended_action": "MANUAL_VERIFY", "_meta": {"called": True},
+        }, self.cfg)
+        self.assertEqual(self.row["verification_status"], "AI_FLAGGED")
+        self.row.pop("ai_classification", None)
+        verification.apply_ai_result(self.row, {
+            "classification": "MISREPRESENTED", "confidence": 0.65,
+            "detected_red_flags": ["bait price"], "evidence": ["comparable gap"],
+            "corrected_price_if_supported": None, "source_urls": [],
+            "recommended_action": "MANUAL_VERIFY", "_meta": {"called": True},
+        }, self.cfg)
+        self.assertEqual(self.row["verification_status"], "MANUAL_REVIEW_REQUIRED")
 
 
 if __name__ == "__main__":

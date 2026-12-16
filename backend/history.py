@@ -513,6 +513,75 @@ def get_ai_cache(db_path: str, cache_key: str) -> dict[str, Any] | None:
     return response
 
 
+def get_ai_cache_by_content(
+    db_path: str, *, listing_id: Any, content_hash: str | None,
+    provider: str, model: str, prompt_version: str,
+) -> dict[str, Any] | None:
+    """Fallback cache lookup that ignores volatile prompt timestamps.
+
+    The detail-page content hash plus listing ID/model/version identifies the
+    reviewed market evidence. This keeps repeat runs from paying for the same
+    review when only run timestamps changed.
+    """
+    if not content_hash:
+        return None
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute(
+            """SELECT * FROM verification_cache
+               WHERE listing_id = ? AND content_hash = ? AND provider = ?
+                 AND model = ? AND prompt_version = ?
+               ORDER BY created_at ASC, rowid ASC LIMIT 1""",
+            (listing_id, content_hash, provider, model, prompt_version),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        row = None
+    finally:
+        conn.close()
+    if not row:
+        return None
+    response = json.loads(row["response_json"]) if row["response_json"] else None
+    if not response:
+        return None
+    response["_cache"] = {
+        "created_at": row["created_at"], "provider": row["provider"],
+        "model": row["model"], "used_count": row["used_count"],
+    }
+    return response
+
+
+def get_ai_cache_by_listing(
+    db_path: str, *, listing_id: Any, provider: str, model: str,
+    prompt_version: str,
+) -> dict[str, Any] | None:
+    """Fallback for candidates without a fetched detail-page content hash."""
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute(
+            """SELECT * FROM verification_cache
+               WHERE listing_id = ? AND provider = ? AND model = ?
+                 AND prompt_version = ?
+               ORDER BY created_at ASC, rowid ASC LIMIT 1""",
+            (listing_id, provider, model, prompt_version),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        row = None
+    finally:
+        conn.close()
+    if not row:
+        return None
+    response = json.loads(row["response_json"]) if row["response_json"] else None
+    if not response:
+        return None
+    response["_cache"] = {
+        "created_at": row["created_at"], "provider": row["provider"],
+        "model": row["model"], "used_count": row["used_count"],
+    }
+    return response
+
+
 def put_ai_cache(
     db_path: str, cache_key: str, *, listing_id: Any, provider: str,
     model: str, prompt_version: str, content_hash: str,
@@ -583,6 +652,8 @@ __all__ = [
     "cached_detail",
     "upsert_detail",
     "get_ai_cache",
+    "get_ai_cache_by_content",
+    "get_ai_cache_by_listing",
     "put_ai_cache",
     "cache_web_search",
 ]

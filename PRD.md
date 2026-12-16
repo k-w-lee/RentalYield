@@ -316,10 +316,10 @@ once in project evidence. Project identity preserves phase, tower, block and
 geographic suffixes; no historical alias is stripped.
 
 **Rent/yield plausibility.** Gross yields above the configured 15% market guard
-are flagged `implausible_gross_yield` and remain outside the default shortlist.
-This is a rental-data plausibility guard, separate from the below-market price
-anomaly rules. Project aggregation also excludes a project from ranking if its
-median gross yield exceeds the same guard.
+are flagged `implausible_gross_yield` and remain outside the default individual
+shortlist. This is a rental-data plausibility guard, separate from the
+below-market price anomaly rules. Project ranking reports median yields and
+credibility rather than silently applying the individual shortlist guard.
 
 ### 6.2 Credibility-adjusted investment ranking
 
@@ -361,7 +361,9 @@ details, amenities/facilities, agent/license/verification, price type and
 status. Detail pages are cached with a TTL.
 
 Stage 3 runs only when an API key is configured, for ambiguous, financially
-attractive candidates not deterministically resolved. DeepSeek receives the
+attractive candidates not deterministically resolved. The number reviewed per
+run is capped by `max_candidates_per_run` and the API-call budget; cached
+reviews are reused without spending another call. DeepSeek receives the
 actual listing content, structured risk evidence and comparable prices. It is
 not assumed to browse. Optional Brave Search results are supplied only when a
 separate search key/provider is enabled. The required JSON response contains:
@@ -376,7 +378,9 @@ deterministic/live-page-only results. An active URL is not proof of genuine
 availability or price. AI "REAL" requires supporting evidence and sources;
 unresolved or low-confidence results require manual review. No API key is
 hardcoded; `.env` is ignored by Git and `DEEPSEEK_API_KEY` should be supplied
-locally.
+locally. On TLS-intercepting corporate networks use `REQUESTS_CA_BUNDLE` or
+the optional `verification.ai.ca_bundle` path; TLS verification must not be
+disabled.
 
 ### 6.4 Historical snapshots and Best Projects
 
@@ -384,7 +388,9 @@ locally.
 `snapshot_date`, listing ID, canonical project/unit IDs, price, estimated rent,
 financial metrics, credibility, adjusted score, status and agent identifier.
 Older runs are never deleted when a listing disappears; verification and AI
-caches are also persisted. Historical aggregation selects the latest
+caches are also persisted. AI cache lookup uses the detail-page content hash
+and falls back to the listing ID when no detail page exists, so repeat runs do
+not pay for the same review. Historical aggregation selects the latest
 **completed** run per calendar month, so repeated runs on the same date/week do
 not create extra history.
 
@@ -398,13 +404,19 @@ Project score weights: median five-year net worth 30%, median net cash flow
 20%, historical performance consistency 15%, listing credibility 10%, median
 net yield 10%, rental market evidence 10%, stress resilience 5%.
 
-Initial evidence thresholds: 5 distinct credible sale units, 5 credible rental
-comparables, and 3 independent monthly snapshots for historical consistency.
-Six or more months is the stronger historical-confidence band. Projects that
+Initial evidence thresholds: 5 distinct credible sale units and 5 credible
+rental comparables; 3 independent monthly snapshots for historical consistency,
+with 6 or more months as the stronger historical-confidence band. Projects that
 meet current-evidence thresholds but have fewer than three months receive a
-provisional current-snapshot ranking. Projects below current-evidence
-thresholds remain visible with rank "—" and `INSUFFICIENT_EVIDENCE`, not as
-historically proven. The current repository has only one completed monthly
+provisional current-snapshot ranking. Projects below those evidence thresholds
+remain visible with rank "—" and `INSUFFICIENT_EVIDENCE`, not as historically
+proven. Negative-median and high-yield projects remain in the ranking so the
+required positive-net-worth-rate, 25th-percentile and suspicious-rate columns
+are visible; the "exclude negative net worth" rule is specifically for the
+individual default wealth-building shortlist. Optional stricter guards
+(`min_unit_rent_confidence`, `max_median_gross_yield_pct`,
+`require_positive_median_net_worth`) exist but default to the explicit
+thresholds above. The current repository has only one completed monthly
 snapshot, so all current ranks are explicitly provisional.
 
 `Historical Consistency Score` combines the proportion of positive monthly

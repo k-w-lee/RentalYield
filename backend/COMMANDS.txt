@@ -7,6 +7,7 @@
     python3 -m venv .venv
     source .venv/bin/activate
     pip install -r requirements.txt
+    cp .env.example .env     # optional: DEEPSEEK_API_KEY / BRAVE_SEARCH_API_KEY
     cd backend
 
   MAIN COMMANDS (from backend/)
@@ -29,8 +30,8 @@
     # Recompute everything from the existing DBs, no network
     python scraper.py --rescore-only
 
-    # Recompute and live-check shortlist candidates (only live, unchanged
-    # listings enter top_shortlist.csv; HTTP 200 redirect pages are rejected)
+    # Recompute, inspect promising/suspicious detail pages, and optionally ask
+    # DeepSeek about ambiguous, attractive candidates (requires API key)
     python scraper.py --rescore-only --verify-shortlist
 
     # Test with a few sale areas
@@ -51,7 +52,8 @@
     --skip-sale       Skip sale scrape; refresh/score rents from existing data
     --refresh-rent    Ignore rent-cache TTL and re-search all projects
     --rescore-only    No network; recalculate outputs from existing DBs
-    --verify-shortlist Live-check top candidates via listing pages
+    --verify-shortlist Fetch budgeted detail pages even during --rescore-only;
+                       run selective DeepSeek review when a key is configured
     --proxy URL       HTTP/HTTPS proxy
     --verbose / -v    Debug logging
     --help            Full help
@@ -66,14 +68,20 @@
     Phase A: Discovery        20 generic pages at the configured delay
     Phase B: Sale scrape      Can be hours with a polite 2-second delay
     Phase C: Rent refresh     One direct keyword page per project by default
-    Phase D: Scoring          SQLite reads + calculations
-    Phase E: Outputs          CSVs + run_metadata.json
+    Phase D: Scoring          SQLite reads + calculations + deterministic risk
+    Phase E: Verification     Budgeted detail pages + optional DeepSeek review
+    Phase F: Outputs          CSVs + monthly snapshots + workbook + metadata
 
   OUTPUT FILES (output/)
   ──────────────────────
-    all_sales_listings.csv       Scored rows + prompt + 5-year net worth
+    all_sales_listings.csv       Scored rows + risk + v3 scores + prompt + 5-year net worth
     unscored_sales_listings.csv  Missing rent / marketing title + flags
-    top_shortlist.csv            Top live-verified rows (default 20) + prompt + net worth
+    top_shortlist.csv            Top credible, live-active units by adjusted score
+    best_project_ranking.csv     Project medians + historical-consistency ranking
+    suspicious_listings.csv      Risk penalties + supporting evidence
+    project_history.csv          One latest completed snapshot per month
+    verification_audit.csv       Deterministic, detail and AI verification audit
+    rental_yield_v3.xlsx         Optional Excel workbook (Best Projects sheet)
     all_rentals_listings.csv     Clean rent-listing trace
     area_progress.csv            154 state-qualified areas + progress
     run_metadata.json            Data ages, assumptions, source links
@@ -82,6 +90,7 @@
   ─────────────────────────────────
     scrape_state.db      Resume state + sale listings
     rent_cache.db        Clean rent listings, caches, search status
+    market_history.db    Append-only listing/project snapshots + verification caches
     rent_cache.v1-backup-*.db   Automatic backup of the legacy dirty cache
 
   THE CACHE REFRESHES
@@ -93,13 +102,32 @@
     Old rent cache v1 files are backed up and replaced with the validated v2
     schema; do not copy the old medians back in.
 
-  SCORING WEIGHTS
-  ───────────────
-    Must be present, non-negative and sum to 1.0. Invalid config fails fast.
+  SCORING
+  ───────
+    Legacy total_score: 7 components and weights preserved for comparison.
+    v3 revised score: 5-year net worth 30%, net cash flow 20%, net yield 15%,
+    cash-on-cash 10%, rental evidence 10%, stress 10%, connectivity/age 5%.
+    adjusted_score = revised_investment_score × credibility_score / 100.
+    All weights must be present, non-negative and sum to 1.0.
+
+  CREDIBILITY / VERIFICATION
+  ──────────────────────────
+    Deterministic checks run for every listing. Hard flags exclude confirmed
+    auction/room/bait/invalid/inactive/materially misrepresented rows from the
+    default shortlist. Price anomalies are penalised, not auto-excluded.
+    Stage 2 fetches up to verification.detail.max_promising / max_suspicious
+    detail pages. Stage 3 calls DeepSeek only for ambiguous attractive rows,
+    within configurable budget and with cache/retry/fallback. No key: deterministic.
+    Individual default shortlist: 5+ comparable units, medium+ rent confidence,
+    positive 5-year net worth, active listing, 15% gross-yield cap.
+    Project ranking: 5 credible sale units + 5 rental comps; negative-median
+    projects remain visible with positive-rate/25th-percentile columns.
 
   MARKET CALIBRATION
   ──────────────────
-    See ../docs/MARKET_DATA_2026-12.md and config.yaml "market" block.
+    See ../docs/MARKET_DATA_2026-12.md, PRD.md and config.yaml "market" block.
+    Current history has only one monthly snapshot, so project ranks are
+    provisional until at least three independent completed months exist.
 
   VERIFYING DATA
   ──────────────

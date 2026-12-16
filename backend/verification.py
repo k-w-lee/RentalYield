@@ -325,6 +325,12 @@ class DeepSeekClient:
         self.base_url = str(ai_cfg.get("base_url", "https://api.deepseek.com")).rstrip("/")
         self.model = str(ai_cfg.get("model", "deepseek-chat"))
         self.timeout = int(ai_cfg.get("timeout_seconds", 60))
+        # Corporate TLS-interception proxies often expose a CA bundle that is
+        # trusted by the OS but absent from requests' certifi bundle.
+        self.ca_bundle = (
+            ai_cfg.get("ca_bundle") or os.getenv("REQUESTS_CA_BUNDLE")
+            or os.getenv("SSL_CERT_FILE") or None
+        )
         self.max_retries = int(ai_cfg.get("max_retries", 2))
         self.max_tokens = int(ai_cfg.get("max_tokens", 1000))
         self.temperature = float(ai_cfg.get("temperature", 0))
@@ -367,6 +373,12 @@ class DeepSeekClient:
                 risk_evidence = json.loads(risk_evidence)
             except Exception:
                 risk_evidence = {"raw": risk_evidence[:4000]}
+        if isinstance(risk_evidence, dict):
+            # checked_at changes each run and must not invalidate AI caching.
+            risk_evidence = {
+                key: value for key, value in risk_evidence.items()
+                if key != "checked_at"
+            }
         payload = {
             "listing": {
                 "listing_id": row.get("listing_id"),
@@ -473,12 +485,24 @@ class DeepSeekClient:
         prompt = self.build_prompt(row, detail, web_results=web_results)
         hash_material = "|".join(str(x) for x in (
             self.model, self.prompt_version, content_hash or "",
-            hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+            row.get("listing_id"),
             json.dumps(web_results or [], sort_keys=True, default=str),
         ))
         cache_key = hashlib.sha256(hash_material.encode("utf-8")).hexdigest()
         if self.history_db:
             cached = history_mod.get_ai_cache(self.history_db, cache_key)
+            if not cached:
+                cached = history_mod.get_ai_cache_by_content(
+                    self.history_db, listing_id=row.get("listing_id"),
+                    content_hash=content_hash, provider="deepseek",
+                    model=self.model, prompt_version=self.prompt_version,
+                )
+            if not cached and not content_hash:
+                cached = history_mod.get_ai_cache_by_listing(
+                    self.history_db, listing_id=row.get("listing_id"),
+                    provider="deepseek", model=self.model,
+                    prompt_version=self.prompt_version,
+                )
             if cached:
                 cached["_meta"] = {"called": False, "cache": True, **cached.get("_cache", {})}
                 return cached
@@ -493,12 +517,14 @@ class DeepSeekClient:
                         "recommended_action": "MANUAL_VERIFY",
                         "_meta": {"called": False, "budget_exhausted": True}}
             try:
+                request_kwargs = {"verify": self.ca_bundle} if self.ca_bundle else {}
                 response = self.session.post(
                     self._endpoint(),
                     headers={
                         "Authorization": f"Bearer {self.api_key}",
                         "Content-Type": "application/json",
                     },
+                    **request_kwargs,
                     json={
                         "model": self.model,
                         "messages": [
@@ -565,7 +591,7 @@ def fetch_details(
     refresh = bool(detail_cfg.get("refresh_cache", False))
     by_id = {str(row.get("listing_id")): row for row in rows}
     found: dict[str, dict[str, Any]] = {}
-    for listing_id in listing_ids:
+    for index, listing_id in enumerate(listing_ids, 1):
         key = str(listing_id)
         row = by_id.get(key)
         if not row:
@@ -581,6 +607,8 @@ def fetch_details(
         if detail.get("status") != "fetch_failed":
             history_mod.upsert_detail(history_db, detail)
         found[key] = detail
+        if index % 25 == 0:
+            log.info("Stage 2 detail progress: %s/%s fetched", index, len(listing_ids))
         if delay:
             time.sleep(delay)
     return found
@@ -639,7 +667,7 @@ def apply_ai_result(row: dict[str, Any], result: Mapping[str, Any], config: Mapp
     """Merge an AI response into a row without treating AI as ground truth."""
     cfg = config.get("verification", {}).get("ai", {})
     meta = result.get("_meta") or {}
-    row["ai_called"] = "yes" if meta.get("called") else "no"
+    row["ai_called"] = "yes" if (meta.get("called") or meta.get("cache")) else "no"
     row["ai_cache_hit"] = "yes" if meta.get("cache") else "no"
     row["ai_model"] = meta.get("model") or cfg.get("model", "")
     row["ai_classification"] = result.get("classification") or ""
@@ -655,6 +683,7 @@ def apply_ai_result(row: dict[str, Any], result: Mapping[str, Any], config: Mapp
     classification = str(result.get("classification") or "").upper()
     confidence = float(result.get("confidence") or 0)
     min_confidence = float(cfg.get("classification_real_min_confidence", 0.8))
+    flag_confidence = float(cfg.get("classification_flag_min_confidence", 0.70))
     row["verification_source"] = "deepseek+deterministic"
     if classification == "REAL":
         if confidence >= min_confidence and result.get("source_urls") and result.get("evidence"):
@@ -665,7 +694,7 @@ def apply_ai_result(row: dict[str, Any], result: Mapping[str, Any], config: Mapp
     elif classification in {"UNVERIFIED", "INSUFFICIENT_DATA"}:
         row["verification_status"] = "MANUAL_REVIEW_REQUIRED"
         row["requires_manual_verification"] = "yes"
-    elif confidence >= min_confidence and result.get("evidence"):
+    elif confidence >= flag_confidence and result.get("evidence"):
         row["verification_status"] = "AI_FLAGGED"
         row["requires_manual_verification"] = "yes"
     else:

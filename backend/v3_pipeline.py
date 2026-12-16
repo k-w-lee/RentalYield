@@ -318,7 +318,17 @@ def process_v3(
         # Stage 3: DeepSeek only for ambiguous, financially attractive candidates.
         ai_client = verification.DeepSeekClient(config, history_db)
         if ai_client.available:
-            ai_candidates = verification.select_ai_candidates(scored, config)
+            ai_candidates = verification.select_ai_candidates(
+                scored, config,
+                max_candidates=int(
+                    config.get("verification", {}).get("ai", {}).get(
+                        "max_candidates_per_run",
+                        config.get("verification", {}).get("ai", {}).get(
+                            "max_calls_per_run", 20,
+                        ),
+                    )
+                ),
+            )
             web = verification.WebSearchClient(config, history_db)
             ai_details = _merge_ai_detail_cache(
                 all_rows, ai_candidates, details, history_db, config,

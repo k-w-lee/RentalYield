@@ -128,24 +128,29 @@ class ProjectRankingTests(unittest.TestCase):
         )
         self.assertFalse(projects[0]["_qualified_current"])
 
-    def test_low_confidence_unit_rents_are_not_credible_project_units(self):
-        rows = project_rows()
-        rows[0]["rent_confidence"] = "low"
+    def test_negative_net_worth_is_visible_for_positive_rate_analysis(self):
+        rows = project_rows(nw=-100)
         projects = project_ranking.build_current_project_metrics(
             rows, CONFIG, {"Test Project": 10}, "2026-12-16",
         )
-        self.assertEqual(projects[0]["Unique Credible Sale Units"], 4)
-        self.assertFalse(projects[0]["_qualified_current"])
+        self.assertTrue(projects[0]["_qualified_current"])
+        projects = project_ranking.apply_history_to_projects(projects, [], CONFIG, "2026-12")
+        ranked = project_ranking.rank_project_rows(projects)
+        self.assertEqual(ranked[0]["Rank"], 1)
+        self.assertEqual(ranked[0]["Positive Net Worth Improvement Rate (%)"], 0.0)
+        self.assertEqual(ranked[0]["Ranking Confidence"], "PROVISIONAL")
 
-    def test_implausible_median_gross_yield_is_not_ranked(self):
+    def test_low_unit_rent_confidence_is_reflected_in_rental_evidence(self):
         rows = project_rows()
         for row in rows:
-            row["gross_yield_pct"] = 30.0
+            row["rent_confidence"] = "low"
+            row["rental_evidence_score"] = 3.0
         projects = project_ranking.build_current_project_metrics(
             rows, CONFIG, {"Test Project": 10}, "2026-12-16",
         )
-        self.assertFalse(projects[0]["_qualified_current"])
-        self.assertEqual(projects[0]["Median Gross Yield (%)"], 30.0)
+        self.assertTrue(projects[0]["_qualified_current"])
+        self.assertEqual(projects[0]["Unique Credible Sale Units"], 5)
+        self.assertLess(projects[0]["_rental_evidence_score"], 8.0)
 
     def test_provisional_then_three_month_history(self):
         projects = project_ranking.build_current_project_metrics(

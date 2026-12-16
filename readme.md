@@ -4,9 +4,18 @@ A data-driven shortlisting tool for residential property investors in Kuala Lump
 
 This is a **screening tool**, not a valuation or financial-advice tool. Asking rents and asking prices are not the same as signed tenancies and transacted values. Always verify a shortlisted unit against the actual SPA, maintenance statements, tenancy agreement and a site visit.
 
-> **December 2026 data note.** The checked-in sale snapshot is from 18–19 May 2026; rents were refreshed directly from PropertyGuru on 16 December 2026 for all projects that could be matched. A live verification pass then checked the top-ranked candidates: **223 were checked, 197 were already redirected/removed, 6 had a changed price and 20 live, unchanged-price listings were retained**. Only 47 of 154 state-qualified area entries had sale data in the inherited snapshot, so this shortlist is a live-checked subset of the old universe, not a complete current market census. Each row carries `sale_scraped_at`, `rent_scraped_at`, `listing_status` and `listing_verified_at`; `run_metadata.json` reports this and the sale snapshot age. Run a full scrape before making an offer.
+> **v3.0 data note (16 December 2026).** The checked-in sale snapshot is still from 18–19 May 2026; rents were refreshed directly from PropertyGuru on 16 December 2026. The v3 run scored **17,443** of 19,260 deduplicated sale rows (1,817 unscored), inspected **379** promising/suspicious detail pages (**44 active**, 335 already redirected/removed), and sent **20** ambiguous candidates to DeepSeek. DeepSeek flagged the old #1, Star Residences Two (RM450k), as materially misrepresented; it is now excluded from the default shortlist. **15** live-active, credible, positive-net-worth candidates passed the v3 default filters. Only 47 of 154 state-qualified area entries had sale data in the inherited snapshot, so this is a verified subset of an old universe, not a current market census. The history database has only one completed month; **all project ranks are provisional**. Run a full sale scrape before acting. Full evidence and before/after changes: [docs/V3_RANKING_CHANGES_2026-12.md](docs/V3_RANKING_CHANGES_2026-12.md).
 
 ## Latest changes (December 2026)
+
+### v3.0 upgrade — credibility, selective verification and project history
+
+- Added a deterministic English/Malay/Chinese credibility and fraud-risk engine with comparable-price median/MAD/IQR statistics, price-anomaly bands, auction/room/bait/clickbait detection, inactive/invalid checks and evidence fields.
+- Added Stage-2 listing detail inspection and selective Stage-3 DeepSeek JSON review. Verified detail pages, AI budgets/retries/content-hash plus listing-ID caching, no-key fallback, TLS CA support and no browser assumption are in `backend/verification.py`.
+- Preserved the legacy `total_score`; added v3 `revised_investment_score`, `adjusted_score = revised × credibility/100`, positive-net-worth default filtering and 5-year net-worth weight (30%).
+- Added append-only monthly snapshots, canonical project/unit IDs, unit-token dedup, project history and `best_project_ranking.csv`.
+- Added `suspicious_listings.csv`, `verification_audit.csv`, `project_history.csv`, `best_project_ranking.csv` and optional `rental_yield_v3.xlsx` with a **Best Projects** sheet.
+- Added stronger tests: 161 unit tests currently cover credibility false positives, auction/room/bait parsing, multilingual terms, price-anomaly bands, conservative unit IDs, history dedup, AI fallback/caching/retries, project aggregation and historical consistency.
 
 See [docs/MARKET_DATA_2026-12.md](docs/MARKET_DATA_2026-12.md) for evidence, commands and sources.
 
@@ -34,7 +43,7 @@ See [docs/MARKET_DATA_2026-12.md](docs/MARKET_DATA_2026-12.md) for evidence, com
 - The price comparison excludes the subject listing and uses same-project/same-bedroom comparables. The old version compared the listing with a median that included itself.
 - Weights must now be present and sum to 1.0. Missing build year is neutral rather than the worst possible building.
 - Scoring thresholds are calibrated to 2026 market evidence: high-rise gross yields around 3–5%, net yields often compressing to 1.5–3% after costs.
-- Rent-psf fallback is disabled for 4BR+ units, gross yields above 15% are flagged for manual verification and kept out of the default shortlist, and `--verify-shortlist` checks candidate URLs against current PropertyGuru listing pages. In the December pass, 197 of 223 checked top candidates were already redirecting to project pages and 6 had repriced; live verification prevents publishing those dead links.
+- Rent-psf fallback is disabled for 4BR+ units and gross yields above 15% are flagged and kept out of the default individual shortlist. In the v3 pass, 379 candidate detail pages were checked: 44 were active and 335 had already redirected/been removed. DeepSeek additionally flagged the old #1 Star Residences Two as materially misrepresented.
 
 ## Quick start
 
@@ -42,10 +51,11 @@ See [docs/MARKET_DATA_2026-12.md](docs/MARKET_DATA_2026-12.md) for evidence, com
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+cp .env.example .env          # optional: add DEEPSEEK_API_KEY / BRAVE_SEARCH_API_KEY
 
 cd backend
-python scraper.py --dry-run     # discover codes and preview, no scraping
-python scraper.py --verify-shortlist   # full scrape + rent refresh + score + live check
+python scraper.py --dry-run             # discover codes and preview, no scraping
+python scraper.py                       # full scrape + rent + v3 verification stages
 ```
 
 The full run can take a long time because it crawls every page with a polite delay. Test first:
@@ -63,8 +73,8 @@ python scraper.py --skip-sale --refresh-rent
 # Recompute all metrics/CSVs from the existing databases, no network
 python scraper.py --rescore-only
 
-# Recompute and live-check candidates; only active, unchanged-price listings
-# are retained in top_shortlist.csv
+# Recompute, inspect cached/selected detail pages and run selective DeepSeek
+# review when DEEPSEEK_API_KEY is available (no network if everything is cached)
 python scraper.py --rescore-only --verify-shortlist
 
 # Resume/pick up incomplete areas without restarting completed ones
@@ -81,7 +91,7 @@ cd ..
 python -m unittest discover -s backend/tests -v
 ```
 
-Run commands from the project root or from `backend/`; the scripts resolve the project root from their own file location.
+Run commands from the project root or from `backend/`; the scripts resolve the project root from their own file location. A full run automatically performs the budgeted detail/AI stages; `--rescore-only` stays offline unless `--verify-shortlist` is explicitly added. API keys are read from environment variables (a local ignored `.env` is loaded by the CLI). DeepSeek is never assumed to browse; a separate Brave key/provider is required for web search.
 
 ## Pipeline
 
@@ -114,7 +124,11 @@ Run commands from the project root or from `backend/`; the scripts resolve the p
                           ▼
         all_sales_listings.csv     (scored, including low-confidence rents)
         unscored_sales_listings.csv (no clean rent / marketing-title cards)
-        top_shortlist.csv          (live-verified active, top N)
+        top_shortlist.csv          (v3 credible, active, positive-NW, top N)
+        best_project_ranking.csv   (project medians + provisional history)
+        suspicious_listings.csv    (risk penalties + evidence)
+        project_history.csv        (monthly snapshots)
+        verification_audit.csv     (deterministic + detail + AI)
         all_rentals_listings.csv   (raw clean rent listings for traceback)
         area_progress.csv          (154 state-qualified areas, codes, counts)
         run_metadata.json          (data dates, assumptions, warnings)
@@ -131,27 +145,30 @@ Run commands from the project root or from `backend/`; the scripts resolve the p
 ## Current snapshot (16 December 2026)
 
 - 26,900 sale rows in the database → 19,260 after deduplication → **17,443 scored**, 1,817 unscored. Most unscored rows are "no comparable project rent" (1,593), marketing-title cards (216) or missing price/area (8).
-- **12,944 clean rent listings across 958 projects**; 15,201 listings passed the confidence and gross-yield filters before live verification.
-- Top-candidate live verification: **223 checked, 197 inactive, 6 repriced, 20 active at the same price**. Only the 20 active listings are in `top_shortlist.csv`.
-- Sale snapshot: 210 days old and only 47/154 state-qualified area entries covered. This is the one big remaining limitation of the current run.
-- The two analysis columns were added to this existing snapshot without re-scraping sale or rent data. Invalid inputs are flagged rather than filled.
+- **12,944 clean rent listings across 958 projects**; 15,201 listings passed the legacy confidence/gross-yield filters.
+- Deterministic credibility: 18,910 listings have no hard fraud/auction/room/invalid flag; 16,736 are `LOW`, 1,411 `MEDIUM`, 722 `HIGH`, 391 `CRITICAL`.
+- Stage-2 detail verification: **379** promising/suspicious pages inspected → **44 active**, **335 redirected/removed**, 0 fetch failures. Stage-3 reviewed 20 ambiguous candidates (cached after the first paid pass); **1 was AI-flagged** as `MISREPRESENTED`.
+- The AI-flagged listing was the old #1, **Star Residences Two at RM450,000** (ROI/guaranteed-occupancy/cashback claims and a 40%+ comparable-price gap). It remains in `all_sales_listings.csv` and `verification_audit.csv` for audit but is excluded from the default shortlist.
+- **15** live-active, credible, positive-net-worth listings passed all v3 default filters. The 20-slot cap is intentionally not filled with failed candidates.
+- Sale snapshot: 210 days old and only 47/154 state-qualified area entries covered. Project history has only one completed month, so all 637 project ranks are **provisional**.
+- The score compares listings mostly within the old 47-area sale universe; it cannot see current listings in the other 107 area entries or new launches. Verify agent reputation, tenancy, maintenance, valuation and transaction evidence before acting.
 
-Top 10 of 20 live-verified active listings (asking prices, current asking-rent medians, 5% rent haircut):
+Top 10 of 15 v3 default candidates (asking prices, current asking-rent medians, 5% rent haircut, estimated five-year monthly net worth):
 
-| # | Project | Price | Est. rent | Net cash flow | Net yield | 5-yr net worth / mo |
-|---:|---|---:|---:|---:|---:|---:|
-| 1 | Star Residences Two | RM450,000 | RM4,750 | +RM1,887 | 9.88% | +RM906 |
-| 2 | Pavilion Ceylon Hill | RM800,000 | RM6,888 | +RM2,188 | 8.13% | +RM913 |
-| 3 | Sunway Flora Residences | RM600,000 | RM4,180 | +RM559 | 5.97% | -RM436 |
-| 4 | The Face Suites (Platinum Suites) | RM550,000 | RM4,322 | +RM1,054 | 7.15% | +RM250 |
-| 5 | The Face Suites (Platinum Suites) | RM500,000 | RM4,322 | +RM1,214 | 7.76% | +RM322 |
-| 6 | Paisley @ Tropicana Metropark | RM600,000 | RM4,750 | +RM1,178 | 7.20% | +RM204 |
-| 7 | Idaman Residence | RM1,000,000 | RM6,175 | +RM620 | 5.59% | -RM558 |
-| 8 | The Face Suites (Platinum Suites) | RM588,000 | RM4,322 | +RM898 | 6.68% | +RM125 |
-| 9 | Sky Condominium (Skyz Residences) | RM400,000 | RM3,159 | +RM634 | 6.75% | -RM113 |
-| 10 | Paisley @ Tropicana Metropark | RM600,000 | RM4,750 | +RM1,143 | 7.13% | +RM197 |
+| # | Project | Price | Est. rent | Net cash flow | Net yield | 5-yr net worth / mo | Cred. | Adj. |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | Picasso Residence | RM775,000 | RM6,650 | +RM2,129 | 8.14% | +RM873 | 95 | 94.1 |
+| 2 | The Tropika | RM500,000 | RM5,699 | +RM2,490 | 10.82% | +RM1,360 | 95 | 94.1 |
+| 3 | Pavilion Ceylon Hill | RM800,000 | RM6,888 | +RM2,188 | 8.13% | +RM913 | 95 | 93.3 |
+| 4 | Megah Rise | RM600,000 | RM7,125 | +RM3,122 | 11.09% | +RM1,526 | 95 | 93.2 |
+| 5 | Isola | RM810,000 | RM7,600 | +RM2,756 | 8.93% | +RM1,311 | 95 | 92.7 |
+| 6 | Nadayu28 | RM900,000 | RM10,047 | +RM4,576 | 10.95% | +RM2,636 | 95 | 91.8 |
+| 7 | One Cochrane Residence | RM450,000 | RM3,800 | +RM1,091 | 7.76% | +RM371 | 95 | 86.5 |
+| 8 | The Tropika | RM630,000 | RM5,699 | +RM1,718 | 8.12% | +RM436 | 90 | 85.7 |
+| 9 | Sunway Geo Residence | RM350,000 | RM3,219 | +RM987 | 8.23% | +RM344 | 95 | 83.2 |
+| 10 | Idaman Residence | RM860,000 | RM6,175 | +RM1,352 | 6.73% | +RM258 | 95 | 79.3 |
 
-These are high-yield candidates, not confirmed bargains. The scores compare listings mostly within the old 47-area sale universe; they cannot see current listings in the other 107 area entries or new launches. Verify agent reputation, tenancy, maintenance, valuation and transaction evidence before making an offer.
+The Best Projects sheet currently ranks 637 projects with at least 5 credible sale units and 5 rental comparables; every project also lacks the required three months of history. The top-ranked Sunway Geo Residence has a 50% suspicious-listing rate and Project Credibility 70, and TRX Residences shows an implausible 85.5% median gross yield. Treat the current project ranking as a diagnostic/provisional preview, not a proven list. The individual default shortlist is the more defensible output. The complete transition analysis is in [docs/V3_RANKING_CHANGES_2026-12.md](docs/V3_RANKING_CHANGES_2026-12.md).
 
 ## Financial definitions
 
@@ -247,7 +264,19 @@ Each component is normalised 0–10; final score = weighted sum. Weights live in
 
 `rental demand` is only a liquidity proxy based on retrieved active rental listings; it is not occupancy. A large rental pool can also signal oversupply. With the default one-page direct project search, at most 20 matching listings are retrieved, so 20 is the saturation point for full credit. "Building quality" is really a building-age proxy until management/condition data is available.
 
-Only `top_shortlist.csv` applies the minimum rent-confidence filter (default: medium, so one-comparable estimates are excluded). It also excludes listings whose gross yield exceeds the 15% plausibility cap (flagged in `data_notes` for manual checking). `all_sales_listings.csv` keeps low-confidence and high-yield outliers with their flags so they remain auditable.
+The legacy `total_score` above is preserved for comparison. The v3 ranking uses:
+
+| Component | Weight |
+|---|---:|
+| Five-year average monthly net-worth improvement | 30% |
+| Net monthly cash flow | 20% |
+| Net rental yield | 15% |
+| Cash-on-cash return | 10% |
+| Rental market evidence (depth + confidence) | 10% |
+| Interest-rate stress resilience | 10% |
+| Connectivity + building-age proxy | 5% |
+
+`adjusted_score = revised_investment_score × credibility_score / 100`. The old below-market price reward is gone. Default `top_shortlist.csv` eligibility requires no hard credibility flag, rent confidence at least medium, positive five-year net worth, an active listing after detail verification, no AI rejection and gross yield at or below the 15% plausibility cap. Negative-NW rows and low-confidence/high-yield outliers stay in `all_sales_listings.csv` for audit. Project ranking uses the explicitly required five-sale-unit/five-rental thresholds and reports positive-rate, 25th-percentile and suspicious-rate columns rather than hiding negative-median projects.
 
 ## Outputs
 
@@ -255,14 +284,19 @@ Only `top_shortlist.csv` applies the minimum rent-confidence filter (default: me
 |---|---|
 | `output/all_sales_listings.csv` | Scored sale listings with conservative rent, full cost/yield/cash-flow/stress metrics, scoring components, data-confidence notes, the ChatGPT verification prompt and five-year net-worth column |
 | `output/unscored_sales_listings.csv` | Listings without a clean comparable rent and marketing-title cards, with the reason, a verification prompt and an explicit `MISSING` net-worth flag |
-| `output/top_shortlist.csv` | Top live-verified active listings (default 20) by weighted score when `--verify-shortlist` is used, with both new columns |
+| `output/top_shortlist.csv` | Top credible, live-active, positive-net-worth listings sorted by v3 adjusted score (15 qualified in the current snapshot) |
+| `output/best_project_ranking.csv` | Project medians and historical-consistency ranking; current run is provisional |
+| `output/suspicious_listings.csv` | Suspicious rows, risk penalties and supporting evidence |
+| `output/project_history.csv` | Monthly project performance (one latest completed run per month) |
+| `output/verification_audit.csv` | Deterministic, detail-page and AI verification results |
+| `output/rental_yield_v3.xlsx` | Optional workbook with a **Best Projects** sheet plus shortlist/suspicious/history/audit sheets |
 | `output/all_rentals_listings.csv` | Clean rent-listing trace, including project, rent, bedrooms, area, district, URL and scrape date |
 | `output/area_progress.csv` | All 154 state-qualified city entries with district code, listing count, page progress and completion |
 | `output/run_metadata.json` | Generation time, data-age ranges/warnings, config assumptions and market-data links |
 
-Key CSV columns include `monthly_rent` (after the haircut), `rent_asking`, `rent_basis`, `rent_confidence`, `rent_sample_count`, `gross_yield_pct`, `net_yield_pct`, `cash_on_cash_return_pct`, `dscr`, `stress_net_monthly_cash_flow`, `total_acquisition_costs`, `cash_invested`, date stamps and `data_notes`.
+Key CSV columns include `monthly_rent` (after the haircut), `rent_asking`, `rent_basis`, `rent_confidence`, `rent_sample_count`, `gross_yield_pct`, `net_yield_pct`, `cash_on_cash_return_pct`, `dscr`, `stress_net_monthly_cash_flow`, `total_acquisition_costs`, `cash_invested`, date stamps, `data_notes`, `credibility_score`, `risk_level`, `risk_reasons`, `risk_evidence`, `comparable_price`, `price_anomaly_pct`, `verification_status`, canonical project/unit IDs, `revised_investment_score`, `adjusted_score` and both legacy and v3 component scores.
 
-With `--verify-shortlist`, checked rows also carry `listing_status` (`active`, `inactive`, `price_changed`, `check_failed`), `live_price` and `listing_verified_at`. Only `active` listings at an unchanged price are published in `top_shortlist.csv`. Blank verification fields mean the row was never checked (the check only walks down the ranked candidate list until it fills 20).
+Stage-2 detail checks set `listing_status` (`active`/`inactive`), `live_price`, `listing_verified_at` and retain title/description/badges/details/agent fields; price/bedroom/area/project mismatches also lower credibility or become material-misrepresentation flags. A blank status means the row was not in the budgeted detail candidate set. The top shortlist is not padded to 20 if too few listings pass.
 
 ## Configuration
 
@@ -275,7 +309,8 @@ With `--verify-shortlist`, checked rows also carry `listing_status` (`active`, `
 - acquisition-cost assumptions and SST;
 - five-year net-worth owner tax rate, sinking-fund share, renovation allowance and analysis window;
 - rent haircut and shortlist confidence/size;
-- gross-yield plausibility cap and live-shortlist verification limits;
+- gross-yield plausibility cap and detail/AI verification budgets, cache TTL and candidate limits;
+- v3 investment weights, credibility penalty bands/groups, project-ranking weights/thresholds and optional stricter project guards;
 - scoring weights, thresholds and area connectivity proxies;
 - market reference values and source links shown in `run_metadata.json`.
 
@@ -295,7 +330,8 @@ RentalYield/
 ├── readme.md
 ├── requirements.txt
 ├── docs/
-│   └── MARKET_DATA_2026-12.md
+│   ├── MARKET_DATA_2026-12.md
+│   └── V3_RANKING_CHANGES_2026-12.md
 ├── backend/
 │   ├── scraper.py              # orchestrator, metrics, CSV outputs
 │   ├── pg_common.py            # URL, Next.js JSON, feature and name helpers
@@ -305,6 +341,14 @@ RentalYield/
 │   ├── net_worth.py            # 5-year reducing-balance net-worth engine
 │   ├── analysis_columns.py     # AI verification prompt + net-worth output columns
 │   ├── score.py                # 7-component scoring engine
+│   ├── credibility.py          # deterministic risk + comparable anomalies
+│   ├── identity.py             # canonical project/unit identifiers
+│   ├── verification.py         # detail pages + DeepSeek client
+│   ├── history.py              # append-only snapshots + caches
+│   ├── ranking_v3.py           # credibility-adjusted ranking
+│   ├── project_ranking.py      # project medians/history
+│   ├── v3_pipeline.py          # orchestration
+│   ├── excel_export.py         # optional workbook
 │   ├── config.yaml
 │   ├── cities.json
 │   ├── COMMANDS.txt
@@ -312,7 +356,8 @@ RentalYield/
 │   └── tests/                  # unittest suite
 ├── output/                     # generated results
 ├── scrape_state.db             # state + sale listings
-└── rent_cache.db               # clean rent listings + cache
+├── rent_cache.db               # clean rent listings + cache
+└── market_history.db           # append-only snapshots + verification caches
 ```
 
 ## Verification checklist before acting on a shortlist

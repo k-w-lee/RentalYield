@@ -269,6 +269,9 @@ def build_current_project_metrics(
     min_rent = int(thresholds.get("min_rental_comparables", 5))
     max_per_agent = int(pr_cfg.get("max_units_per_agent", 5) or 0)
     max_gross_yield = thresholds.get("max_median_gross_yield_pct", 15.0)
+    require_positive_median_nw = bool(
+        pr_cfg.get("require_positive_median_net_worth", False)
+    )
     groups: dict[str, list[dict[str, Any]]] = {}
     for row in all_rows:
         project_id = row.get("canonical_project_id")
@@ -287,6 +290,7 @@ def build_current_project_metrics(
         nw_values = [float(u["net_worth_monthly"]) for u in sample if _float(u.get("net_worth_monthly")) is not None]
         nw_q25 = _quantile(nw_values, 0.25)
         median_gross_yield = _median(u.get("gross_yield_pct") for u in sample)
+        median_nw = _median(nw_values)
         nw_positive = (
             round(sum(1 for value in nw_values if value > 0) / len(nw_values) * 100.0, 2)
             if nw_values else None
@@ -299,6 +303,10 @@ def build_current_project_metrics(
         )
         qualified_current = bool(
             len(units) >= min_units and rental_count >= min_rent
+            and (
+                not require_positive_median_nw
+                or (median_nw is not None and median_nw > 0)
+            )
             and (
                 max_gross_yield in (None, 0, 0.0)
                 or (median_gross_yield is not None
@@ -334,7 +342,7 @@ def build_current_project_metrics(
             "Median Net Monthly Cash Flow": _median(u.get("net_monthly_cash_flow") for u in sample),
             "Median Net Yield (%)": _median(u.get("net_yield_pct") for u in sample),
             "Median Cash-on-Cash ROI (%)": _median(u.get("cash_on_cash_return_pct") for u in sample),
-            "Median Monthly Net Worth Improvement (First 5 Years)": _median(nw_values),
+            "Median Monthly Net Worth Improvement (First 5 Years)": median_nw,
             "25th Percentile Net Worth Improvement": nw_q25,
             "Positive Net Worth Improvement Rate (%)": nw_positive,
             "Stress Cash Flow": _median(u.get("stress_net_monthly_cash_flow") for u in sample),
