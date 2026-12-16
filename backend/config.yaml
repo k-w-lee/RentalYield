@@ -58,6 +58,21 @@ acquisition:
   # 3% next 500k, 4% above 1m). First-home exemptions, where eligible, are
   # not assumed. Foreign buyers: 8% flat transfer duty from 1 Jan 2026.
 
+# Five-year net-worth improvement column. This is separate from the annual
+# net-yield/after-loan cash-flow columns: it counts loan interest only, not
+# principal or the down payment, and spreads acquisition + renovation costs
+# over the 60-month window.
+net_worth_5y:
+  owner_marginal_tax_percent: 25.0   # resident individual investor estimate; use 30 for non-resident
+  sinking_fund_percent_of_maintenance: 10.0
+  renovation_cost_per_sqft: 30.0     # assumed basic rental-ready works/furnishing
+  months: 60
+  property_appreciation_percent: 0.0 # per instruction; no appreciation assumed
+  # Assessment tax + quit rent + insurance are in costs.tax_insurance_monthly.
+  # The tax estimate applies the marginal rate to positive taxable rental
+  # income after loan interest and eligible operating deductions. Vacancy is
+  # an economic buffer, not a tax deduction. Rental losses are ring-fenced.
+
 rent:
   achieved_haircut_percent: 5.0      # asking rent -> conservative achieved rent
   min_psf_comparables: 3             # minimum rent samples for a size-adjusted fallback

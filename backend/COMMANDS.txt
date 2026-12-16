@@ -71,9 +71,9 @@
 
   OUTPUT FILES (output/)
   ──────────────────────
-    all_sales_listings.csv       Scored rows (rent joined)
-    unscored_sales_listings.csv  Missing rent / marketing-title cards
-    top_shortlist.csv            Top eligible rows (default 20)
+    all_sales_listings.csv       Scored rows + prompt + 5-year net worth
+    unscored_sales_listings.csv  Missing rent / marketing title + flags
+    top_shortlist.csv            Top live-verified rows (default 20) + prompt + net worth
     all_rentals_listings.csv     Clean rent-listing trace
     area_progress.csv            154 state-qualified areas + progress
     run_metadata.json            Data ages, assumptions, source links

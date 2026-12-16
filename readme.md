@@ -20,6 +20,11 @@ See [docs/MARKET_DATA_2026-12.md](docs/MARKET_DATA_2026-12.md) for evidence, com
 - The seven area names that exist in both KL and Selangor (Ampang, Batu Caves, Cheras, Gombak, Kepong, Sentul, Ulu Kelang) no longer collide in the resume state or discovery map.
 - Rent cache is no longer used forever. Monthly runs refresh projects older than `rent_cache_ttl_days`.
 
+**New analysis columns (December 2026)**
+
+- `ChatGPT Verification Prompt` — copy-ready due-diligence prompt with the listing facts, calculations, assumptions and a request to verify reality/availability and return a PROCEED/STOP verdict.
+- `Estimated Monthly Net Worth Improvement (First 5 Years) — RM` — five-year average monthly net-worth improvement after interest, taxable operating costs and amortised acquisition/renovation costs. Negative values and missing-data flags are intentional.
+
 **Financial-model bugs fixed**
 
 - `net_yield_pct` is now **net operating income / purchase price**. The old formula divided cash flow *after loan repayment* by the down payment, producing absurd results such as 63.79% "net yield" on a listing whose gross yield was 16.44%.
@@ -129,21 +134,22 @@ Run commands from the project root or from `backend/`; the scripts resolve the p
 - **12,944 clean rent listings across 958 projects**; 15,201 listings passed the confidence and gross-yield filters before live verification.
 - Top-candidate live verification: **223 checked, 197 inactive, 6 repriced, 20 active at the same price**. Only the 20 active listings are in `top_shortlist.csv`.
 - Sale snapshot: 210 days old and only 47/154 state-qualified area entries covered. This is the one big remaining limitation of the current run.
+- The two analysis columns were added to this existing snapshot without re-scraping sale or rent data. Invalid inputs are flagged rather than filled.
 
 Top 10 of 20 live-verified active listings (asking prices, current asking-rent medians, 5% rent haircut):
 
-| # | Project | Price | Est. rent | Net cash flow | Net yield |
-|---:|---|---:|---:|---:|---:|
-| 1 | Star Residences Two | RM450,000 | RM4,750 | +RM1,887 | 9.88% |
-| 2 | Pavilion Ceylon Hill | RM800,000 | RM6,888 | +RM2,188 | 8.13% |
-| 3 | Sunway Flora Residences | RM600,000 | RM4,180 | +RM559 | 5.97% |
-| 4 | The Face Suites (Platinum Suites) | RM550,000 | RM4,322 | +RM1,054 | 7.15% |
-| 5 | The Face Suites (Platinum Suites) | RM500,000 | RM4,322 | +RM1,214 | 7.76% |
-| 6 | Paisley @ Tropicana Metropark | RM600,000 | RM4,750 | +RM1,178 | 7.20% |
-| 7 | Idaman Residence | RM1,000,000 | RM6,175 | +RM620 | 5.59% |
-| 8 | The Face Suites (Platinum Suites) | RM588,000 | RM4,322 | +RM898 | 6.68% |
-| 9 | Sky Condominium (Skyz Residences) | RM400,000 | RM3,159 | +RM634 | 6.75% |
-| 10 | Paisley @ Tropicana Metropark | RM600,000 | RM4,750 | +RM1,143 | 7.13% |
+| # | Project | Price | Est. rent | Net cash flow | Net yield | 5-yr net worth / mo |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | Star Residences Two | RM450,000 | RM4,750 | +RM1,887 | 9.88% | +RM906 |
+| 2 | Pavilion Ceylon Hill | RM800,000 | RM6,888 | +RM2,188 | 8.13% | +RM913 |
+| 3 | Sunway Flora Residences | RM600,000 | RM4,180 | +RM559 | 5.97% | -RM436 |
+| 4 | The Face Suites (Platinum Suites) | RM550,000 | RM4,322 | +RM1,054 | 7.15% | +RM250 |
+| 5 | The Face Suites (Platinum Suites) | RM500,000 | RM4,322 | +RM1,214 | 7.76% | +RM322 |
+| 6 | Paisley @ Tropicana Metropark | RM600,000 | RM4,750 | +RM1,178 | 7.20% | +RM204 |
+| 7 | Idaman Residence | RM1,000,000 | RM6,175 | +RM620 | 5.59% | -RM558 |
+| 8 | The Face Suites (Platinum Suites) | RM588,000 | RM4,322 | +RM898 | 6.68% | +RM125 |
+| 9 | Sky Condominium (Skyz Residences) | RM400,000 | RM3,159 | +RM634 | 6.75% | -RM113 |
+| 10 | Paisley @ Tropicana Metropark | RM600,000 | RM4,750 | +RM1,143 | 7.13% | +RM197 |
 
 These are high-yield candidates, not confirmed bargains. The scores compare listings mostly within the old 47-area sale universe; they cannot see current listings in the other 107 area entries or new launches. Verify agent reputation, tenancy, maintenance, valuation and transaction evidence before making an offer.
 
@@ -166,7 +172,45 @@ DSCR             = monthly NOI / monthly loan instalment
 
 Acquisition costs use standard Malaysian tiers: MOT 1% on the first RM100k, 2% on the next RM400k, 3% on the next RM500k, 4% above RM1m; loan stamp duty 0.5%; SRO-scale legal fees of 1.25% on the first RM500k and 1% thereafter (minimum RM500 per instrument), plus 8% SST; RM1,000 valuation estimate. First-home stamp-duty exemptions are **not** assumed.
 
-The model deliberately does **not** include investor-specific rental income tax, RPGT/capital-gains tax, renovation, furnishing or tenant-default costs. Taxable rental income depends on residency and total income. Set your own marginal tax in your spreadsheet after shortlisting.
+The core yield/cash-flow columns deliberately exclude investor-specific rental income tax, RPGT/capital-gains tax, renovation, furnishing and tenant-default costs. Rental income tax and an assumed renovation allowance are modelled only in the separate five-year net-worth column described below. Taxable rental income depends on residency and total income; set the owner marginal rate in `config.yaml` for your circumstances.
+
+## Five-year net-worth column
+
+The second analysis column is the **average monthly net-worth improvement over months 1–60**, in ringgit:
+
+```
+Monthly net worth = rent
+                  - reducing-balance loan interest
+                  - operating costs (maintenance + sinking fund + vacancy +
+                    repairs + assessment tax + quit rent + insurance +
+                    management/tenant placement)
+                  - rental income tax
+                  - (acquisition costs + assumed renovation) / 60
+```
+
+It deliberately does **not** subtract loan principal or the down payment: those convert cash into equity. Zero capital appreciation is assumed. The result allows negative values.
+
+Assumptions in `config.yaml` (`net_worth_5y`):
+
+- owner marginal rental-income tax: **25%** on positive taxable rental income after loan interest and eligible operating deductions. Vacancy is an economic buffer and is not tax-deductible; rental losses are ring-fenced at zero tax. Non-resident owners can switch to 30%;
+- sinking fund: **10%** of maintenance;
+- renovation/furnishing allowance: **RM30 psf**, spread with all acquisition costs over 60 months;
+- assessment tax, quit rent and insurance: the existing RM150/month combined cost in `costs.tax_insurance_monthly`;
+- loan: existing reducing-balance rate, tenure and LTV; 0% appreciation.
+
+`all_sales_listings.csv` has **17,421 numeric values** and **22 `MISSING — ...` flags** for implausible area/psf inputs; `unscored_sales_listings.csv` flags all **1,817** unscored rows rather than inventing rent or net worth. Top 20 rows are numeric.
+
+## ChatGPT verification prompt column
+
+`ChatGPT Verification Prompt` is added to each property-listing CSV row (scored, shortlisted and unscored). It is a self-contained prompt containing the listing URL/ID, price, area, specs, rent evidence and confidence, yield/ROI/net-worth calculations, financing and tax assumptions, live-check status and shortlist flags. It instructs the model to:
+
+- verify that the listing, agent and unit are real and still available;
+- reject/flag **lelong/bank auction, fake, duplicate, bait-priced, clickbait and guaranteed-return** listings;
+- check price, psf, bedrooms, tenure, maintenance and rent against current web sources;
+- recalculate yield, ROI and (where available) five-year net worth;
+- return `STATUS`, `YIELD & ROI`, `RED FLAGS`, `SHOULD I PROCEED TO THE NEXT STEP`, and sources with access dates.
+
+Unscored rows explicitly tell the model that no reliable rent/net-worth estimate is available and not to invent one.
 
 ## Market calibration used
 
@@ -209,9 +253,9 @@ Only `top_shortlist.csv` applies the minimum rent-confidence filter (default: me
 
 | File | Description |
 |---|---|
-| `output/all_sales_listings.csv` | Scored sale listings with conservative rent, full cost/yield/cash-flow/stress metrics, scoring components and data-confidence notes |
-| `output/unscored_sales_listings.csv` | Listings without a clean comparable rent and marketing-title cards, with the reason |
-| `output/top_shortlist.csv` | Top live-verified active listings (default 20) by weighted score when `--verify-shortlist` is used |
+| `output/all_sales_listings.csv` | Scored sale listings with conservative rent, full cost/yield/cash-flow/stress metrics, scoring components, data-confidence notes, the ChatGPT verification prompt and five-year net-worth column |
+| `output/unscored_sales_listings.csv` | Listings without a clean comparable rent and marketing-title cards, with the reason, a verification prompt and an explicit `MISSING` net-worth flag |
+| `output/top_shortlist.csv` | Top live-verified active listings (default 20) by weighted score when `--verify-shortlist` is used, with both new columns |
 | `output/all_rentals_listings.csv` | Clean rent-listing trace, including project, rent, bedrooms, area, district, URL and scrape date |
 | `output/area_progress.csv` | All 154 state-qualified city entries with district code, listing count, page progress and completion |
 | `output/run_metadata.json` | Generation time, data-age ranges/warnings, config assumptions and market-data links |
@@ -229,6 +273,7 @@ With `--verify-shortlist`, checked rows also carry `listing_status` (`active`, `
 - loan rate, stress rate, down payment, tenure;
 - maintenance fee tiers, repairs, vacancy, tax/insurance, management and tenant-placement costs;
 - acquisition-cost assumptions and SST;
+- five-year net-worth owner tax rate, sinking-fund share, renovation allowance and analysis window;
 - rent haircut and shortlist confidence/size;
 - gross-yield plausibility cap and live-shortlist verification limits;
 - scoring weights, thresholds and area connectivity proxies;
@@ -257,6 +302,8 @@ RentalYield/
 │   ├── discover_districts.py   # live district-code discovery
 │   ├── rent_proxy.py           # rent search, validation, cache and lookup
 │   ├── loan.py                 # amortisation, acquisition costs, cash flow
+│   ├── net_worth.py            # 5-year reducing-balance net-worth engine
+│   ├── analysis_columns.py     # AI verification prompt + net-worth output columns
 │   ├── score.py                # 7-component scoring engine
 │   ├── config.yaml
 │   ├── cities.json

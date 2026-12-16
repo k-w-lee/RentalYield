@@ -36,6 +36,7 @@ import cloudscraper
 import yaml
 from tqdm import tqdm
 
+import analysis_columns as analysis
 import discover_districts as dd
 import loan as loan_mod
 import pg_common as pgb
@@ -1037,7 +1038,7 @@ def calculate_all_metrics(
                 f"{max_shortlist_gross_yield:g}% plausibility cap — verify this listing manually"
             )
 
-        results.append({
+        result = {
             "total_score": total_score,
             "shortlist_eligible": "yes" if eligible else "no",
             "data_notes": "; ".join(notes),
@@ -1115,7 +1116,14 @@ def calculate_all_metrics(
             "listing_verified_at": "",
             "sale_scraped_at": item.get("scraped_at", ""),
             "rent_scraped_at": rent.get("rent_data_as_of", ""),
-        })
+        }
+        analysis.add_analysis_columns(result, config)
+        results.append(result)
+
+    for row in unscored:
+        analysis.add_analysis_columns(
+            row, config, missing_reason=row.get("unscored_reason", "insufficient data"),
+        )
 
     log.info(
         "Scoring: %s sale listings → %s scored, %s unscored",
@@ -1150,6 +1158,7 @@ SCORED_FIELDS = [
     "score_building_quality",
     "listing_id", "url", "listing_agent", "listing_status", "live_price",
     "listing_verified_at", "sale_scraped_at", "rent_scraped_at",
+    analysis.PROMPT_COLUMN, analysis.NET_WORTH_COLUMN,
 ]
 
 UNSCORED_FIELDS = [
@@ -1157,6 +1166,7 @@ UNSCORED_FIELDS = [
     "listing_region", "listing_district", "price", "psf", "area_sqft",
     "bedrooms", "bathrooms", "build_year", "property_type", "tenure",
     "listing_id", "url", "listing_agent", "sale_scraped_at",
+    analysis.PROMPT_COLUMN, analysis.NET_WORTH_COLUMN,
 ]
 
 
@@ -1322,6 +1332,11 @@ def write_run_metadata(
         "rent_listings_in_cache": rent_rows,
         "rent_projects_with_data": rent_projects_with_data,
         "live_verification": status_counts,
+        "analysis_columns": {
+            "prompt": analysis.PROMPT_COLUMN,
+            "net_worth": analysis.NET_WORTH_COLUMN,
+            "net_worth_5y_assumptions": config.get("net_worth_5y", {}),
+        },
         "warnings": [],
         "shortlist": {
             "count": len(shortlist),
@@ -1335,6 +1350,7 @@ def write_run_metadata(
             "loan": config.get("loan", {}),
             "costs": config.get("costs", {}),
             "acquisition": config.get("acquisition", {}),
+            "net_worth_5y": config.get("net_worth_5y", {}),
             "rent": config.get("rent", {}),
             "shortlist": config.get("shortlist", {}),
             "scoring": config.get("scoring", {}),

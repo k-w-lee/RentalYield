@@ -232,6 +232,14 @@ class EndToEndMetricsTests(unittest.TestCase):
             high_yield = next(row for row in scored if row["listing_id"] == 6)
             self.assertEqual(high_yield["shortlist_eligible"], "no")
             self.assertIn("plausibility cap", high_yield["data_notes"])
+            self.assertIsInstance(high_yield[scraper.analysis.NET_WORTH_COLUMN], int)
+            self.assertIn(scraper.analysis.PROMPT_COLUMN, high_yield)
+            for row in unscored:
+                for field in scraper.UNSCORED_FIELDS:
+                    self.assertIn(field, row)
+                self.assertTrue(
+                    str(row[scraper.analysis.NET_WORTH_COLUMN]).startswith("MISSING"),
+                )
 
             for row in (row for row in scored if row["listing_id"] != 6):
                 self.assertEqual(row["monthly_rent"], 2850.0)  # 3000 x (1 - 5%)

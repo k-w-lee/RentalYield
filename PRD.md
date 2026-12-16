@@ -1,6 +1,6 @@
 # PRD: PropertyGuru Rental Yield Scraper & Shortlist Engine
 
-**Version:** 2.0
+**Version:** 2.1
 **Date:** 2026-12-16
 **Scope:** Kuala Lumpur and Selangor residential apartments, condominiums, flats and service residences priced RM100,000–RM1,000,000 (configurable)
 
@@ -78,6 +78,7 @@ The old parser skipped array feature entries, so build year, property type and t
 - Live district-code discovery from generic search pages; no hardcoded cache file.
 - Project + bedroom rent estimates with sample-size confidence.
 - Financial calculations and configurability.
+- Per-listing AI verification prompt and five-year average monthly net-worth improvement.
 - Audit outputs: scored, unscored, rent trace, area progress, run metadata.
 - Unit tests.
 
@@ -133,6 +134,8 @@ PHASE E — OUTPUT
   Write scored, unscored, shortlist, rent trace, area progress and run metadata.
   Optional --verify-shortlist walks ranked eligible candidates, fetches their
   listing pages and publishes only listings still live at the same asking price.
+  Add the ChatGPT verification prompt and five-year net-worth column to every
+  property-row output. Missing/invalid inputs are flagged, not filled.
 ```
 
 ### Resume and freshness
@@ -185,6 +188,30 @@ Estimates at purchase:
 - SPA legal fee and loan legal fee: SRO 2023 scale (1.25% first RM500k + 1% after), minimum RM500 each, plus 8% SST. No discount assumed.
 - Valuation: RM1,000 default.
 - First-home stamp-duty exemptions are not assumed. Foreign-buyer 8% transfer duty from 1 Jan 2026 is not modeled separately.
+
+### 5.5 Five-year net-worth improvement
+
+The separate output column **Estimated Monthly Net Worth Improvement (First 5 Years) — RM** is the average over months 1–60:
+
+```
+monthly net worth improvement =
+    rent
+  - reducing-balance loan interest
+  - operating costs (maintenance, sinking fund, vacancy, repairs,
+    assessment tax, quit rent, insurance, management/tenant placement)
+  - rental income tax
+  - (acquisition costs + assumed renovation cost) / 60
+```
+
+- Principal repayments and the down payment are not expensed; they convert cash to equity. Because principal is not deducted, it remains in net worth.
+- Capital appreciation is 0% by instruction.
+- Interest is taken from the reducing-balance amortisation schedule.
+- Loan interest, assessment tax, quit rent, insurance, maintenance, sinking fund, repairs and management fees are eligible deductions in the tax estimate. Vacancy is an economic buffer, not a tax deduction.
+- Rental income tax uses the configured owner marginal rate (default 25% for a resident individual) on positive taxable rental income; losses are ring-fenced at zero.
+- Acquisition and assumed renovation costs are spread over 60 months. Renovation is a configurable RM30 psf assumption, not a scraped fact.
+- Results may be negative. Missing or implausible inputs yield `MISSING — <reason>` rather than a fabricated number.
+
+The AI verification prompt is one self-contained cell per listing. It includes the listing identity, URL, price/size/tenure, rent source and confidence, current live-verification status, gross/net yield and cash-on-cash ROI calculations, five-year net-worth calculation, financing/tax assumptions, and a request to verify the listing is real and active rather than lelong, fake, bait-priced or clickbait. It asks for a `STATUS`, corrected `YIELD & ROI`, red flags, `PROCEED TO NEXT STEP` verdict and source URLs. Unscored rows ask for authenticity only and explicitly prohibit inventing rent or net worth.
 
 ## 6. Scoring model
 
@@ -258,7 +285,7 @@ Rent-only operations still use every project found in the existing sale database
 | `output/area_progress.csv` | All 154 state-qualified areas, codes, page progress and counts |
 | `output/run_metadata.json` | Generation/data ages, assumptions, warnings and source links |
 
-CSV rows carry `sale_scraped_at`, `rent_scraped_at`, `rent_basis`, `rent_confidence`, `rent_sample_count`, acquisition-cost components, stress metrics and `data_notes`. After live verification they also carry `listing_status`, `live_price` and `listing_verified_at`.
+CSV rows carry `sale_scraped_at`, `rent_scraped_at`, `rent_basis`, `rent_confidence`, `rent_sample_count`, acquisition-cost components, stress metrics and `data_notes`. After live verification they also carry `listing_status`, `live_price` and `listing_verified_at`. Every property-row file also carries `ChatGPT Verification Prompt` and `Estimated Monthly Net Worth Improvement (First 5 Years) — RM`.
 
 ## 11. Testing
 
@@ -268,7 +295,8 @@ CSV rows carry `sale_scraped_at`, `rent_scraped_at`, `rent_basis`, `rent_confide
 - weight validation and all scoring boundaries;
 - URL construction (freetext vs district), card-v2 feature parsing, project matching and marketing-title detection;
 - rent parser rejection cases, outlier removal, medians, TTL, confidence, legacy-cache migration;
-- state-key collision migration, deduplication and an end-to-end metrics/unscored split test.
+- state-key collision migration, deduplication and an end-to-end metrics/unscored split test;
+- reducing-balance five-year net worth, tax treatment, negative results, capex amortisation, missing-data flags and prompt content.
 
 Run:
 
@@ -314,6 +342,12 @@ python -m unittest discover -s backend/tests -v
 - Gross-yield plausibility cap and optional live URL verification of shortlisted listings.
 - Market calibration to Dec 2026 Malaysia data.
 - Tests, run metadata and data-age warnings.
+
+### v2.1 — 2026-12-16
+
+- Added `ChatGPT Verification Prompt` and `Estimated Monthly Net Worth Improvement (First 5 Years) — RM` columns.
+- Added five-year net-worth engine with reducing-balance interest, tax, sinking fund, vacancy, repairs, acquisition/renovation amortisation and missing-data flags.
+- Added automated prompt generation and tests; current output snapshot updated without re-scraping.
 
 ### v1.5 — 2026-05-20
 

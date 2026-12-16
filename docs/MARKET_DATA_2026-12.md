@@ -311,3 +311,25 @@ Top 10 of the 20 live-verified results:
 | 10 | Paisley @ Tropicana Metropark | RM600,000 | RM4,750 | +RM1,143 | 7.13% |
 
 The rents are current asking-rent medians less a 5% haircut. Sale sides remain from May 2026. These are candidates for verification, not confirmed bargains.
+
+---
+
+## 8. Added analysis columns (16 December 2026, no re-scrape)
+
+The existing scored snapshot was enriched in place without re-fetching sale or rent listings. Future runs generate the same columns from `backend/analysis_columns.py`:
+
+1. **ChatGPT Verification Prompt** — one copy-ready prompt per property row. It gives the model the listing facts, price/rent/psf, rent confidence, yields, cash-on-cash ROI, DSCR/stress result, financing and tax assumptions, five-year net-worth calculation and live-check status, then asks it to verify reality/availability, reject lelong/fake/clickbait listings, recalculate the numbers and return a PROCEED/STOP verdict with sources.
+2. **Estimated Monthly Net Worth Improvement (First 5 Years) — RM** — average monthly net-worth change over months 1–60:
+
+   `rent − reducing-balance loan interest − operating costs − rental income tax − (acquisition + renovation)/60`
+
+   Operating costs include maintenance, sinking fund (10% of maintenance), vacancy, repairs, assessment tax, quit rent, insurance and management/tenant placement. Loan principal and down payment are not expensed. Capital appreciation is 0%. Tax uses a configurable 25% owner marginal rate on positive taxable rental income after eligible deductions; vacancy is not a tax deduction. Renovation is an assumed RM30 psf. Missing or implausible inputs are written as `MISSING — <reason>`.
+
+Validation of this snapshot:
+
+- 17,421 of 17,443 scored rows have a numeric net-worth figure; 22 have `MISSING` flags for implausible built-up area or price psf (including rows with 250,000–800,000 sq ft and RM0.77–RM1.00 psf-type data errors).
+- All 1,817 unscored rows have `MISSING` flags.
+- Top 20 rows all have numeric values (−RM558 to +RM1,485/month) and remain live-verified.
+- Examples of top-20 negative monthly net-worth improvement despite positive cash flow: Idaman Residence (−RM558) and Sunway Flora Residences (−RM436), reflecting the five-year tax/capex/renovation treatment that the headline cash-flow column excludes.
+
+Tax-deduction treatment was checked against current Malaysian landlord guidance: loan interest, assessment/quit rent, insurance, maintenance, sinking fund, repairs and management costs are deductible; principal, capital renovation and a vacancy allowance are not deducted (see [Maybank rental-property tax notes](https://www.maybank2u.com.my/maybank2u/malaysia/en/articles/properties/insurance-and-taxes/rental-property-tax.page), [IQI rental-income tax guide](https://iqiglobal.com/blog/posts/market-insights/rental-income-tax-guide-malaysia/)).
