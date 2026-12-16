@@ -13,8 +13,11 @@ with open(ROOT / "backend" / "config.yaml", encoding="utf-8") as handle:
     CONFIG = yaml.safe_load(handle)
 
 
-def unit_row(idx, *, nw=100, price=600_000, agent="Agent A", project_id="selangor::test",
+def unit_row(idx, *, nw=100, price=600_000, agent=None, project_id="selangor::test",
              project="Test Project", credible="yes", risk="LOW", **overrides):
+    # v3.1 shared evidence fields.  Qualification now requires complete
+    # investment evidence, not merely a credibility flag and a numeric NW.
+    agent = agent or f"Agent {idx % 3}"
     row = {
         "listing_id": idx,
         "canonical_project_id": project_id,
@@ -40,6 +43,7 @@ def unit_row(idx, *, nw=100, price=600_000, agent="Agent A", project_id="selango
         "rent_confidence": "high",
         "stress_resilience_score": 7.0,
         "listing_agent": agent,
+        "agent_identifier": agent,
         "listing_status": "active",
         "url": f"https://example.test/{idx}",
         "credibility_score": 90,
@@ -47,6 +51,35 @@ def unit_row(idx, *, nw=100, price=600_000, agent="Agent A", project_id="selango
         "risk_level": risk,
         "requires_manual_verification": "no",
         "adjusted_score": 60,
+        "sale_scraped_at": "2026-12-16T00:00:00Z",
+        "rent_observed_at": "2026-12-16T00:00:00Z",
+        "detail_fetched_at": "2026-12-16T00:00:00Z",
+        "detail_fields_matched": True,
+        "evidence_level": "DETAIL_FIELDS_MATCHED",
+        "verification_freshness_status": "ACTIVE",
+        "price_semantic_type": "WHOLE_UNIT_ASK",
+        "price_semantic_status": "SUPPORTED",
+        "price_qualifier": "asking",
+        "area_unit_status": "sqft",
+        "area_source_unit": "sqft",
+        "area_source_value": 900,
+        "transaction_type": "SUBSALE",
+        "transaction_type_status": "CONFIRMED",
+        "project_identity_status": "SUPPORTED",
+        "compatible_rent_count": 5,
+        "independent_rent_count": 5,
+        "rent_sample_count": 5,
+        "rent_estimate_eligible": True,
+        "matched_rent_unit_ids": [f"rent-{j}" for j in range(5)],
+        "stress_net_monthly_cash_flow": 50,
+        "stress_dscr": 1.1,
+        "net_monthly_cash_flow": 100,
+        "net_worth_monthly": nw,
+        "total_acquisition_costs": 25000,
+        "loan_amount": 540000,
+        "recurring_after_tax_cash_flow": 80,
+        "total_initial_cash_invested_including_renovation": 120000,
+        "material_review_required": False,
     }
     row.update(overrides)
     return row
@@ -85,7 +118,9 @@ class ProjectRankingTests(unittest.TestCase):
         self.assertEqual(project["Median Monthly Net Worth Improvement (First 5 Years)"], 100)
         self.assertEqual(project["Typical Purchase Price"], 600000)
         self.assertEqual(project["Unique Credible Sale Units"], 6)
-        self.assertEqual(project["Unique Rental Comparables"], 10)
+        # v3.1 qualification uses unique compatible rental units, not the
+        # project-wide advertisement count that used to be passed in.
+        self.assertEqual(project["Unique Rental Comparables"], 5)
         self.assertEqual(project["Ranking Confidence"], "PROVISIONAL")
 
     def test_duplicate_unit_ads_count_once(self):
@@ -98,7 +133,7 @@ class ProjectRankingTests(unittest.TestCase):
         )
         project = projects[0]
         self.assertEqual(project["Unique Credible Sale Units"], 5)
-        self.assertEqual(project["Independent Agent Count"], 1)
+        self.assertEqual(project["Independent Agent Count"], 3)
 
     def test_per_agent_cap_limits_sample_but_unique_count_stays(self):
         rows = [unit_row(i, agent="Agent A") for i in range(1, 7)]
@@ -109,7 +144,13 @@ class ProjectRankingTests(unittest.TestCase):
         project = projects[0]
         self.assertEqual(project["Unique Credible Sale Units"], 7)
         self.assertEqual(project["Independent Agent Count"], 2)
-        self.assertEqual(project["Units Used for Medians"], 6)
+        # v3.1: agent concentration is applied before the final sample-size
+        # test.  Six ads from one agent can no longer qualify a five-unit
+        # sample; the project remains visible with exact deficiency reasons.
+        self.assertLess(project["Units Used for Medians"], 7)
+        self.assertFalse(project["_qualified_current"])
+        self.assertIn("known_independent_agents_below_3", project["Qualification Reasons"])
+        self.assertIn("agent_sample_share_exceeded", project["Qualification Reasons"])
 
     def test_minimum_current_evidence(self):
         projects = project_ranking.build_current_project_metrics(
@@ -123,8 +164,14 @@ class ProjectRankingTests(unittest.TestCase):
         self.assertEqual(ranked[0]["Ranking Confidence"], "INSUFFICIENT_EVIDENCE")
 
     def test_rental_comparables_threshold(self):
+        rows = project_rows()
+        for row in rows:
+            row["compatible_rent_count"] = 4
+            row["independent_rent_count"] = 4
+            row["rent_sample_count"] = 4
+            row["matched_rent_unit_ids"] = [f"r-{i}" for i in range(4)]
         projects = project_ranking.build_current_project_metrics(
-            project_rows(), CONFIG, {"Test Project": 4}, "2026-12-16",
+            rows, CONFIG, {"Test Project": 4}, "2026-12-16",
         )
         self.assertFalse(projects[0]["_qualified_current"])
 
@@ -133,14 +180,20 @@ class ProjectRankingTests(unittest.TestCase):
         projects = project_ranking.build_current_project_metrics(
             rows, CONFIG, {"Test Project": 10}, "2026-12-16",
         )
-        self.assertTrue(projects[0]["_qualified_current"])
+        # Previous contract ranked a data-qualified negative-NW project.
+        # v3.1: it remains in the data-qualified/unattractive table but is
+        # not a wealth-building ranking candidate.
+        self.assertFalse(projects[0]["_qualified_current"])
+        self.assertEqual(
+            projects[0]["Ranking Category"], "DATA_QUALIFIED_UNATTRACTIVE"
+        )
         projects = project_ranking.apply_history_to_projects(projects, [], CONFIG, "2026-12")
         ranked = project_ranking.rank_project_rows(projects)
-        self.assertEqual(ranked[0]["Rank"], 1)
+        self.assertIsNone(ranked[0]["Rank"])
         self.assertEqual(ranked[0]["Positive Net Worth Improvement Rate (%)"], 0.0)
-        self.assertEqual(ranked[0]["Ranking Confidence"], "PROVISIONAL")
+        self.assertEqual(ranked[0]["Ranking Confidence"], "DATA_QUALIFIED_UNATTRACTIVE")
 
-    def test_low_unit_rent_confidence_is_reflected_in_rental_evidence(self):
+    def test_low_unit_rent_confidence_disqualifies_ranking(self):
         rows = project_rows()
         for row in rows:
             row["rent_confidence"] = "low"
@@ -148,9 +201,13 @@ class ProjectRankingTests(unittest.TestCase):
         projects = project_ranking.build_current_project_metrics(
             rows, CONFIG, {"Test Project": 10}, "2026-12-16",
         )
-        self.assertTrue(projects[0]["_qualified_current"])
-        self.assertEqual(projects[0]["Unique Credible Sale Units"], 5)
-        self.assertLess(projects[0]["_rental_evidence_score"], 8.0)
+        # v3.1 T42: a 1BR/2BR rent sample cannot qualify a project when the
+        # unit rent confidence is LOW, even if the yield looks attractive.
+        self.assertFalse(projects[0]["_qualified_current"])
+        self.assertIn(
+            "no_project_rank_eligible_sale_units",
+            projects[0]["Qualification Reasons"],
+        )
 
     def test_provisional_then_three_month_history(self):
         projects = project_ranking.build_current_project_metrics(
@@ -223,10 +280,24 @@ class ProjectRankingTests(unittest.TestCase):
         rows[2]["listing_status"] = "active"
         rows[2]["adjusted_score"] = 80
         rows[2]["url"] = "https://example.test/best"
+        # Representative selection is near the median evidence, never the
+        # highest investment-score outlier.
+        rows[2]["price"] = 2_000_000
+        rows[2]["psf"] = 2_000_000 / 900
         projects = project_ranking.build_current_project_metrics(
             rows, CONFIG, {"Test Project": 10}, "2026-12-16",
         )
-        self.assertEqual(projects[0]["Best Credible Listing URL"], "https://example.test/best")
+        self.assertNotEqual(
+            projects[0]["Best Credible Listing URL"],
+            "https://example.test/best",
+        )
+        self.assertIn(
+            projects[0]["Best Credible Listing URL"],
+            {
+                row["url"] for row in rows
+                if row["listing_status"] == "active"
+            },
+        )
 
     def test_suspicious_rate_uses_all_ads(self):
         rows = project_rows()

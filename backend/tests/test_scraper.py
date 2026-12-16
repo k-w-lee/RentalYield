@@ -149,6 +149,9 @@ class StateSchemaTests(unittest.TestCase):
 
 class DedupTests(unittest.TestCase):
     def test_id_url_and_unit_fingerprint(self):
+        # Previous contract collapsed any identical project/price/bedrooms/area
+        # fingerprint.  v3.1 T13 retains distinct units; only confirmed
+        # listing-ID/URL/physical-unit-token duplicates are removed.
         rows = [
             {"listing_id": 1, "listing_url": "u1", "project_name": "A", "price": 500, "area_sqft": 800, "bedrooms": 2},
             {"listing_id": 1, "listing_url": "u1", "project_name": "A", "price": 500, "area_sqft": 800, "bedrooms": 2},
@@ -157,7 +160,7 @@ class DedupTests(unittest.TestCase):
             {"listing_id": 4, "listing_url": "u4", "project_name": "A", "price": 510, "area_sqft": 800, "bedrooms": 2},
         ]
         result = scraper.deduplicate_listings(rows)
-        self.assertEqual([row["listing_id"] for row in result], [1, 4])
+        self.assertEqual([row["listing_id"] for row in result], [1, 3, 4])
 
 
 class EndToEndMetricsTests(unittest.TestCase):
@@ -172,7 +175,10 @@ class EndToEndMetricsTests(unittest.TestCase):
             rent_listings = [
                 {"id": 100 + i, "rent": rent, "bedrooms": 3, "area_sqft": 900,
                  "project_title": "Ken Bangsar", "district": "Bangsar",
-                 "region": "Kuala Lumpur", "url": f"u{100 + i}", "source_query": "Ken Bangsar"}
+                 "region": "Kuala Lumpur", "url": f"u{100 + i}", "source_query": "Ken Bangsar",
+                 "whole_unit_status": "whole", "rental_frequency": "monthly",
+                 "layout_type": "standard", "property_type": "Condominium",
+                 "observed_at": "2026-12-16T00:00:00Z"}
                 for i, rent in enumerate([2800, 3000, 3200, 3100, 2900])
             ]
             rp.replace_project_rents(rent_db, "Ken Bangsar", rent_listings)
@@ -180,7 +186,10 @@ class EndToEndMetricsTests(unittest.TestCase):
                 {"id": 200 + i, "rent": rent, "bedrooms": 3, "area_sqft": 900,
                  "project_title": "High Yield Project", "district": "Bangsar",
                  "region": "Kuala Lumpur", "url": f"h{200 + i}",
-                 "source_query": "High Yield Project"}
+                 "source_query": "High Yield Project",
+                 "whole_unit_status": "whole", "rental_frequency": "monthly",
+                 "layout_type": "standard", "property_type": "Condominium",
+                 "observed_at": "2026-12-16T00:00:00Z"}
                 for i, rent in enumerate([9800, 10000, 10200, 10100, 9900])
             ]
             rp.replace_project_rents(rent_db, "High Yield Project", high_yield_listings)
@@ -226,7 +235,7 @@ class EndToEndMetricsTests(unittest.TestCase):
             self.assertEqual(len(scored), 4)
             self.assertEqual(len(unscored), 2)
             reasons = {row["listing_id"]: row["unscored_reason"] for row in unscored}
-            self.assertEqual(reasons[4], "no comparable project rent")
+            self.assertEqual(reasons[4], "no compatible medium/high rent estimate")
             self.assertEqual(reasons[5], "marketing title used as project name")
 
             high_yield = next(row for row in scored if row["listing_id"] == 6)

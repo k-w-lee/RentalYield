@@ -1,5 +1,10 @@
 # RentalYield v3.0 — before/after ranking report
 
+> **Historical report.** v3.1 supersedes these rankings with explicit
+> evidence qualification. The checked-in v3.1 offline rescore produces an
+> empty ranked shortlist because the legacy rent/sale provenance is
+> insufficient. See [V3_1_REMEDIATION_REPORT.md](V3_1_REMEDIATION_REPORT.md).
+
 **Run:** 16 December 2026, rescore-only + selective verification  
 **Snapshots:** sale data 18–19 May 2026; rent data 16 December 2026  
 **History months available:** 1 (all project ranks are provisional)  

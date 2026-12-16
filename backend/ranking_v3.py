@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 import score as score_mod
+import evidence as evidence_mod
 
 _CONFIDENCE_ORDER = {"none": 0, "low": 1, "medium": 2, "high": 3}
 
@@ -36,25 +37,38 @@ def apply_v3_scores(rows: list[dict[str, Any]], config: Mapping[str, Any]) -> li
     ranking_cfg = config.get("ranking", {})
     weights = ranking_cfg.get("weights", {})
     thresholds = ranking_cfg.get("thresholds", {})
-    shortlist_cfg = ranking_cfg.get("shortlist", {})
+    shortlist_cfg = config.get("shortlist", {})
     score_mod.validate_investment_weights(weights)
     min_conf = str(shortlist_cfg.get("min_rent_confidence", "medium"))
     require_credible = bool(shortlist_cfg.get("require_credible", True))
     require_positive_nw = bool(shortlist_cfg.get("require_positive_net_worth", True))
     require_active = bool(shortlist_cfg.get("require_active", True))
     gross_cap = float(shortlist_cfg.get("max_gross_yield_pct", 0.0) or 0.0)
+    excluded_flags = {
+        str(flag) for flag in config.get("credibility", {}).get(
+            "excludes_from_default_shortlist", []
+        )
+    }
 
     for row in rows:
+        if "investment_data_eligible" not in row:
+            evidence_mod.qualify_row(row, config)
         if _num(row.get("monthly_rent")) is None:
             row["default_shortlist_eligible"] = "no"
+            row["default_shortlist_reason"] = "no_qualified_rent_estimate"
             continue
         nw = _num(row.get("net_worth_monthly"))
+        after_tax_cf = _num(row.get("recurring_after_tax_cash_flow"))
         components = {
             "net_worth_5y": score_mod.score_net_worth(
                 nw, float(thresholds.get("net_worth_perfect_monthly", 500)),
             ),
             "net_monthly_cash_flow": score_mod.score_cash_flow(
-                float(row.get("net_monthly_cash_flow") or 0),
+                float(
+                    after_tax_cf
+                    if after_tax_cf is not None
+                    else row.get("net_monthly_cash_flow") or 0
+                ),
                 float(thresholds.get("net_monthly_cash_flow_perfect", 500)),
             ),
             "net_rental_yield": score_mod.score_net_yield(
@@ -66,7 +80,12 @@ def apply_v3_scores(rows: list[dict[str, Any]], config: Mapping[str, Any]) -> li
                 float(thresholds.get("cash_on_cash_perfect", 10.0)),
             ),
             "rental_evidence": score_mod.score_rental_evidence(
-                int(_num(row.get("rent_listing_count")) or 0),
+                int(
+                    _num(row.get("compatible_rent_count"))
+                    or _num(row.get("independent_rent_count"))
+                    or _num(row.get("rent_sample_count"))
+                    or 0
+                ),
                 str(row.get("rent_confidence") or "none"),
                 full_credit_count=int(thresholds.get("rental_evidence_full_count", 20)),
                 confidence_scores=thresholds.get("rental_evidence_confidence_scores"),
@@ -99,20 +118,39 @@ def apply_v3_scores(rows: list[dict[str, Any]], config: Mapping[str, Any]) -> li
         adjusted = score_mod.compute_adjusted_score(revised, credibility)
 
         eligible = True
+        reasons: list[str] = []
+        if not bool(row.get("investment_data_eligible")):
+            eligible = False
+            reasons.append("investment_data_eligibility_failed")
+            if row.get("eligibility_reasons"):
+                reasons.extend(str(row.get("eligibility_reasons")).split("; "))
         if require_credible and row.get("credibility_eligible") != "yes":
             eligible = False
+            reasons.append("credibility_not_eligible")
         if not _min_confidence_ok(str(row.get("rent_confidence") or "none"), min_conf):
             eligible = False
+            reasons.append("rent_confidence_below_shortlist_threshold")
         if require_positive_nw and (nw is None or nw <= 0):
             eligible = False
+            reasons.append("net_worth_not_positive")
         if require_active and str(row.get("listing_status") or "").lower() != "active":
             eligible = False
+            reasons.append("not_live_active")
         if gross_cap > 0 and float(row.get("gross_yield_pct") or 0) > gross_cap:
             eligible = False
+            reasons.append("gross_yield_cap_exceeded")
         if str(row.get("verification_status") or "") in {"AI_FLAGGED", "REJECTED"}:
             eligible = False
+            reasons.append("verification_flagged_or_rejected")
         if str(row.get("ai_recommended_action") or "").upper() == "STOP":
             eligible = False
+            reasons.append("ai_recommended_stop")
+        hard_flags = {str(flag) for flag in (row.get("_hard_flags") or [])}
+        if excluded_flags and hard_flags & excluded_flags:
+            eligible = False
+            reasons.append(
+                "excluded_hard_flags:" + ",".join(sorted(hard_flags & excluded_flags))
+            )
 
         row.update({
             "revised_investment_score": round(revised, 2),
@@ -125,6 +163,7 @@ def apply_v3_scores(rows: list[dict[str, Any]], config: Mapping[str, Any]) -> li
             "stress_resilience_score": round(components["stress_resilience"], 2),
             "connectivity_age_score": round(components["connectivity_age"], 2),
             "default_shortlist_eligible": "yes" if eligible else "no",
+            "default_shortlist_reason": "; ".join(dict.fromkeys(reasons)),
             "_revised_investment_score_raw": revised,
             "_adjusted_score_raw": adjusted,
         })

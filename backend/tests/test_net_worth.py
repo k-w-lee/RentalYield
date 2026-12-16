@@ -18,6 +18,10 @@ BASE = dict(
     renovation_cost=20_000,
     owner_marginal_tax_percent=25,
     months=60,
+    # These tests reproduce the previous documented tax behaviour.  v3.1's
+    # default is expected_collected_rent; the legacy full-contract-rent mode
+    # remains available explicitly for reproducibility.
+    tax_model=nw.TAX_MODEL_LEGACY,
 )
 
 

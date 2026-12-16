@@ -33,9 +33,10 @@ def _num(value: Any) -> float | None:
     if value in (None, ""):
         return None
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return None
+    return number if number == number and abs(number) != float("inf") else None
 
 
 def _clean(value: Any) -> str:
@@ -107,12 +108,38 @@ def _net_worth_for_row(
     renovation_psf = float(cfg.get("renovation_cost_per_sqft", 30.0))
     owner_tax = float(cfg.get("owner_marginal_tax_percent", 25.0))
     months = int(cfg.get("months", 60))
+    tax_model = str(cfg.get("tax_model", nw.TAX_MODEL_EXPECTED))
     tenure = int(config.get("loan", {}).get("tenure_years", 35))
 
     maintenance_monthly = float(row["monthly_maintenance"])
-    sinking_monthly = maintenance_monthly * sinking_pct / 100.0
-    operating_costs = float(row["monthly_operating_costs"]) + sinking_monthly
+    sinking_monthly = (
+        float(row["monthly_sinking_fund"])
+        if _num(row.get("monthly_sinking_fund")) is not None
+        else maintenance_monthly * sinking_pct / 100.0
+    )
+    operating_costs = float(row["monthly_operating_costs"])
+    includes_sinking = row.get("monthly_operating_costs_includes_sinking")
+    if includes_sinking in (None, ""):
+        includes_sinking = _num(row.get("monthly_sinking_fund")) is not None
+    else:
+        includes_sinking = str(includes_sinking).strip().lower() in {
+            "true", "yes", "1",
+        }
+    if not includes_sinking:
+        # Legacy rows stored operating costs excluding sinking fund.
+        operating_costs += sinking_monthly
     renovation_cost = float(row["area_sqft"]) * renovation_psf
+    stress_rate = _num(row.get("stress_interest_rate_pct"))
+    if stress_rate is None:
+        stress_rate = float(config.get("loan", {}).get("stress_interest_rate_percent", 5.1))
+    repairs_reserve = float(_num(row.get("monthly_repairs")) or 0.0)
+    other_operating = sum(
+        float(_num(row.get(key)) or 0.0)
+        for key in (
+            "monthly_tax_insurance", "monthly_agent_fee",
+            "monthly_tenant_placement",
+        )
+    )
 
     try:
         result = nw.estimate_five_year_net_worth(
@@ -126,6 +153,16 @@ def _net_worth_for_row(
             renovation_cost=renovation_cost,
             owner_marginal_tax_percent=owner_tax,
             months=months,
+            tax_model=tax_model,
+            property_appreciation_percent=float(
+                cfg.get("property_appreciation_percent", 0.0)
+            ),
+            stress_annual_rate_pct=stress_rate,
+            purchase_price=float(price),
+            monthly_maintenance=maintenance_monthly,
+            monthly_sinking_fund=sinking_monthly,
+            monthly_repairs_reserve=repairs_reserve,
+            monthly_other_operating_costs=other_operating,
         )
     except (ValueError, TypeError) as exc:
         return None, str(exc)
@@ -134,6 +171,7 @@ def _net_worth_for_row(
     result["sinking_fund_monthly"] = sinking_monthly
     result["renovation_cost_per_sqft"] = renovation_psf
     result["tenure_years"] = tenure
+    result["stress_annual_rate_pct"] = stress_rate
     return result, None
 
 
@@ -266,6 +304,7 @@ def _prompt_for_scored(
         f"{_money(nw_result['total_capex'])} acquisition+renovation, "
         f"= {_money(nw_result['rounded_monthly_net_worth_improvement'])}/month average"
     )
+    tax_mode = nw_result.get("tax_model")
     v3_clause = ""
     if row.get("credibility_score") is not None:
         v3_clause = (
@@ -321,13 +360,17 @@ def _prompt_for_scored(
         f"5-year net-worth improvement calculation: {nw_calc}. "
         f"Net-worth assumptions: 0% appreciation; owner marginal rental-income "
         f"tax {tax_pct:g}% on positive taxable rental income after loan interest "
-        f"and eligible operating deductions (vacancy is not tax-deductible in "
-        f"this estimate); sinking fund {sinking_pct:g}% of maintenance; "
+        f"and eligible operating deductions; tax model {tax_mode} "
+        f"(in expected_collected_rent mode vacancy is not a deductible expense "
+        f"and is counted once by reducing expected receipts; the legacy "
+        f"full_contract_rent mode taxes full contractual rent while treating "
+        f"vacancy as a non-deductible buffer); sinking fund {sinking_pct:g}% of maintenance; "
         f"assessment tax, quit rent and insurance are included in operating "
         f"costs; acquisition and assumed renovation/furnishing "
         f"{_money(nw_result['total_renovation_cost'])} at RM{renovation_psf:g} psf "
         f"are spread over {months} months; loan principal and down payment are "
-        f"not treated as expenses. "
+        f"not treated as expenses; principal repayment is an equity conversion, "
+        f"so wealth creation = after-tax cash flow + principal - capex allocation. "
         f"Shortlist eligible: {_clean(row.get('shortlist_eligible')) or 'no'}. "
         f"{v3_clause}"
         f"System notes: {_clean(row.get('data_notes')) or 'none'}. "
@@ -377,6 +420,65 @@ def add_analysis_columns(
     assert nw_result is not None
     row[NET_WORTH_COLUMN] = int(nw_result["rounded_monthly_net_worth_improvement"])
     row["net_worth_monthly"] = int(nw_result["rounded_monthly_net_worth_improvement"])
+    row["net_worth_unrounded_monthly"] = nw_result["average_monthly_wealth_creation_5y"]
+    row["legacy_net_worth_monthly"] = nw_result[
+        "legacy_average_monthly_net_worth_improvement"
+    ]
+    row["monthly_contract_rent"] = nw_result["monthly_contract_rent"]
+    row["expected_collected_rent"] = nw_result["monthly_expected_collected_rent"]
+    row["monthly_sinking_fund"] = nw_result["monthly_sinking_fund"]
+    row["monthly_repairs_reserve"] = nw_result["monthly_repairs_reserve"]
+    row["monthly_other_operating_costs"] = nw_result[
+        "monthly_other_operating_costs"
+    ]
+    row["monthly_mortgage_payment"] = nw_result["monthly_mortgage_payment"]
+    row["average_monthly_principal_5y"] = nw_result["average_monthly_principal_5y"]
+    row["average_monthly_interest_5y"] = nw_result["average_monthly_interest_5y"]
+    row["average_monthly_rental_tax_5y"] = nw_result["average_monthly_rental_tax_5y"]
+    row["recurring_after_tax_cash_flow"] = nw_result["recurring_after_tax_cash_flow"]
+    row["acquisition_costs"] = nw_result["acquisition_costs"]
+    row["renovation_furnishing_costs"] = nw_result["renovation_furnishing_costs"]
+    row["total_initial_cash_invested_including_renovation"] = nw_result[
+        "total_initial_cash_invested_including_renovation"
+    ]
+    row["capital_efficiency_5y"] = nw_result.get("capital_efficiency_5y")
+    row["monthly_acquisition_renovation_allocation"] = nw_result[
+        "monthly_acquisition_and_renovation_allocation"
+    ]
+    row["average_monthly_wealth_creation_5y"] = nw_result[
+        "average_monthly_wealth_creation_5y"
+    ]
+    row["cumulative_wealth_creation_5y"] = nw_result[
+        "cumulative_wealth_creation_5y"
+    ]
+    row["outstanding_loan_after_5y"] = nw_result["outstanding_loan_after_5y"]
+    row["wealth_creation_reconciliation_residual"] = nw_result[
+        "wealth_creation_reconciliation_residual"
+    ]
+    row["stress_after_tax_cash_flow"] = nw_result["stress_after_tax_cash_flow"]
+    row["tax_model"] = nw_result["tax_model"]
+    row["financial_model_version"] = "3.1"
+    row[PROMPT_COLUMN] = _prompt_for_scored(row, config, nw_result)
+    return row
+
+
+def refresh_prompt(
+    row: dict[str, Any], config: Mapping[str, Any],
+    *, missing_reason: str | None = None,
+) -> dict[str, Any]:
+    """Rebuild only the copy-ready prompt after final scoring.
+
+    Financial fields and net worth are not modified, so ranking state remains
+    exactly what qualified it.
+    """
+    if missing_reason:
+        row[PROMPT_COLUMN] = _prompt_for_missing(row, missing_reason, config)
+        return row
+    nw_result, missing = _net_worth_for_row(row, config)
+    if missing:
+        row[PROMPT_COLUMN] = _prompt_for_missing(row, missing, config)
+        return row
+    assert nw_result is not None
     row[PROMPT_COLUMN] = _prompt_for_scored(row, config, nw_result)
     return row
 
@@ -386,4 +488,5 @@ __all__ = [
     "NET_WORTH_COLUMN",
     "ANALYSIS_COLUMNS",
     "add_analysis_columns",
+    "refresh_prompt",
 ]

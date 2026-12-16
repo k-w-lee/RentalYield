@@ -1,7 +1,8 @@
 # PRD: PropertyGuru Rental Yield Scraper & Shortlist Engine
 
-**Version:** 3.0
+**Version:** 3.1
 **Date:** 2026-12-16
+**Status:** v3.1 evidence-qualified remediation implemented
 **Scope:** Kuala Lumpur and Selangor residential apartments, condominiums, flats and service residences priced RM100,000–RM1,000,000 (configurable)
 
 ## 1. Purpose
@@ -531,7 +532,301 @@ python -m unittest discover -s backend/tests -v
 - Automated monthly run notifications.
 - Optional live availability check for shortlisted listings (partially implemented via Stage 2 detail pages).
 
-## 14. Change log
+## 14. v3.1 evidence-qualified remediation (normative)
+
+v3.1 supersedes earlier sections where they conflict. The guiding rule is
+**evidence before return**: credibility scores order and prioritise
+investigation; they are not the ranking gate.
+
+### 14.1 Explicit evidence states
+
+Each sale row carries:
+
+`data_integrity_valid`, `semantic_price_status` (SUPPORTED / UNRESOLVED /
+INVALID), `project_identity_status`, `opportunity_eligible`,
+`price_reference_eligible`, `price_evidence_status`, `rent_estimate_eligible`,
+`investment_data_eligible`, `project_rank_eligible`,
+`material_review_required`, `verification_status`, `evidence_level`,
+`verification_freshness_status`, `eligibility_reasons`.
+
+`evidence.qualify_row()` is the single shared qualification function used by
+individual and project ranking. Profitability is applied *after*
+qualification. Evidence states are independent of investment score; a high
+score or AI confidence cannot override missing required evidence.
+
+### 14.2 Price provenance and semantics
+
+`pg_common.parse_price_details()` (implemented in `price_semantics.py`)
+retains `raw_price_primary`, `raw_price_fallback`, `raw_price_display`,
+`price_field_path`, `currency`, `payment_frequency`, `price_qualifier`,
+`price_semantic_type`, `parser_version`, `source_payload_hash` and
+`source_observed_at`. Supported semantic types are WHOLE_UNIT_ASK,
+STARTING_FROM, AUCTION_RESERVE, DEPOSIT, BOOKING_FEE, MONTHLY_INSTALMENT,
+MONTHLY_RENT, ROOM_OR_PARTIAL_SHARE and UNKNOWN.
+
+Rules:
+
+- Prefer explicit structured fields with supported semantics.
+- Never extract the first number from a marketing sentence. `RM350k` and
+  `RM1.2m` are parsed only when the currency/suffix is explicit.
+- Reject negative, zero, NaN and infinite prices; quarantine INVALID values.
+- Conflicting structured/displayed/fallback values beyond
+  `max(data_quality.price_disagreement_min_rm,
+  data_quality.price_disagreement_pct × asking price)` are UNRESOLVED.
+- A booking-fee or deposit mention does not turn an explicit whole-unit
+  asking price into that fee. Clause-aware matching is used.
+- Starting-from prices remain UNRESOLVED for the subject unit until
+  independently supported.
+- `area_unit_status` records sqft versus square metres. m² is converted using
+  10.7639104167 only when the original unit is known; unknown units remain
+  unresolved. Bedroom text such as `3+1` is preserved with status
+  `composite` rather than silently truncated.
+
+### 14.3 Search purposes
+
+ACQUISITION applies the configured RM100k–RM1m budget. MARKET_REFERENCE
+omits the investor budget filter, uses separate storage
+(`sale_reference_listings`) and is never injected into acquisition
+shortlists. `include_price=False` omits both `minPrice` and `maxPrice`.
+
+### 14.4 Canonical identity and deduplication
+
+Project identity prefers a stable source project/development ID, then a
+conservative state/district/project/phase/tower composite. Same-named
+projects in different locations never share rent or reference populations.
+Listings matching multiple incompatible projects are `AMBIGUOUS` and
+excluded until resolved.
+
+Confirmed duplicates are identical listing IDs, URLs or reliable physical
+unit identifiers. Equal project/price/bedroom/area is *not* a duplicate.
+Possible-duplicate clusters are reported without dropping distinct units.
+Representatives are selected by evidence quality, recency, semantic validity
+and identity — never by highest score or lowest price. Conflicting equally
+credible prices are flagged.
+
+### 14.5 Compatible rental estimation
+
+Rental observations live in `rent_observations`; project association lives in
+`rent_listing_projects`. A source listing cannot be reassigned by
+`INSERT OR REPLACE`; ambiguous associations are marked and excluded.
+Legacy v2 observations are migrated with raw fields preserved but unknown
+whole-unit/frequency semantics, so they are auditable but not automatically
+qualified.
+
+The subject-aware estimator requires: canonical project identity, whole-unit
+long-term monthly rental, matching bedroom count, compatible property/layout
+type, floor area inside the inclusive ±20% band
+(`rent_matching.area_tolerance_pct`), fresh observations, and independent
+rental-unit evidence. Unknown bedrooms are distinct from studios and do not
+borrow another bedroom group.
+
+Confidence uses independent compatible units: HIGH ≥5, MEDIUM 3–4, LOW 2,
+INDICATIVE 1, NONE 0. Only MEDIUM/HIGH qualify default rankings. The direct
+median and area-adjusted PSF estimate are compared; disagreement above
+`estimator_disagreement_pct` is flagged and the conservative estimate is
+used. The 5% asking-to-achieved haircut is applied exactly once. Project-wide
+rent volume remains a separately labelled liquidity proxy only. Expanded
+±30% area and cross-bedroom estimates are indicative and are not qualified
+financial estimates.
+
+### 14.6 Independent reference engine
+
+Reference populations are constructed independently of candidate scores:
+A. same-project same-segment transactions (minimum 3, max age 365 days;
+only when source data exists — never fabricated);
+B. fresh compatible same-project whole-unit asking prices (minimum 5);
+C. comparable nearby projects (minimum 10 independent observations across at
+least 3 projects; property class, tenure, age, location and size matched);
+D. previously qualified snapshots (historical context only);
+E. insufficient evidence.
+
+Asking-price references are labelled asking prices, not transactions or
+valuations. Small samples (1–4) compute an indicative discrepancy; a subject
+at least 35% below the indicative reference triggers material review but is
+not automatically labelled fraudulent. Zero comparables return insufficient
+evidence, never zero anomaly. Systematic clusters are reviewed against
+independent references using the configured low/high ratios; if no
+independent reference exists, the result remains REFERENCE_INSUFFICIENT.
+Cross-bedroom ratios are diagnostic only.
+
+Ordered processing is: raw/semantic validation → initial reference →
+ambiguity/bait resolution → final reference rebuild excluding rejected ads →
+final comparable statistics → scoring. Results are invariant to input row
+order.
+
+### 14.7 Contextual credibility
+
+English/Malay/Chinese detection is clause-aware. Examples:
+
+- "Not an auction" is not auction; "Bank auction reserve price RM350k" is.
+- "Lelong price, normal subsale" is ambiguous marketing (weak evidence).
+- "Selling RM350k, booking fee RM5k" is a whole-unit asking price with an
+  accompanying fee, not automatically bait.
+- "RM350k is only the deposit" is not a whole-unit asking price.
+- "Master room with attached bathroom" may describe a whole apartment;
+  "Master room for rent RM1,000" is a room rental.
+- "Urgent sale" and "below market" are not proof of fraud.
+
+Credibility scores are heuristic ordering aids, not probabilities. Each
+anomaly retains source field/text snippets, parsed/displayed values,
+comparable references, timestamps, decision reasons, verification method and
+whether evidence is direct/indirect/unresolved. `data_integrity_audit.csv`
+retains provenance, parser decisions, identity decisions, reference
+membership and rejection reasons; rejected raw search cards are retained in
+`sale_rejected_listings`.
+
+### 14.8 Verification and AI control
+
+Evidence levels are SEARCH_CARD_ONLY, LIVE_PAGE_ONLY, DETAIL_FIELDS_MATCHED,
+AGENT_CONFIRMED and DOCUMENT_CONFIRMED. A live page proves only that a page
+was accessible at observation time. Freshness statuses are ACTIVE, INACTIVE,
+PRICE_CHANGED, CHECK_FAILED and NOT_CHECKED. HTTP blocking, timeouts, CAPTCHA
+and parser failures are CHECK_FAILED, not INACTIVE.
+
+Default ages: sale 30 days, rent 30 days, detail 14 days, sale/rent gap 30
+days. A fresh individual detail observation may refresh that listing only;
+it never refreshes the project or market snapshot. Offline rescore restores
+fresh cached detail evidence with original timestamps and expires outdated
+evidence.
+
+Detail verification budget is split 50% promising / 30% suspicious / 20%
+deterministic stratified quality control. AI (DeepSeek) is used only where
+deterministic evidence leaves material semantic ambiguity. By default
+`verification.ai.auto_apply_corrected_price` is false; AI proposals are
+stored separately as `proposed_price`. A corrected price is promoted only
+when retained detail evidence confirms the same listing/unit identity and
+whole-unit sale semantics. A URL plus confidence is insufficient. Accepted
+corrections recompute financial fields, references, anomalies, eligibility,
+rankings and project aggregation.
+
+### 14.9 Segment-first project ranking
+
+Segments include canonical project, bedrooms, layout type, property type and
+a fixed configurable size band. A unit enters qualified segment statistics
+only when `project_rank_eligible` is true (shared qualification): semantic and
+numeric integrity, supported identity, whole-unit price, recent active
+materially matched detail, MEDIUM/HIGH compatible rent confidence, at least
+three independent compatible rentals, freshness, gross yield within the
+configurable 15% unit cap, and finite internally consistent financial fields.
+
+Agent/source concentration (max 40% from one source group; unknown agents do
+not count as known independent agents) is applied before the final minimum of
+five units. Segments also require five independent compatible rental units.
+Default wealth-building ranking requires positive median five-year wealth
+creation and at least 60% of qualified units with positive wealth creation.
+Negative-return units remain in the sample; they are not filtered before
+medians or positive-rate calculations. A separate data-qualified but
+unattractive category is retained.
+
+Best Projects reports the strongest qualifying segment, the number of other
+qualifying segments, segment price range, marginal medians/quartiles,
+evidence coverage and a representative listing near the segment median. It
+never presents the strongest segment as the whole-project average. Median
+price, rent and yield are separate marginal statistics and are not a
+synthetic property. Capital efficiency is reported separately as
+5Y cumulative modelled wealth creation / total initial cash invested; it is
+not IRR or CAGR.
+
+### 14.10 Financial semantics
+
+The principal/interest treatment is unchanged:
+
+```
+MortgagePayment_t = Interest_t + Principal_t
+PreTaxRecurringCF_t = CollectedRent_t - RecurringOperatingCosts_t - MortgagePayment_t
+AfterTaxRecurringCF_t = PreTaxRecurringCF_t - RentalIncomeTax_t
+WealthCreation_t = AfterTaxRecurringCF_t + Principal_t
+                   - AllocatedAcquisitionAndRenovationCosts_t
+```
+
+Tax modes:
+
+- `expected_collected_rent` (default): expected receipts reduce contractual
+  rent by the vacancy buffer; vacancy is not separately deducted as an
+  expense and is not double-counted. Tax is on expected receipts less loan
+  interest and deductible non-vacancy operating costs.
+- `full_contract_rent_conservative`: legacy reproducibility; taxes full
+  contractual rent while vacancy remains a non-deductible economic buffer.
+
+The legacy cash-flow bridge is explicit:
+`NW = LegacyCF + AveragePrincipal - SinkingFund - Tax - CapexAllocation`.
+Down payment is not an expense or a gain; principal is not added twice.
+Loans with zero interest, zero principal, shorter than five years or early
+payoff use the actual scheduled payments for each month. Cash-on-cash uses a
+clearly identified invested-capital denominator that includes renovation/
+furnishing where applicable. Outputs expose monthly contract rent, expected
+collected rent, maintenance, sinking fund, repairs, other operating costs,
+mortgage payment, average principal/interest/tax, after-tax cash flow,
+acquisition/renovation costs, total initial cash, monthly allocation,
+five-year average/cumulative wealth creation, outstanding loan, reconciliation
+residual and stress after-tax cash flow. Legacy columns are preserved.
+
+### 14.11 History and snapshots
+
+A calculation run is distinct from an independently refreshed, qualified
+market observation. `runs` records `run_kind`, `source_snapshot_id`,
+`observation_period`, sale/rent watermarks, `evidence_coverage`,
+`data_quality_version`, `financial_model_version`, `configuration_hash` and
+`qualifying_history_observation`. Repeated rescoring over the same sale/rent
+observations does not create new observation months. Historical consistency
+uses only qualifying independent monthly observations, requires three for a
+historical ranking and six for stronger confidence, and keeps current and
+historical confidence separate. Missing months are never zero returns.
+Segment identities and compatible model versions must match.
+
+### 14.12 Collection coverage
+
+Search coverage records expected pages, pages fetched, reported result
+count, parsed count, rejected count by reason, coverage status
+(COMPLETE / CAPPED / PARTIAL / FAILED / CONFIRMED_ZERO_RESULT),
+search-parameter hash and observation timestamp. A capped keyword search is
+not full-market coverage and never purges unseen listings. Failed,
+interrupted, capped and confirmed-zero searches do not trigger destructive
+purges. Resumed runs require compatible search parameters and pagination
+state. The number of covered areas is not presented as a percentage of the
+market.
+
+### 14.13 Configuration authority
+
+`scraping.load_config()` validates types, ranges, threshold ordering,
+contradictory settings and scoring weights via `config_validation.py`. The
+top-level `shortlist` section is the single individual-shortlist eligibility
+source; the overlapping legacy `ranking.shortlist` block is rejected. Every
+new key is consumed (see inline comments in `backend/config.yaml` and the
+remediation report). `net_worth_5y.property_appreciation_percent` must be 0
+for the default wealth metric.
+
+### 14.14 Outputs
+
+CSV outputs: `top_shortlist.csv`, `best_project_ranking.csv`,
+`project_segment_ranking.csv`, `opportunity_watchlist.csv`,
+`market_reference_comparables.csv`, `data_integrity_audit.csv`,
+`rental_match_audit.csv`, `project_history.csv`, `suspicious_listings.csv`,
+`verification_audit.csv`, `run_metadata.json`, plus the existing sale/rent
+and area-progress files.
+
+Workbook sheets: Best Projects (concise), Project Segments, Top Shortlist,
+Opportunity Watchlist, Project History, Data Quality, Suspicious Listings
+and Verification Audit. Rate exports expose numerator and denominator.
+An empty qualified shortlist or project ranking is a valid result; thresholds
+are never relaxed merely to populate a table.
+
+## 15. Change log
+
+### v3.1 — 2026-12-16
+
+- Introduced explicit evidence states and shared investment-data qualification; credibility is no longer the only ranking gate.
+- Added provenance-aware price parsing and semantic price types; persisted raw prices, parser version, payload hash and source observation time.
+- Fixed acquisition vs market-reference search purposes and `include_price=False`; reference data is stored separately.
+- Added canonical project identity/ambiguity handling, conservative unit deduplication, possible-duplicate reporting and price-conflict flags.
+- Migrated rent cache v2 to canonical observations/associations and replaced project-wide rent fallback with subject-aware compatible-unit estimation and confidence thresholds.
+- Added an independent reference engine with same-project/nearby-project hierarchy, small-sample review, cluster-contamination review and order-invariant processing.
+- Made credibility matching clause-aware and multilingual; separated hard flags, unresolved semantics, anomalies, scarcity and material review.
+- Added evidence levels and verification freshness statuses; fixed offline cache reuse/expiry; added 50/30/20 verification budget and AI price-correction validation (auto-apply off by default).
+- Rebuilt project ranking as segment-first, with agent concentration before sample minimums, live-active/detail gates, per-unit yield cap, positive wealth filters and unattractive/unresolved categories.
+- Extended the financial model with tax modes, full wealth-creation decomposition, loan-schedule reconciliation, wealth-creation identity, capital efficiency and explicit legacy bridges.
+- Added qualified-history semantics, segment snapshots, coverage metadata and new audit/ranking outputs and workbook sheets.
+- Added v3.1 regression tests (T01–T78) and updated superseded legacy test contracts with documented previous/new behaviour.
 
 ### v2.0 — 2026-12-16
 

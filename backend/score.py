@@ -30,6 +30,16 @@ INVESTMENT_WEIGHT_KEYS = (
     "connectivity_age",
 )
 
+PROJECT_WEIGHT_KEYS = (
+    "median_net_worth_5y",
+    "median_after_tax_cash_flow",
+    "lower_quartile_net_worth",
+    "historical_consistency",
+    "median_net_yield",
+    "stress_resilience",
+    "evidence_reliability",
+)
+
 
 def validate_weights(weights: Mapping[str, float]) -> None:
     """Ensure all seven weights exist, are non-negative and sum to 1."""
@@ -61,6 +71,35 @@ def validate_investment_weights(weights: Mapping[str, float]) -> None:
     total = sum(float(weights[key]) for key in INVESTMENT_WEIGHT_KEYS)
     if abs(total - 1.0) > 1e-6:
         raise ValueError(f"Investment weights must sum to 1.0, got {total:.6f}")
+
+
+def validate_project_weights(weights: Mapping[str, float]) -> None:
+    """Validate the project-segment investment weights (v3.1)."""
+    missing = [key for key in PROJECT_WEIGHT_KEYS if key not in weights]
+    if missing:
+        raise ValueError(f"Missing project weights: {', '.join(missing)}")
+    extra = sorted(set(weights) - set(PROJECT_WEIGHT_KEYS))
+    if extra:
+        raise ValueError(f"Unknown project weights: {', '.join(extra)}")
+    for key in PROJECT_WEIGHT_KEYS:
+        if float(weights[key]) < 0:
+            raise ValueError(f"Project weight {key!r} cannot be negative")
+    total = sum(float(weights[key]) for key in PROJECT_WEIGHT_KEYS)
+    if abs(total - 1.0) > 1e-6:
+        raise ValueError(f"Project weights must sum to 1.0, got {total:.6f}")
+
+
+def bounded_score(value: float, scale: float, *, maximum: float = 10.0) -> float:
+    """Strictly increasing, bounded normalisation for project components.
+
+    Unlike a hard threshold, this never assigns identical maximum scores to
+    materially different outcomes.  Non-positive values score zero.
+    """
+    if scale <= 0:
+        raise ValueError("scale must be positive")
+    if value <= 0:
+        return 0.0
+    return maximum * (value / (value + scale))
 
 
 def _linear_score(value: float, perfect: float, zero: float) -> float:
@@ -280,8 +319,11 @@ def compute_adjusted_score(revised_investment_score: float, credibility_score: f
 __all__ = [
     "WEIGHT_KEYS",
     "INVESTMENT_WEIGHT_KEYS",
+    "PROJECT_WEIGHT_KEYS",
     "validate_weights",
     "validate_investment_weights",
+    "validate_project_weights",
+    "bounded_score",
     "score_cash_flow",
     "score_net_yield",
     "score_net_worth",

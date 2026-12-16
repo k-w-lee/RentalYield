@@ -11,6 +11,11 @@ scraper:
   max_keyword_pages: 5           # cap for areas without a PG district code
   max_rent_pages: 1              # direct project search; top 20 relevance results
   rent_request_delay_seconds: 0.5
+  # Consumed by scraper.scrape_rent_for_projects(): projects with enough sale
+  # coverage but fewer than the high-confidence rent count may fetch more
+  # pages, stopping when the count is adequate or this budget is exhausted.
+  adaptive_rent_max_pages: 3
+  adaptive_rent_request_budget: 30
   rent_cache_ttl_days: 31        # monthly runs refresh stale project rents
 
 # User agents rotated per request
@@ -68,6 +73,12 @@ net_worth_5y:
   renovation_cost_per_sqft: 30.0     # assumed basic rental-ready works/furnishing
   months: 60
   property_appreciation_percent: 0.0 # per instruction; no appreciation assumed
+  # Consumed by net_worth.py / analysis_columns.py.  EXPECTED_COLLECTED_RENT
+  # taxes completed receipts after the vacancy buffer is removed from rent
+  # (vacancy is not also deducted as an expense).  The legacy mode is retained
+  # only for reproducibility: it taxes full contractual rent and treats
+  # vacancy as a non-deductible economic buffer.
+  tax_model: expected_collected_rent
   # Assessment tax + quit rent + insurance are in costs.tax_insurance_monthly.
   # The tax estimate applies the marginal rate to positive taxable rental
   # income after loan interest and eligible operating deductions. Vacancy is
@@ -147,47 +158,48 @@ ranking:
     rental_evidence_confidence_weight: 0.40
     connectivity_weight: 0.60
     building_age_weight: 0.40
-  shortlist:
-    min_rent_confidence: medium
-    require_credible: true
-    require_positive_net_worth: true
-    require_active: true
-    # Retain the v2.1 market-plausibility guard: genuine Klang Valley
-    # high-rise gross yields are far below this. It is a guard on rent data,
-    # not a price-anomaly exclusion. Set 0 to disable.
-    max_gross_yield_pct: 15.0
 
 # Best-project aggregation. Current-evidence qualification uses the two unit
 # minima; historical consistency requires independent monthly snapshots.
 project_ranking:
   weights:
-    median_net_worth_5y: 0.30
-    median_net_monthly_cash_flow: 0.20
+    median_net_worth_5y: 0.25
+    median_after_tax_cash_flow: 0.20
+    lower_quartile_net_worth: 0.15
     historical_consistency: 0.15
-    listing_credibility: 0.10
-    median_net_rental_yield: 0.10
-    rental_market_evidence: 0.10
-    stress_resilience: 0.05
+    median_net_yield: 0.10
+    stress_resilience: 0.10
+    evidence_reliability: 0.05
   thresholds:
     min_credible_sale_units: 5
     min_rental_comparables: 5
-    # Optional stricter guards. Defaults follow the PRD's explicit thresholds:
-    # unit-level rent confidence is reflected in scores/risk, not silently
-    # dropped; projects with negative median NW / high median yields remain
-    # ranked so the Positive-Net-Worth-Rate and Suspicious-Rate columns are
-    # meaningful. Set these to "medium"/15.0/true to require stricter quality.
-    min_unit_rent_confidence: none
-    max_median_gross_yield_pct: 0.0
+    min_unit_rent_confidence: medium
+    max_unit_gross_yield_pct: 15
+    max_median_gross_yield_pct: 15
+    min_independent_agents: 3
+    max_agent_sample_share: 0.40
+    min_positive_net_worth_rate_pct: 60
     min_snapshots: 3
     strong_snapshots: 6
     positive_month_weight: 0.60
     performance_stability_weight: 0.40
-  # To stop one agent's many ads from dominating a project median, each agent
-  # contributes at most this many units to the median sample. All unique
-  # credible units are still counted in the "Unique Credible Sale Units"
-  # column. Use 0 to disable the cap.
+  # Consumed by project_ranking.py.  A project's strongest qualifying segment
+  # is reported as the project row; the full segment table is retained.
+  segments:
+    size_bands:
+      - [0, 499]
+      - [500, 749]
+      - [750, 999]
+      - [1000, 1299]
+      - [1300, 1599]
+      - [1600, 1999]
+      - [2000, 2499]
+      - [2500, 2999]
+      - [3000, 3999]
+      - [4000, 999999]
   max_units_per_agent: 5
-  require_positive_median_net_worth: false
+  require_live_active: true
+  require_positive_median_net_worth: true
 
 # Selective stage-2/3 verification. Deterministic checks run for every listing;
 # detail pages and DeepSeek are budgeted and cached.
@@ -196,7 +208,11 @@ verification:
     enabled: true
     max_promising: 300
     max_suspicious: 80
-    cache_ttl_days: 30
+    max_total_checks: 380
+    promising_share: 0.50
+    suspicious_share: 0.30
+    quality_control_share: 0.20
+    cache_ttl_days: 14
     request_delay_seconds: 0.5
     timeout_seconds: 30
     user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -220,6 +236,10 @@ verification:
     classification_real_min_confidence: 0.80
     classification_flag_min_confidence: 0.70
     corrected_price_min_confidence: 0.85
+    # Consumed by v3_pipeline.py.  Off by default: AI-proposed corrected
+    # prices are retained separately as proposed_price until an independent
+    # source confirms the same listing/unit identity and price semantics.
+    auto_apply_corrected_price: false
     ambiguous_risk_levels: [MEDIUM, HIGH, CRITICAL]
     web_search:
       enabled: false
@@ -232,18 +252,63 @@ verification:
 # Persistent monthly snapshots for project history and repeated-run dedup.
 history:
   database: market_history.db
+  # Consumed by history.py / v3_pipeline.py to compare snapshots.
+  data_quality_version: "3.1"
+  financial_model_version: "3.1"
 
 rent:
   achieved_haircut_percent: 5.0      # asking rent -> conservative achieved rent
-  min_psf_comparables: 3             # minimum rent samples for a size-adjusted fallback
-  psf_fallback_max_bedrooms: 3       # larger units need an actual same-bedroom rent
 
 shortlist:
   size: 20
   min_rent_confidence: medium        # exclude single-comp/low-confidence rents
+  require_credible: true
+  require_positive_net_worth: true
+  require_active: true
   max_gross_yield_pct: 15.0          # above this, flag as likely data/tenant anomaly
   max_verification_checks: 300       # live URL checks when --verify-shortlist
   verification_delay_seconds: 0.5
+
+# Independent comparable reference population (reference_engine.py,
+# credibility.py).  Asking-price references are never transactions.
+# min_same_segment_comps / min_transaction_comps / min_external_comps /
+# min_external_projects / transaction_max_age_days control the reference
+# hierarchy; small_sample_review_discount_pct and the three ratio keys control
+# review triggers.  All are consumed in reference_engine.py.
+market_reference:
+  use_acquisition_price_filter: false  # scraper.py: reference searches omit the RM100k-1m budget
+  min_same_segment_comps: 5
+  min_transaction_comps: 3
+  min_external_comps: 10
+  min_external_projects: 3
+  transaction_max_age_days: 365
+  small_sample_review_discount_pct: 35
+  low_cluster_reference_ratio: 0.60
+  high_cluster_reference_ratio: 1.75
+  cross_segment_review_ratio: 0.50
+
+# Explicit evidence freshness and parser disagreement thresholds.
+data_quality:
+  max_sale_age_days: 30             # evidence.py
+  max_rent_age_days: 30             # rent_proxy.py / evidence.py
+  max_detail_age_days: 14           # verification.py / evidence.py
+  max_sale_rent_date_gap_days: 30   # evidence.py
+  price_disagreement_pct: 1         # price_semantics.py
+  price_disagreement_min_rm: 1000   # price_semantics.py
+
+# Subject-aware compatible rental matching (rent_proxy.py).
+# Every key below is consumed by RentLookup.lookup_compatible(); the
+# cross-bedroom flag only controls whether that explicitly-indicated
+# indicative fallback is allowed to be rank-eligible (default false).
+rent_matching:
+  area_tolerance_pct: 20
+  indicative_area_tolerance_pct: 30
+  min_medium_confidence_comps: 3
+  min_high_confidence_comps: 5
+  estimator_disagreement_pct: 15
+  cross_bedroom_fallback_rank_eligible: false
+  require_whole_unit: true
+  require_long_term_monthly_rent: true
 
 scoring:
   weights:

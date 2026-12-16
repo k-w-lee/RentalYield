@@ -23,6 +23,8 @@ import csv
 import json
 import logging
 import math
+import re
+import shutil
 import sqlite3
 import statistics
 import sys
@@ -37,10 +39,13 @@ import yaml
 from tqdm import tqdm
 
 import analysis_columns as analysis
+import config_validation
 import discover_districts as dd
 import env_utils
+import evidence as evidence_mod
 import excel_export
 import history as history_mod
+import identity
 import loan as loan_mod
 import pg_common as pgb
 import project_ranking
@@ -63,6 +68,11 @@ UNSCORED_SALES_CSV = OUTPUT_DIR / "unscored_sales_listings.csv"
 ALL_RENTALS_CSV = OUTPUT_DIR / "all_rentals_listings.csv"
 SHORTLIST_CSV = OUTPUT_DIR / "top_shortlist.csv"
 BEST_PROJECTS_CSV = OUTPUT_DIR / "best_project_ranking.csv"
+PROJECT_SEGMENTS_CSV = OUTPUT_DIR / "project_segment_ranking.csv"
+OPPORTUNITY_WATCHLIST_CSV = OUTPUT_DIR / "opportunity_watchlist.csv"
+MARKET_REFERENCE_CSV = OUTPUT_DIR / "market_reference_comparables.csv"
+DATA_INTEGRITY_AUDIT_CSV = OUTPUT_DIR / "data_integrity_audit.csv"
+RENTAL_MATCH_AUDIT_CSV = OUTPUT_DIR / "rental_match_audit.csv"
 SUSPICIOUS_CSV = OUTPUT_DIR / "suspicious_listings.csv"
 PROJECT_HISTORY_CSV = OUTPUT_DIR / "project_history.csv"
 VERIFICATION_AUDIT_CSV = OUTPUT_DIR / "verification_audit.csv"
@@ -79,6 +89,21 @@ ALLOWED_REGIONS = {"kualalumpur", "selangor"}
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _search_param_hash(url: str) -> str:
+    """Hash search parameters excluding the page number."""
+    try:
+        parsed = urlparse(url)
+        from urllib.parse import parse_qsl, urlencode
+        params = [
+            (key, value) for key, value in parse_qsl(parsed.query)
+            if key != "page"
+        ]
+        canonical = f"{parsed.path}?{urlencode(sorted(params))}"
+    except Exception:
+        canonical = str(url)
+    return __import__("hashlib").sha1(canonical.encode("utf-8")).hexdigest()[:16]
 
 
 def _age_days(value: str | None) -> int | None:
@@ -99,6 +124,7 @@ def load_config() -> dict:
     """Load and validate config.yaml."""
     with open(CONFIG_FILE, encoding="utf-8") as handle:
         config = yaml.safe_load(handle) or {}
+    config_validation.validate_config(config)
     weights = config.get("scoring", {}).get("weights", {})
     score_mod.validate_weights(weights)
     score_mod.validate_investment_weights(
@@ -134,6 +160,34 @@ def create_state_schema(db_path: str) -> None:
     names exist in both KL and Selangor, so those rows collided and one state's
     progress could skip the other. The new key includes state.
     """
+    backup_path = None
+    pg = Path(db_path)
+    if pg.exists() and pg.stat().st_size > 0:
+        try:
+            probe = sqlite3.connect(db_path)
+            try:
+                tables = {
+                    row[0] for row in probe.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                sale_columns = {
+                    row[1] for row in probe.execute("PRAGMA table_info(sale_listings)")
+                }
+            finally:
+                probe.close()
+            if "sale_listings" in tables and "raw_price_primary" not in sale_columns:
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                backup_path = pg.with_name(
+                    f"{pg.stem}.v1-backup-{stamp}{pg.suffix}"
+                )
+                shutil.copy2(pg, backup_path)
+                log.warning(
+                    "Backed up legacy scrape state to %s before v3.1 migration.",
+                    backup_path,
+                )
+        except sqlite3.Error:
+            backup_path = None
     conn = sqlite3.connect(db_path)
     try:
         old_state = None
@@ -152,6 +206,14 @@ def create_state_schema(db_path: str) -> None:
                 last_page INTEGER NOT NULL DEFAULT 0,
                 total_pages INTEGER NOT NULL DEFAULT 0,
                 scraped_at TEXT,
+                coverage_status TEXT DEFAULT '',
+                search_param_hash TEXT DEFAULT '',
+                expected_pages INTEGER DEFAULT 0,
+                pages_fetched INTEGER DEFAULT 0,
+                reported_result_count INTEGER DEFAULT 0,
+                parsed_count INTEGER DEFAULT 0,
+                rejected_count_json TEXT DEFAULT '{}',
+                observation_at TEXT,
                 PRIMARY KEY (state, area_name, listing_type)
             );
 
@@ -174,7 +236,101 @@ def create_state_schema(db_path: str) -> None:
                 listing_region TEXT,
                 listing_district TEXT,
                 listing_meta_json TEXT,
-                scraped_at TEXT
+                scraped_at TEXT,
+                raw_price_primary TEXT,
+                raw_price_fallback TEXT,
+                raw_price_display TEXT,
+                price_field_path TEXT,
+                currency TEXT,
+                payment_frequency TEXT,
+                price_qualifier TEXT,
+                price_semantic_type TEXT,
+                price_semantic_status TEXT,
+                parser_version TEXT,
+                source_payload_hash TEXT,
+                source_observed_at TEXT,
+                area_source_value REAL,
+                area_source_unit TEXT,
+                area_unit_status TEXT,
+                bedrooms_raw TEXT,
+                bedrooms_status TEXT,
+                layout_type TEXT,
+                transaction_type TEXT,
+                transaction_type_status TEXT,
+                source_project_id TEXT,
+                canonical_project_id TEXT,
+                project_identity_status TEXT,
+                search_purpose TEXT,
+                price_original REAL,
+                price_corrected_by_ai TEXT,
+                price_correction_status TEXT,
+                price_correction_reason TEXT,
+                price_correction_verified_at TEXT,
+                price_correction_evidence_hash TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS sale_rejected_listings (
+                listing_id INTEGER,
+                listing_url TEXT,
+                state TEXT,
+                area_name TEXT,
+                rejection_reason TEXT,
+                scraped_at TEXT,
+                source_payload_hash TEXT,
+                raw_payload_json TEXT,
+                PRIMARY KEY (listing_id, rejection_reason, scraped_at)
+            );
+
+            CREATE TABLE IF NOT EXISTS sale_reference_listings (
+                listing_id INTEGER PRIMARY KEY,
+                listing_url TEXT,
+                project_name TEXT NOT NULL,
+                price REAL,
+                area_sqft REAL,
+                bedrooms INTEGER,
+                bathrooms INTEGER,
+                address TEXT,
+                state TEXT,
+                area_name TEXT,
+                district_code TEXT,
+                build_year INTEGER,
+                property_type TEXT,
+                tenure TEXT,
+                listing_agent TEXT,
+                listing_region TEXT,
+                listing_district TEXT,
+                listing_meta_json TEXT,
+                scraped_at TEXT,
+                raw_price_primary TEXT,
+                raw_price_fallback TEXT,
+                raw_price_display TEXT,
+                price_field_path TEXT,
+                currency TEXT,
+                payment_frequency TEXT,
+                price_qualifier TEXT,
+                price_semantic_type TEXT,
+                price_semantic_status TEXT,
+                parser_version TEXT,
+                source_payload_hash TEXT,
+                source_observed_at TEXT,
+                area_source_value REAL,
+                area_source_unit TEXT,
+                area_unit_status TEXT,
+                bedrooms_raw TEXT,
+                bedrooms_status TEXT,
+                layout_type TEXT,
+                transaction_type TEXT,
+                transaction_type_status TEXT,
+                source_project_id TEXT,
+                canonical_project_id TEXT,
+                project_identity_status TEXT,
+                search_purpose TEXT,
+                price_original REAL,
+                price_corrected_by_ai TEXT,
+                price_correction_status TEXT,
+                price_correction_reason TEXT,
+                price_correction_verified_at TEXT,
+                price_correction_evidence_hash TEXT
             );
         """)
 
@@ -184,6 +340,44 @@ def create_state_schema(db_path: str) -> None:
         ):
             if column not in _table_columns(conn, "sale_listings"):
                 conn.execute(f"ALTER TABLE sale_listings ADD COLUMN {column} {definition}")
+
+        sale_migrations = {
+            "raw_price_primary": "TEXT", "raw_price_fallback": "TEXT",
+            "raw_price_display": "TEXT", "price_field_path": "TEXT",
+            "currency": "TEXT", "payment_frequency": "TEXT",
+            "price_qualifier": "TEXT", "price_semantic_type": "TEXT",
+            "price_semantic_status": "TEXT", "parser_version": "TEXT",
+            "source_payload_hash": "TEXT", "source_observed_at": "TEXT",
+            "area_source_value": "REAL", "area_source_unit": "TEXT",
+            "area_unit_status": "TEXT", "bedrooms_raw": "TEXT",
+            "bedrooms_status": "TEXT", "layout_type": "TEXT",
+            "transaction_type": "TEXT", "transaction_type_status": "TEXT",
+            "source_project_id": "TEXT", "canonical_project_id": "TEXT",
+            "project_identity_status": "TEXT", "search_purpose": "TEXT",
+            "price_original": "REAL",
+            "price_corrected_by_ai": "TEXT",
+            "price_correction_status": "TEXT",
+            "price_correction_reason": "TEXT",
+            "price_correction_verified_at": "TEXT",
+            "price_correction_evidence_hash": "TEXT",
+        }
+        for column, definition in sale_migrations.items():
+            if column not in _table_columns(conn, "sale_listings"):
+                conn.execute(f"ALTER TABLE sale_listings ADD COLUMN {column} {definition}")
+
+        state_migrations = {
+            "coverage_status": "TEXT DEFAULT ''",
+            "search_param_hash": "TEXT DEFAULT ''",
+            "expected_pages": "INTEGER DEFAULT 0",
+            "pages_fetched": "INTEGER DEFAULT 0",
+            "reported_result_count": "INTEGER DEFAULT 0",
+            "parsed_count": "INTEGER DEFAULT 0",
+            "rejected_count_json": "TEXT DEFAULT '{}'",
+            "observation_at": "TEXT",
+        }
+        for column, definition in state_migrations.items():
+            if column not in _table_columns(conn, "scrape_state"):
+                conn.execute(f"ALTER TABLE scrape_state ADD COLUMN {column} {definition}")
 
         if old_state:
             old_rows = conn.execute(
@@ -213,6 +407,9 @@ def create_state_schema(db_path: str) -> None:
         conn.executescript("""
             CREATE INDEX IF NOT EXISTS idx_sale_project ON sale_listings (project_name);
             CREATE INDEX IF NOT EXISTS idx_sale_area ON sale_listings (area_name, state);
+            CREATE INDEX IF NOT EXISTS idx_sale_canonical ON sale_listings (canonical_project_id);
+            CREATE INDEX IF NOT EXISTS idx_reference_canonical
+                ON sale_reference_listings (canonical_project_id);
         """)
         conn.commit()
     finally:
@@ -225,7 +422,9 @@ def get_scrape_state(
     conn = sqlite3.connect(db_path)
     try:
         row = conn.execute(
-            "SELECT completed, last_page, total_pages, scraped_at FROM scrape_state "
+            "SELECT completed, last_page, total_pages, scraped_at, coverage_status, "
+            "search_param_hash, expected_pages, pages_fetched, reported_result_count, "
+            "parsed_count, rejected_count_json, observation_at FROM scrape_state "
             "WHERE state = ? AND area_name = ? AND listing_type = ?",
             (state, area_name, listing_type),
         ).fetchone()
@@ -238,12 +437,29 @@ def get_scrape_state(
         "last_page": row[1],
         "total_pages": row[2],
         "scraped_at": row[3],
+        "coverage_status": row[4] or "",
+        "search_param_hash": row[5] or "",
+        "expected_pages": row[6] or 0,
+        "pages_fetched": row[7] or 0,
+        "reported_result_count": row[8] or 0,
+        "parsed_count": row[9] or 0,
+        "rejected_count_json": row[10] or "{}",
+        "observation_at": row[11] or "",
     }
 
 
 def upsert_scrape_state(
     db_path: str, state: str, area_name: str, listing_type: str,
     completed: bool, last_page: int, total_pages: int,
+    *,
+    coverage_status: str = "",
+    search_param_hash: str = "",
+    expected_pages: int = 0,
+    pages_fetched: int = 0,
+    reported_result_count: int = 0,
+    parsed_count: int = 0,
+    rejected_counts: Mapping[str, int] | None = None,
+    observation_at: str | None = None,
 ) -> None:
     conn = sqlite3.connect(db_path)
     try:
@@ -251,10 +467,16 @@ def upsert_scrape_state(
             conn.execute(
                 """INSERT OR REPLACE INTO scrape_state
                    (state, area_name, listing_type, completed, last_page,
-                    total_pages, scraped_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    total_pages, scraped_at, coverage_status, search_param_hash,
+                    expected_pages, pages_fetched, reported_result_count,
+                    parsed_count, rejected_count_json, observation_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (state, area_name, listing_type, int(completed), last_page,
-                 total_pages, utc_now_iso()),
+                 total_pages, utc_now_iso(), coverage_status, search_param_hash,
+                 expected_pages, pages_fetched, reported_result_count,
+                 parsed_count,
+                 json.dumps(dict(rejected_counts or {}), sort_keys=True),
+                 observation_at or utc_now_iso()),
             )
     finally:
         conn.close()
@@ -292,51 +514,137 @@ def upsert_sale_listings(
     if not listings:
         return
     when = scraped_at or utc_now_iso()
-    rows = [
-        (
-            item.get("listing_id"), item.get("listing_url"),
-            item.get("project_name", ""), item.get("price"),
-            item.get("area_sqft"), item.get("bedrooms"), item.get("bathrooms"),
-            item.get("address", ""), item.get("state", ""),
-            item.get("area_name", ""), item.get("district_code", ""),
-            item.get("build_year"), item.get("property_type", ""),
-            item.get("tenure", ""), item.get("listing_agent", ""),
-            item.get("listing_region", ""), item.get("listing_district", ""),
-            item.get("listing_meta_json", ""),
-            when,
-        )
-        for item in listings
-    ]
+    _upsert_listing_table("sale_listings", db_path, listings, when)
+
+
+SALE_LISTING_COLUMNS = [
+    "listing_id", "listing_url", "project_name", "price", "area_sqft",
+    "bedrooms", "bathrooms", "address", "state", "area_name", "district_code",
+    "build_year", "property_type", "tenure", "listing_agent",
+    "listing_region", "listing_district", "listing_meta_json", "scraped_at",
+    "raw_price_primary", "raw_price_fallback", "raw_price_display",
+    "price_field_path", "currency", "payment_frequency", "price_qualifier",
+    "price_semantic_type", "price_semantic_status", "parser_version",
+    "source_payload_hash", "source_observed_at", "area_source_value",
+    "area_source_unit", "area_unit_status", "bedrooms_raw", "bedrooms_status",
+    "layout_type", "transaction_type", "transaction_type_status",
+    "source_project_id", "canonical_project_id", "project_identity_status",
+    "search_purpose", "price_original", "price_corrected_by_ai",
+    "price_correction_status", "price_correction_reason",
+    "price_correction_verified_at", "price_correction_evidence_hash",
+]
+
+
+def _listing_row(item: Mapping[str, Any], when: str) -> tuple:
+    return (
+        item.get("listing_id"), item.get("listing_url"),
+        item.get("project_name", ""), item.get("price"),
+        item.get("area_sqft"), item.get("bedrooms"), item.get("bathrooms"),
+        item.get("address", ""), item.get("state", ""),
+        item.get("area_name", ""), item.get("district_code", ""),
+        item.get("build_year"), item.get("property_type", ""),
+        item.get("tenure", ""), item.get("listing_agent", ""),
+        item.get("listing_region", ""), item.get("listing_district", ""),
+        item.get("listing_meta_json", ""), when,
+        item.get("raw_price_primary", ""), item.get("raw_price_fallback", ""),
+        item.get("raw_price_display", ""), item.get("price_field_path", ""),
+        item.get("currency", ""), item.get("payment_frequency", ""),
+        item.get("price_qualifier", ""), item.get("price_semantic_type", ""),
+        item.get("price_semantic_status", ""), item.get("parser_version", ""),
+        item.get("source_payload_hash", ""), item.get("source_observed_at", ""),
+        item.get("area_source_value"), item.get("area_source_unit", ""),
+        item.get("area_unit_status", ""), item.get("bedrooms_raw", ""),
+        item.get("bedrooms_status", ""), item.get("layout_type", ""),
+        item.get("transaction_type", ""),
+        item.get("transaction_type_status", ""),
+        item.get("source_project_id", ""),
+        item.get("canonical_project_id", ""),
+        item.get("project_identity_status", ""),
+        item.get("search_purpose", "acquisition"),
+        item.get("price_original"), item.get("price_corrected_by_ai", "no"),
+        item.get("price_correction_status", ""),
+        item.get("price_correction_reason", ""),
+        item.get("price_correction_verified_at", ""),
+        item.get("price_correction_evidence_hash", ""),
+    )
+
+
+def _upsert_listing_table(
+    table: str, db_path: str, listings: list[dict], when: str,
+) -> None:
+    if not listings:
+        return
+    rows = [_listing_row(item, when) for item in listings]
+    placeholders = ", ".join("?" for _ in SALE_LISTING_COLUMNS)
+    update_clause = ", ".join(
+        f"{column}=excluded.{column}"
+        for column in SALE_LISTING_COLUMNS if column != "listing_id"
+    )
     conn = sqlite3.connect(db_path)
     try:
         with conn:
             conn.executemany(
-                """INSERT INTO sale_listings
-                   (listing_id, listing_url, project_name, price, area_sqft,
-                   bedrooms, bathrooms, address, state, area_name, district_code,
-                   build_year, property_type, tenure, listing_agent,
-                    listing_region, listing_district, listing_meta_json, scraped_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(listing_id) DO UPDATE SET
-                    listing_url=excluded.listing_url,
-                    project_name=excluded.project_name,
-                    price=excluded.price,
-                    area_sqft=excluded.area_sqft,
-                    bedrooms=excluded.bedrooms,
-                    bathrooms=excluded.bathrooms,
-                    address=excluded.address,
-                    state=excluded.state,
-                    area_name=excluded.area_name,
-                    district_code=excluded.district_code,
-                    build_year=excluded.build_year,
-                    property_type=excluded.property_type,
-                    tenure=excluded.tenure,
-                    listing_agent=excluded.listing_agent,
-                    listing_region=excluded.listing_region,
-                    listing_district=excluded.listing_district,
-                    listing_meta_json=excluded.listing_meta_json,
-                    scraped_at=excluded.scraped_at""",
+                f"""INSERT INTO {table}
+                    ({", ".join(SALE_LISTING_COLUMNS)})
+                    VALUES ({placeholders})
+                    ON CONFLICT(listing_id) DO UPDATE SET {update_clause}""",
                 rows,
+            )
+    finally:
+        conn.close()
+
+
+def upsert_reference_listings(
+    db_path: str, listings: list[dict], scraped_at: str | None = None,
+) -> None:
+    """Store market-reference observations separately from acquisition data."""
+    if not listings:
+        return
+    _upsert_listing_table(
+        "sale_reference_listings", db_path, listings,
+        scraped_at or utc_now_iso(),
+    )
+
+
+def get_all_reference_listings(db_path: str) -> list[dict]:
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            "SELECT * FROM sale_reference_listings ORDER BY scraped_at DESC, listing_id DESC"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    finally:
+        conn.close()
+    return [dict(row) for row in rows]
+
+
+def record_rejected_sale_entries(
+    db_path: str, entries: list[dict],
+) -> None:
+    """Persist raw search-card rejections for root-cause audit (never scored)."""
+    if not entries:
+        return
+    conn = sqlite3.connect(db_path)
+    try:
+        with conn:
+            conn.executemany(
+                """INSERT OR REPLACE INTO sale_rejected_listings
+                   (listing_id, listing_url, state, area_name, rejection_reason,
+                    scraped_at, source_payload_hash, raw_payload_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        item.get("listing_id"), item.get("listing_url", ""),
+                        item.get("state", ""), item.get("area_name", ""),
+                        item.get("rejection_reason", ""),
+                        item.get("scraped_at") or utc_now_iso(),
+                        item.get("source_payload_hash", ""),
+                        item.get("raw_payload_json", ""),
+                    )
+                    for item in entries
+                ],
             )
     finally:
         conn.close()
@@ -374,59 +682,142 @@ def purge_stale_area_listings(db_path: str, state: str, area_name: str, before: 
 def build_sale_url(
     district_code: str | None, area_name: str | None,
     page: int = 1, config: dict | None = None,
+    purpose: str = "acquisition",
 ) -> str:
     """Sale URL. Uses district code when available, otherwise a real keyword."""
     return pgb.build_search_url(
         "sale", page,
         district_code=district_code,
         freetext=None if district_code else area_name,
-        config=config,
+        config=config, purpose=purpose,
+        include_price=False if purpose == "market_reference" else None,
     )
 
 
-def parse_sale_listing(
+def _sale_layout(title: str, bedrooms: int | None) -> str:
+    text = title.lower()
+    for token, label in (
+        ("dual key", "dual_key"), ("dual-key", "dual_key"),
+        ("duplex", "duplex"), ("penthouse", "penthouse"),
+        ("soho", "soho"), ("studio", "studio"),
+    ):
+        if token in text:
+            return label
+    if bedrooms == 0:
+        return "studio"
+    return "standard"
+
+
+def parse_sale_listing_detailed(
     entry: dict, area_name: str, state: str,
     district_code: str | None, config: Mapping[str, Any] | None = None,
-) -> dict | None:
-    """Parse one sale listing from the current PropertyGuru card schema."""
+    *, mode: str = "acquisition", observed_at: str | None = None,
+) -> tuple[dict | None, str, dict[str, Any]]:
+    """Parse a sale card and return ``(row, rejection_reason, raw_meta)``.
+
+    Rejections are explicit so raw payloads can be retained for audit.
+    """
+    listing_data: dict[str, Any] = {}
     try:
         listing_data = entry.get("listingData", {}) or {}
         listing_id = listing_data.get("id")
+        price_details = pgb.parse_price_details(
+            entry, listing_purpose="sale", observed_at=observed_at,
+            config=config,
+        )
+        raw_meta = {
+            "listing_id": listing_id,
+            "listing_url": listing_data.get("url", "") or "",
+            "source_payload_hash": price_details.get("source_payload_hash", ""),
+            "raw_payload_json": json.dumps(
+                entry, ensure_ascii=False, separators=(",", ":"), default=str,
+            ),
+        }
         if not listing_id:
-            return None
+            return None, "missing_listing_id", raw_meta
 
         type_code = pgb.listing_type_code(entry)
         if type_code and str(type_code).upper() not in {"SALE", "NEW"}:
-            return None
+            return None, "wrong_transaction_type", raw_meta
+        if str(type_code or "").upper() == "NEW":
+            transaction_type = "NEW_LAUNCH"
+        elif str(type_code or "").upper() == "SALE":
+            transaction_type = "SUBSALE"
+        else:
+            transaction_type = "UNKNOWN"
+        transaction_type_status = "UNKNOWN" if transaction_type == "UNKNOWN" else "CONFIRMED"
 
-        price = pgb.parse_price(entry)
+        if price_details.get("price_semantic_status") == "INVALID":
+            return None, "price_semantics_not_whole_unit_sale_price", raw_meta
+        price = _num(price_details.get("price"))
+        if price is None or price <= 0 or not math.isfinite(price):
+            return None, "price_missing_or_non_positive", raw_meta
+        if not (MIN_SALE_PRICE <= price <= MAX_SALE_PRICE):
+            return None, "price_outside_broad_sanity_range", raw_meta
         cfg = (config or {}).get("scraper", {})
-        min_price = float(cfg.get("min_price", 100_000))
-        max_price = float(cfg.get("max_price", 1_000_000))
-        if not (max(MIN_SALE_PRICE, min_price) <= price <= min(max_price, MAX_SALE_PRICE)):
-            return None
+        apply_acquisition_filter = mode == "acquisition" or bool(
+            (config or {}).get("market_reference", {}).get(
+                "use_acquisition_price_filter", False
+            )
+        )
+        if apply_acquisition_filter:
+            min_price = float(cfg.get("min_price", 100_000))
+            max_price = float(cfg.get("max_price", 1_000_000))
+            if not (min_price <= price <= max_price):
+                return None, "price_outside_acquisition_budget", raw_meta
 
         features = pgb.parse_listing_features(listing_data.get("listingFeatures"))
-        area_sqft = _num(listing_data.get("floorArea"))
-        if area_sqft is None:
-            area_sqft = features.get("area_sqft")
-        if not area_sqft or not (MIN_SALE_AREA_SQFT <= area_sqft <= MAX_SALE_AREA_SQFT):
-            return None
+        structured_area = _num(listing_data.get("floorArea"))
+        area_source_value = features.get("area_source_value")
+        area_source_unit = features.get("area_source_unit", "")
+        area_unit_status = features.get("area_unit_status", "unknown")
+        area_sqft = features.get("area_sqft")
+        if area_sqft is None and structured_area and area_source_value:
+            if abs(structured_area - float(area_source_value)) <= max(
+                1.0, float(area_source_value) * 0.02
+            ):
+                if area_unit_status == "sqm_converted":
+                    area_sqft = structured_area * pgb.SQFT_PER_SQM
+                elif area_unit_status == "sqft":
+                    area_sqft = structured_area
+        if area_sqft is None and structured_area and not area_source_value:
+            area_source_value = structured_area
+            area_unit_status = "unknown"
+        if (
+            area_sqft is not None and structured_area and area_source_value
+            and area_unit_status in {"sqft", "sqm_converted", "converted_sqm"}
+            and abs(float(area_source_value) - structured_area)
+            > max(10.0, float(area_source_value) * 0.05)
+        ):
+            # Conflicting displayed and structured areas: retain raw values,
+            # but do not silently choose one as sqft.
+            area_sqft = None
+            area_unit_status = "conflict"
+        if area_source_value is not None and float(area_source_value) <= 0:
+            return None, "area_missing_or_non_positive", raw_meta
+        if area_sqft is not None and not (
+            MIN_SALE_AREA_SQFT <= area_sqft <= MAX_SALE_AREA_SQFT
+        ):
+            return None, "area_outside_sanity_range", raw_meta
+        if area_source_value is None:
+            return None, "area_missing", raw_meta
 
-        bedrooms = _int(listing_data.get("bedrooms"))
-        if bedrooms is None:
-            bedrooms = features.get("bedrooms")
+        bedroom_source = (
+            listing_data.get("bedrooms")
+            if listing_data.get("bedrooms") not in (None, "")
+            else features.get("bedrooms_raw", features.get("bedrooms"))
+        )
+        bedroom_info = pgb.parse_bedroom_text(bedroom_source)
+        bedrooms = bedroom_info.get("bedrooms")
         bathrooms = _int(listing_data.get("bathrooms"))
         if bathrooms is None:
             bathrooms = features.get("bathrooms")
-        if bedrooms is not None and bedrooms < 0:
-            bedrooms = None
 
         standard = listing_data.get("additionalData", {}) or {}
         region = str(standard.get("regionText") or "").strip()
         if region and pgb.normalize_state(region) not in ALLOWED_REGIONS:
             log.debug("Skipping out-of-scope listing %s in %s", listing_id, region)
-            return None
+            return None, "out_of_scope_region", raw_meta
 
         property_type = (
             features.get("property_type")
@@ -434,7 +825,7 @@ def parse_sale_listing(
             or ""
         )
         if property_type and property_type.lower() not in pgb.ALLOWED_PROPERTY_TYPES:
-            return None
+            return None, "unsupported_property_type", raw_meta
 
         tenure = features.get("tenure")
         if not tenure:
@@ -455,12 +846,41 @@ def parse_sale_listing(
 
         agent_info = listing_data.get("agent", {}) or {}
         agent_name = agent_info.get("name", "") if isinstance(agent_info, dict) else ""
+        title = str(listing_data.get("localizedTitle") or "").strip()
+        property_data = listing_data.get("property", {}) or {}
+        property_name = str(
+            listing_data.get("propertyName") or property_data.get("name") or ""
+        ).strip()
+        project_name = property_name or title
+        source_project_id = str(
+            listing_data.get("propertyId")
+            or listing_data.get("developmentId")
+            or property_data.get("id")
+            or standard.get("propertyId")
+            or ""
+        ).strip()
+        identity_info = identity.project_identity({
+            "project_name": project_name, "state": state,
+            "source_project_id": source_project_id,
+        })
+        layout_type = _sale_layout(title, bedrooms)
         listing_meta = {
-            "listing_title": str(listing_data.get("localizedTitle") or "").strip(),
+            "listing_title": title,
+            "project_title_raw": title,
+            "property_name": property_name,
             "badges": listing_data.get("badges") or [],
             "features": listing_data.get("listingFeatures") or [],
             "price_pretty": listing_data.get("pricePretty"),
             "price_type": (standard.get("priceType") or ""),
+            "price_details": {
+                "price_semantic_type": price_details.get("price_semantic_type"),
+                "price_semantic_status": price_details.get("price_semantic_status"),
+                "price_qualifier": price_details.get("price_qualifier"),
+                "raw_price_primary": price_details.get("raw_price_primary"),
+                "raw_price_display": price_details.get("raw_price_display"),
+            },
+            "transaction_type": transaction_type,
+            "transaction_type_status": transaction_type_status,
             "agent": agent_info,
             "agent_agency": agent_info.get("agencyName") if isinstance(agent_info, dict) else "",
             "agent_license": agent_info.get("license") if isinstance(agent_info, dict) else "",
@@ -470,10 +890,12 @@ def parse_sale_listing(
         return {
             "listing_id": listing_id,
             "listing_url": listing_data.get("url", "") or "",
-            "project_name": str(listing_data.get("localizedTitle") or "").strip(),
+            "project_name": project_name,
             "price": float(price),
-            "area_sqft": float(area_sqft),
+            "area_sqft": float(area_sqft) if area_sqft is not None else None,
             "bedrooms": bedrooms,
+            "bedrooms_raw": bedroom_info.get("bedrooms_raw", ""),
+            "bedrooms_status": bedroom_info.get("bedrooms_status", "unknown"),
             "bathrooms": bathrooms,
             "address": listing_data.get("fullAddress", "") or "",
             "state": state,
@@ -481,6 +903,7 @@ def parse_sale_listing(
             "district_code": district_code or "",
             "build_year": int(build_year) if build_year else None,
             "property_type": property_type,
+            "layout_type": layout_type,
             "tenure": tenure,
             "listing_agent": agent_name,
             "listing_region": region,
@@ -488,10 +911,49 @@ def parse_sale_listing(
             "listing_meta_json": json.dumps(
                 listing_meta, ensure_ascii=False, separators=(",", ":"),
             ),
-        }
+            "raw_price_primary": price_details.get("raw_price_primary", ""),
+            "raw_price_fallback": price_details.get("raw_price_fallback", ""),
+            "raw_price_display": price_details.get("raw_price_display", ""),
+            "price_field_path": price_details.get("price_field_path", ""),
+            "currency": price_details.get("currency", ""),
+            "payment_frequency": price_details.get("payment_frequency", ""),
+            "price_qualifier": price_details.get("price_qualifier", ""),
+            "price_semantic_type": price_details.get("price_semantic_type", ""),
+            "price_semantic_status": price_details.get("price_semantic_status", ""),
+            "parser_version": price_details.get("parser_version", ""),
+            "source_payload_hash": price_details.get("source_payload_hash", ""),
+            "source_observed_at": price_details.get("source_observed_at", "") or "",
+            "area_source_value": area_source_value,
+            "area_source_unit": area_source_unit,
+            "area_unit_status": area_unit_status,
+            "transaction_type": transaction_type,
+            "transaction_type_status": transaction_type_status,
+            "source_project_id": source_project_id,
+            "canonical_project_id": identity_info["canonical_project_id"],
+            "project_identity_status": identity_info["status"],
+            "search_purpose": mode,
+        }, "", raw_meta
     except Exception as exc:
         log.warning("Failed to parse sale listing: %s", exc)
-        return None
+        return None, f"parser_exception:{type(exc).__name__}", {
+            "listing_id": listing_data.get("id"),
+            "listing_url": listing_data.get("url", "") or "",
+            "source_payload_hash": "",
+            "raw_payload_json": json.dumps(entry, ensure_ascii=False, default=str),
+        }
+
+
+def parse_sale_listing(
+    entry: dict, area_name: str, state: str,
+    district_code: str | None, config: Mapping[str, Any] | None = None,
+    *, mode: str = "acquisition", observed_at: str | None = None,
+) -> dict | None:
+    """Backward-compatible wrapper around the detailed parser."""
+    row, _reason, _meta = parse_sale_listing_detailed(
+        entry, area_name, state, district_code, config,
+        mode=mode, observed_at=observed_at,
+    )
+    return row
 
 
 def maintenance_psf_for(property_type: str, config: Mapping[str, Any]) -> float:
@@ -532,11 +994,23 @@ def verify_listing_live(
         return result
     result["final_url"] = getattr(response, "url", "")
     if getattr(response, "status_code", None) != 200:
-        result["status"] = "inactive"
+        status_code = getattr(response, "status_code", 0)
+        result["status"] = "inactive" if status_code in {404, 410} else "check_failed"
         result["reason"] = f"HTTP {getattr(response, 'status_code', '?')}"
+        return result
+    if re.search(
+        r"(?i)captcha|access denied|request blocked|verify you are human",
+        str(getattr(response, "text", "") or ""),
+    ):
+        result["status"] = "check_failed"
+        result["reason"] = "CAPTCHA or access-block page"
         return result
     try:
         page_data, _ = pgb.extract_page_payload(response.text)
+        if not page_data:
+            result["status"] = "check_failed"
+            result["reason"] = "no page data (parser or access failure)"
+            return result
         data = (page_data or {}).get("data", {}) or {}
         listing_data = data.get("listingData") or {}
         live_id = listing_data.get("listingId")
@@ -661,39 +1135,83 @@ def scrape_sale_page(
 def scrape_sale_area(
     state: str, area_name: str, district_code: str | None,
     config: dict, scraper: cloudscraper.CloudScraper,
-    db_path: str, resume: bool = True,
+    db_path: str, resume: bool = True, *, purpose: str = "acquisition",
 ) -> int:
-    """Scrape all sale pages for one area. Returns parsed listing count."""
+    """Scrape all sale pages for one area. Returns parsed listing count.
+
+    Coverage is recorded explicitly.  A capped keyword search is never
+    recorded as completed full-market coverage and never purges unseen
+    listings.  Reference-mode ingestion writes to separate storage and does
+    not reapply the investor acquisition price filter.
+    """
     cfg = config.get("scraper", {})
     delay = float(cfg.get("request_delay_seconds", 2))
     max_keyword_pages = int(cfg.get("max_keyword_pages", 5))
     started_at = utc_now_iso()
+    listing_type_key = "sale" if purpose == "acquisition" else "sale_reference"
 
-    state_info = get_scrape_state(db_path, state, area_name)
+    state_info = get_scrape_state(db_path, state, area_name, listing_type_key)
     last_page = 0
     total_pages = 0
-    if resume and state_info and not state_info["completed"]:
+    using_keyword = not district_code
+    initial_url = build_sale_url(
+        None if using_keyword else district_code, area_name, 1, config, purpose,
+    )
+    search_param_hash = _search_param_hash(initial_url)
+    if (
+        resume and state_info and not state_info["completed"]
+        and state_info.get("search_param_hash") in {"", search_param_hash}
+    ):
         last_page = state_info["last_page"]
         total_pages = state_info["total_pages"]
         log.info("Resuming %s [%s] from page %s/%s", area_name, state, last_page + 1, total_pages)
+    elif resume and state_info and state_info.get("search_param_hash") not in {
+        "", search_param_hash,
+    }:
+        log.warning(
+            "Search parameters changed for %s [%s]; resetting pagination state",
+            area_name, state,
+        )
 
     page = last_page + 1
     max_pages = max_keyword_pages if not district_code else 999
     if total_pages > 0:
         max_pages = min(max_pages, total_pages)
     listings_count = 0
-    using_keyword = not district_code
+    pages_fetched = 0
+    reported_result_count = 0
+    rejected_counts: dict[str, int] = {}
+    coverage_status = "IN_PROGRESS"
+    completed = False
+    rejected_entries: list[dict[str, Any]] = []
 
     log.info("→ %s [%s] %s", area_name, state, district_code or "(keyword)")
 
     while True:
         url = build_sale_url(None if using_keyword else district_code, area_name, page, config)
+        if purpose != "acquisition":
+            url = build_sale_url(
+                None if using_keyword else district_code, area_name, page, config,
+                purpose,
+            )
         result = scrape_sale_page(url, scraper, delay, int(cfg.get("max_retries", 3)))
         if result is None:
             log.error("Failed to scrape %s page %s; leaving area incomplete", area_name, page)
+            coverage_status = "FAILED" if pages_fetched == 0 else "PARTIAL"
+            upsert_scrape_state(
+                db_path, state, area_name, listing_type_key, False, page,
+                total_pages, coverage_status=coverage_status,
+                search_param_hash=search_param_hash,
+                expected_pages=total_pages, pages_fetched=pages_fetched,
+                reported_result_count=reported_result_count,
+                parsed_count=listings_count, rejected_counts=rejected_counts,
+                observation_at=utc_now_iso(),
+            )
             break
 
         listings_raw, new_total, current_page, result_count = result
+        pages_fetched += 1
+        reported_result_count = max(reported_result_count, result_count)
 
         # A stale/invalid live district code should fall back to keyword search
         # instead of silently recording an empty area.
@@ -708,6 +1226,9 @@ def scrape_sale_area(
             using_keyword = True
             district_code = None
             max_pages = max_keyword_pages
+            search_param_hash = _search_param_hash(
+                build_sale_url(None, area_name, 1, config, purpose)
+            )
             continue
 
         total_pages = new_total if new_total > 0 else total_pages
@@ -716,30 +1237,86 @@ def scrape_sale_area(
 
         if total_pages == 0 and not listings_raw:
             log.info("No listings found for %s", area_name)
-            upsert_scrape_state(db_path, state, area_name, "sale", True, page, 0)
-            if not resume:
-                purged = purge_stale_area_listings(db_path, state, area_name, started_at)
-                if purged:
-                    log.info("  purged %s stale listings for %s", purged, area_name)
+            coverage_status = "CONFIRMED_ZERO_RESULT"
+            upsert_scrape_state(
+                db_path, state, area_name, listing_type_key, True, page, 0,
+                coverage_status=coverage_status,
+                search_param_hash=search_param_hash,
+                expected_pages=0, pages_fetched=pages_fetched,
+                reported_result_count=reported_result_count,
+                parsed_count=listings_count, rejected_counts=rejected_counts,
+                observation_at=utc_now_iso(),
+            )
+            # A confirmed zero-result search is not used to purge data: a
+            # changed upstream filter can also produce zero results.
             break
 
         parsed = []
         for entry in listings_raw:
-            item = parse_sale_listing(entry, area_name, state, district_code, config)
+            observed_at = utc_now_iso()
+            item, reason, raw_meta = parse_sale_listing_detailed(
+                entry, area_name, state, district_code, config,
+                mode=purpose, observed_at=observed_at,
+            )
             if item:
                 parsed.append(item)
-        upsert_sale_listings(db_path, parsed)
+            else:
+                rejected_counts[reason] = rejected_counts.get(reason, 0) + 1
+                rejected_entries.append({
+                    "listing_id": raw_meta.get("listing_id"),
+                    "listing_url": raw_meta.get("listing_url", ""),
+                    "state": state,
+                    "area_name": area_name,
+                    "rejection_reason": reason,
+                    "scraped_at": observed_at,
+                    "source_payload_hash": raw_meta.get("source_payload_hash", ""),
+                    "raw_payload_json": raw_meta.get("raw_payload_json", ""),
+                })
+        if purpose == "acquisition":
+            upsert_sale_listings(db_path, parsed)
+        else:
+            upsert_reference_listings(db_path, parsed)
         listings_count += len(parsed)
-        upsert_scrape_state(db_path, state, area_name, "sale", False, page, total_pages)
+        upsert_scrape_state(
+            db_path, state, area_name, listing_type_key, False, page, total_pages,
+            coverage_status="IN_PROGRESS",
+            search_param_hash=search_param_hash,
+            expected_pages=total_pages, pages_fetched=pages_fetched,
+            reported_result_count=reported_result_count,
+            parsed_count=listings_count, rejected_counts=rejected_counts,
+            observation_at=utc_now_iso(),
+        )
 
         if page >= max_pages:
             label = f" [{district_code}]" if district_code else ""
-            log.info(
-                "Completed %s [%s]: %s parsed on %s/%s pages%s",
-                area_name, state, listings_count, page, total_pages, label,
+            capped = bool(
+                (total_pages and page < total_pages)
+                or (total_pages == 0 and using_keyword)
             )
-            upsert_scrape_state(db_path, state, area_name, "sale", True, page, total_pages)
-            if not resume:
+            if capped:
+                coverage_status = "CAPPED"
+                completed = False
+            else:
+                coverage_status = "COMPLETE"
+                completed = True
+            log.info(
+                "%s %s [%s]: %s parsed on %s/%s pages%s",
+                coverage_status, area_name, state, listings_count, page,
+                total_pages, label,
+            )
+            upsert_scrape_state(
+                db_path, state, area_name, listing_type_key, completed, page,
+                total_pages, coverage_status=coverage_status,
+                search_param_hash=search_param_hash,
+                expected_pages=total_pages, pages_fetched=pages_fetched,
+                reported_result_count=reported_result_count,
+                parsed_count=listings_count, rejected_counts=rejected_counts,
+                observation_at=utc_now_iso(),
+            )
+            if (
+                not resume and completed and purpose == "acquisition"
+                and (reported_result_count > 0 or total_pages > 0)
+            ):
                 purged = purge_stale_area_listings(db_path, state, area_name, started_at)
                 if purged:
                     log.info("  purged %s stale listings for %s", purged, area_name)
@@ -747,28 +1324,41 @@ def scrape_sale_area(
 
         page += 1
 
+    if rejected_entries:
+        record_rejected_sale_entries(db_path, rejected_entries)
     return listings_count
 
 
 # ── Rent scraping ───────────────────────────────────────────────────────────
 
 def collect_unique_projects(db_path: str) -> list[dict]:
-    """Unique sale project names, excluding marketing-copy 'titles'."""
+    """Canonical sale projects, excluding marketing-copy 'titles'."""
     conn = sqlite3.connect(db_path)
     try:
         rows = conn.execute(
-            "SELECT DISTINCT project_name, COUNT(*) AS n FROM sale_listings "
-            "WHERE TRIM(project_name) != '' GROUP BY project_name ORDER BY n DESC"
+            "SELECT canonical_project_id, project_name, state, COUNT(*) AS n "
+            "FROM sale_listings WHERE TRIM(project_name) != '' "
+            "GROUP BY canonical_project_id, project_name, state ORDER BY n DESC"
         ).fetchall()
     finally:
         conn.close()
     projects = []
     skipped = 0
-    for project_name, _ in rows:
+    seen: set[str] = set()
+    for project_id, project_name, state, count in rows:
         if pgb.is_marketing_title(project_name):
             skipped += 1
             continue
-        projects.append({"project_name": project_name})
+        canonical = project_id or identity.canonical_project_id(project_name, state)
+        if canonical in seen:
+            continue
+        seen.add(canonical)
+        projects.append({
+            "project_name": project_name,
+            "state": state or "",
+            "canonical_project_id": canonical,
+            "sale_listing_count": int(count or 0),
+        })
     if skipped:
         log.info("Skipped %s marketing-title project names during rent search", skipped)
     return projects
@@ -784,6 +1374,17 @@ def scrape_rent_for_projects(
     cfg = config.get("scraper", {})
     ttl = int(cfg.get("rent_cache_ttl_days", 31))
     max_pages = int(cfg.get("max_rent_pages", 2))
+    adaptive_max_pages = int(cfg.get("adaptive_rent_max_pages", max_pages))
+    adaptive_budget = int(cfg.get("adaptive_rent_request_budget", 0))
+    adaptive_used = 0
+    min_high_rent = int(
+        config.get("rent_matching", {}).get("min_high_confidence_comps", 5)
+    )
+    min_promising_sale_units = int(
+        config.get("project_ranking", {}).get("thresholds", {}).get(
+            "min_credible_sale_units", 5
+        )
+    )
     delay = float(cfg.get("rent_request_delay_seconds", 0.5))
     searched = refreshed = skipped = failed = 0
 
@@ -791,8 +1392,12 @@ def scrape_rent_for_projects(
                      bar_format="{desc}: {n_fmt}/{total_fmt} [{elapsed}<{remaining}]")
     for proj in rent_pbar:
         project_name = proj["project_name"]
+        canonical_project_id = proj.get("canonical_project_id")
+        state = proj.get("state")
         rent_pbar.set_postfix_str(project_name[:35], refresh=False)
-        if not refresh and rp.is_project_rent_fresh(db_path, project_name, ttl):
+        if not refresh and rp.is_project_rent_fresh(
+            db_path, project_name, ttl, canonical_project_id=canonical_project_id,
+        ):
             skipped += 1
             continue
 
@@ -800,9 +1405,35 @@ def scrape_rent_for_projects(
         try:
             listings, meta = rp.scrape_rent_by_project(
                 project_name, scraper, delay=delay, max_pages=max_pages, config=config,
+                canonical_project_id=canonical_project_id, state=state,
             )
+            # Adaptive extra pages only for projects with enough sale coverage
+            # whose compatible rent evidence is still below the high-confidence
+            # count.  The configured request budget is respected.
+            expected_pages = int(meta.get("expected_pages") or 0)
+            promising = int(proj.get("sale_listing_count") or 0) >= min_promising_sale_units
+            if (
+                promising
+                and len(listings) < min_high_rent
+                and adaptive_max_pages > max_pages
+                and adaptive_used < adaptive_budget
+                and expected_pages > max_pages
+            ):
+                extra_pages = min(
+                    adaptive_max_pages,
+                    max_pages + (adaptive_budget - adaptive_used),
+                )
+                if extra_pages > max_pages:
+                    adaptive_used += extra_pages - max_pages
+                    listings, meta = rp.scrape_rent_by_project(
+                        project_name, scraper, delay=delay,
+                        max_pages=extra_pages, config=config,
+                        canonical_project_id=canonical_project_id, state=state,
+                    )
             rp.replace_project_rents(
                 db_path, project_name, listings, searched_at=utc_now_iso(), meta=meta,
+                canonical_project_id=canonical_project_id, state=state,
+                config=config,
             )
             refreshed += 1
             if listings:
@@ -815,6 +1446,7 @@ def scrape_rent_for_projects(
     result = {
         "projects": len(projects), "searched": searched,
         "refreshed": refreshed, "skipped_fresh": skipped, "failed": failed,
+        "adaptive_extra_pages_used": adaptive_used,
     }
     log.info("Rent refresh summary: %s", result)
     return result
@@ -823,10 +1455,16 @@ def scrape_rent_for_projects(
 # ── Metrics and scoring ─────────────────────────────────────────────────────
 
 def deduplicate_listings(listings: list[dict]) -> list[dict]:
-    """Deduplicate by listing id, URL, then unit fingerprint."""
+    """Deduplicate only *confirmed* identical advertisements.
+
+    Two distinct units with identical price, bedrooms and area are retained.
+    A reliable physical-unit identifier (explicit unit token or photo hash)
+    may merge advertisements; a price/size fingerprint may not.  Possible
+    duplicate clusters are reported separately without dropping rows.
+    """
     seen_ids: set[Any] = set()
     seen_urls: set[str] = set()
-    seen_fingerprints: set[tuple] = set()
+    seen_physical: set[str] = set()
     deduped = []
     for item in listings:
         listing_id = item.get("listing_id")
@@ -840,16 +1478,17 @@ def deduplicate_listings(listings: list[dict]) -> list[dict]:
                 continue
             seen_urls.add(url)
 
-        price = item.get("price")
-        area = item.get("area_sqft")
-        if item.get("project_name") and price and area:
-            fingerprint = (
-                item["project_name"], round(float(price), 2),
-                item.get("bedrooms"), round(float(area)),
-            )
-            if fingerprint in seen_fingerprints:
-                continue
-            seen_fingerprints.add(fingerprint)
+        if item.get("project_name"):
+            if not item.get("canonical_project_id"):
+                item["canonical_project_id"] = identity.canonical_project_id(
+                    item.get("project_name", ""), item.get("state", ""),
+                )
+            physical = identity.possible_duplicate_key(item)
+            if physical:
+                if physical in seen_physical:
+                    continue
+                seen_physical.add(physical)
+            item["possible_duplicate_cluster_id"] = physical
         deduped.append(item)
     log.info("Dedup: %s → %s unique sale listings", len(listings), len(deduped))
     return deduped
@@ -930,22 +1569,167 @@ def _base_unscored(item: dict, reason: str) -> dict:
         "verification_source": "",
         "verification_checked_at": "",
         "default_shortlist_eligible": "no",
+        "price_semantic_type": item.get("price_semantic_type", ""),
+        "price_semantic_status": item.get("price_semantic_status", ""),
+        "price_qualifier": item.get("price_qualifier", ""),
+        "raw_price_primary": item.get("raw_price_primary", ""),
+        "raw_price_fallback": item.get("raw_price_fallback", ""),
+        "raw_price_display": item.get("raw_price_display", ""),
+        "price_field_path": item.get("price_field_path", ""),
+        "parser_version": item.get("parser_version", ""),
+        "source_payload_hash": item.get("source_payload_hash", ""),
+        "source_observed_at": item.get("source_observed_at", ""),
+        "area_unit_status": item.get("area_unit_status", ""),
+        "area_source_value": item.get("area_source_value"),
+        "area_source_unit": item.get("area_source_unit", ""),
+        "bedrooms_raw": item.get("bedrooms_raw", ""),
+        "bedrooms_status": item.get("bedrooms_status", ""),
+        "transaction_type": item.get("transaction_type", ""),
+        "transaction_type_status": item.get("transaction_type_status", ""),
+        "source_project_id": item.get("source_project_id", ""),
+        "layout_type": item.get("layout_type", ""),
+        "rent_confidence": "",
+        "rent_basis": "",
+        "rent_estimate_eligible": False,
+        "rent_exclusion_reason": "",
+        "compatible_rent_count": 0,
+        "independent_rent_count": 0,
     }
     row.update(_listing_meta_fields(item))
+    for field in UNSCORED_FIELDS:
+        row.setdefault(field, "")
     return row
+
+
+def _backfill_provenance(item: dict, config: Mapping[str, Any]) -> None:
+    """Recover retained metadata for legacy rows without inventing semantics."""
+    meta: dict[str, Any] = {}
+    try:
+        raw = item.get("listing_meta_json")
+        if raw:
+            meta = json.loads(raw) if isinstance(raw, str) else dict(raw)
+    except (TypeError, ValueError):
+        meta = {}
+    if item.get("price_semantic_status") not in {"SUPPORTED", "UNRESOLVED", "INVALID"}:
+        price_value = item.get("price")
+        if price_value not in (None, ""):
+            entry = {
+                "listingData": {
+                    "id": item.get("listing_id"),
+                    "localizedTitle": meta.get("listing_title") or item.get("project_name", ""),
+                    "price": {
+                        "value": price_value,
+                        **(
+                            {"pretty": meta.get("price_pretty")}
+                            if meta.get("price_pretty") else {}
+                        ),
+                    },
+                    "additionalData": {
+                        "priceType": meta.get("price_type") or "",
+                    },
+                },
+                "gaProduct": {},
+            }
+            details = pgb.parse_price_details(
+                entry, listing_purpose="sale", config=config,
+            )
+            item["price_semantic_type"] = details.get("price_semantic_type", "")
+            item["price_semantic_status"] = details.get("price_semantic_status", "")
+            item["price_qualifier"] = details.get("price_qualifier", "")
+            item["raw_price_primary"] = details.get("raw_price_primary", "")
+            item["raw_price_fallback"] = details.get("raw_price_fallback", "")
+            item["raw_price_display"] = details.get("raw_price_display", "")
+            item["price_field_path"] = details.get("price_field_path", "")
+            item["parser_version"] = (
+                f"{details.get('parser_version', '3.1.0')}+legacy_backfill"
+            )
+            item["source_payload_hash"] = details.get("source_payload_hash", "")
+            item["currency"] = details.get("currency", "")
+            item["payment_frequency"] = details.get("payment_frequency", "")
+        else:
+            item["price_semantic_status"] = "INVALID"
+    if not item.get("area_unit_status"):
+        features = pgb.parse_listing_features(meta.get("features"))
+        area = item.get("area_sqft")
+        feature_area = features.get("area_sqft")
+        if area and feature_area and abs(float(area) - float(feature_area)) <= max(
+            10.0, float(area) * 0.03
+        ):
+            item["area_source_value"] = features.get("area_source_value")
+            item["area_source_unit"] = features.get("area_source_unit", "")
+            item["area_unit_status"] = features.get("area_unit_status", "unknown")
+        else:
+            item["area_unit_status"] = "unknown"
+    if not item.get("transaction_type"):
+        item["transaction_type"] = meta.get("transaction_type") or "UNKNOWN"
+        item["transaction_type_status"] = meta.get("transaction_type_status") or (
+            "UNKNOWN" if item["transaction_type"] == "UNKNOWN" else "CONFIRMED"
+        )
+    if not item.get("source_project_id"):
+        item["source_project_id"] = meta.get("source_project_id") or ""
+    if not item.get("canonical_project_id"):
+        item["canonical_project_id"] = identity.canonical_project_id(
+            item.get("project_name", ""), item.get("state", ""),
+            source_project_id=item.get("source_project_id"),
+        )
+    if not item.get("bedrooms_raw"):
+        item["bedrooms_raw"] = str(item.get("bedrooms")) if item.get("bedrooms") is not None else ""
+    if not item.get("bedrooms_status"):
+        beds = _bedroom_count(item.get("bedrooms"))
+        item["bedrooms_status"] = (
+            "unknown" if beds is None else ("studio" if beds == 0 else "known")
+        )
+    if not item.get("layout_type"):
+        item["layout_type"] = _sale_layout(
+            str(meta.get("listing_title") or item.get("project_name") or ""),
+            _bedroom_count(item.get("bedrooms")),
+        )
+
+
+RENT_RESULT_FIELDS = (
+    "monthly_rent", "raw_median_asking_rent", "estimated_asking_rent",
+    "estimated_contract_rent", "indicative_estimated_contract_rent",
+    "rent_haircut_pct", "rent_source", "rent_basis", "rent_confidence",
+    "rent_sample_count", "compatible_rent_count", "independent_rent_count",
+    "rent_psf", "area_adjusted_asking_rent", "estimator_disagreement",
+    "estimator_disagreement_pct", "rent_estimate_eligible",
+    "rent_exclusion_reason", "matched_rent_listing_ids",
+    "matched_rent_unit_ids", "matched_area_min", "matched_area_max",
+    "matched_bedrooms", "rent_dispersion", "rent_dispersion_basis",
+    "rent_observation_age", "rent_data_as_of",
+    "indicative_area_expanded_asking_rent", "indicative_area_expanded_count",
+    "indicative_area_expanded_confidence",
+    "cross_bedroom_indicative_asking_rent", "cross_bedroom_indicative_count",
+    "cross_bedroom_indicative_confidence",
+    "cross_bedroom_indicative_rank_eligible",
+    "layout_unknown_count", "furnishing_unknown_count",
+    "property_type_unknown_count", "layout_assumption_disclosed",
+)
+
+
+def _attach_rent_fields(row: dict, rent: Mapping[str, Any]) -> None:
+    for key in RENT_RESULT_FIELDS:
+        if key in rent:
+            value = rent[key]
+            if isinstance(value, (list, tuple)):
+                value = "; ".join(str(item) for item in value)
+            row[key] = value
 
 
 def calculate_all_metrics(
     state_db: str, config: dict,
 ) -> tuple[list[dict], list[dict]]:
-    """Join clean rents, compute current-market financials and scores.
+    """Join compatible rents, compute financials and legacy scores.
 
-    Returns (scored_results, unscored_rows).
+    The reference engine and v3.1 eligibility are applied by the pipeline;
+    this function creates the row-level financial facts and conservative
+    compatible rent estimate.  Returns ``(scored, unscored)``.
     """
     loan_cfg = config.get("loan", {})
     costs_cfg = config.get("costs", {})
     rent_cfg = config.get("rent", {})
     acquisition_cfg = config.get("acquisition", {})
+    networth_cfg = config.get("net_worth_5y", {})
     scoring_cfg = config.get("scoring", {})
     weights = scoring_cfg.get("weights", {})
     thresholds = scoring_cfg.get("thresholds", {})
@@ -953,6 +1737,8 @@ def calculate_all_metrics(
     shortlist_cfg = config.get("shortlist", {})
     min_shortlist_confidence = str(shortlist_cfg.get("min_rent_confidence", "medium"))
     max_shortlist_gross_yield = float(shortlist_cfg.get("max_gross_yield_pct", 15.0))
+    sinking_pct = float(networth_cfg.get("sinking_fund_percent_of_maintenance", 10.0))
+    renovation_psf = float(networth_cfg.get("renovation_cost_per_sqft", 30.0))
 
     score_mod.validate_weights(weights)
     haircut = float(rent_cfg.get("achieved_haircut_percent", 5.0))
@@ -970,10 +1756,13 @@ def calculate_all_metrics(
     quality_max_year = int(thresholds.get("building_quality_max_year", pgb.current_year()))
 
     all_sale = deduplicate_listings(get_all_sale_listings(state_db))
+    for item in all_sale:
+        _backfill_provenance(item, config)
     rent_lookup = rp.RentLookup(
         str(RENT_CACHE_DB),
         min_psf_comparables=int(rent_cfg.get("min_psf_comparables", 3)),
         max_psf_fallback_bedrooms=int(rent_cfg.get("psf_fallback_max_bedrooms", 3)),
+        config=config,
     )
 
     valid_sale: list[dict] = []
@@ -987,6 +1776,11 @@ def calculate_all_metrics(
         if pgb.is_marketing_title(item.get("project_name", "")):
             unscored.append(_base_unscored(item, "marketing title used as project name"))
             continue
+        if item.get("price_semantic_status") != "SUPPORTED":
+            unscored.append(_base_unscored(
+                item, "sale price semantics are not a supported whole-unit price",
+            ))
+            continue
         valid_sale.append(item)
 
     # Comparable price/supply groups. Exclude the subject listing when
@@ -995,7 +1789,10 @@ def calculate_all_metrics(
     project_bed: dict[tuple[str, int], list[tuple[Any, float]]] = {}
     project_counts: dict[str, int] = {}
     for item in valid_sale:
-        project = item["project_name"]
+        project = item.get("canonical_project_id") or identity.canonical_project_id(
+            item.get("project_name", ""), item.get("state", ""),
+        )
+        item["canonical_project_id"] = project
         price = float(item["price"])
         area = float(item["area_sqft"])
         psf = price / area
@@ -1007,22 +1804,53 @@ def calculate_all_metrics(
 
     results: list[dict] = []
     for item in valid_sale:
-        project = item["project_name"]
+        project = item.get("canonical_project_id") or identity.canonical_project_id(
+            item.get("project_name", ""), item.get("state", ""),
+        )
         bedrooms = _bedroom_count(item.get("bedrooms"))
         area_sqft = float(item["area_sqft"])
         price = float(item["price"])
         psf = round(price / area_sqft, 2)
         listing_id = item["listing_id"]
 
-        rent = rent_lookup.lookup(project, bedrooms, area_sqft)
+        unit_token = item.get("unit_token") or identity.extract_unit_token(
+            item.get("listing_title"), item.get("listing_meta_json"),
+            item.get("address"),
+        )
+        canonical_unit_id = identity.canonical_unit_id(
+            project, bedrooms, item.get("bathrooms"), area_sqft, price,
+            listing_id=listing_id, unit_token=unit_token,
+        )
+        rent = rent_lookup.lookup_compatible(
+            item.get("project_name"), bedrooms, area_sqft,
+            canonical_project_id=project,
+            property_type=item.get("property_type"),
+            layout_type=item.get("layout_type"),
+            subject=item, config=config,
+        )
         if not rent.get("monthly_rent"):
-            unscored.append(_base_unscored(item, "no comparable project rent"))
+            row = _base_unscored(item, "no compatible medium/high rent estimate")
+            row["canonical_project_id"] = project
+            row["canonical_unit_id"] = canonical_unit_id
+            _attach_rent_fields(row, rent)
+            row["rent_scraped_at"] = rent.get("rent_data_as_of", "")
+            row["rent_observed_at"] = rent.get("rent_data_as_of", "")
+            row["rent_listing_count"] = int(
+                (rent_lookup.stats.get(project) or {}).get("listing_count") or 0
+            )
+            unscored.append(row)
             continue
 
-        rent_asking = float(rent["monthly_rent"])
-        monthly_rent = round(rent_asking * (1.0 - haircut / 100.0), 2)
+        rent_asking = float(rent.get("raw_median_asking_rent") or rent["monthly_rent"])
+        # Lookup has already applied the configured haircut exactly once.
+        monthly_rent = float(rent["monthly_rent"])
         if monthly_rent <= 0:
-            unscored.append(_base_unscored(item, "rent estimate after haircut is zero"))
+            row = _base_unscored(item, "rent estimate after haircut is zero")
+            row["canonical_project_id"] = project
+            row["canonical_unit_id"] = canonical_unit_id
+            _attach_rent_fields(row, rent)
+            row["rent_observed_at"] = rent.get("rent_data_as_of", "")
+            unscored.append(row)
             continue
 
         maintenance_psf = maintenance_psf_for(item.get("property_type", ""), config)
@@ -1041,6 +1869,8 @@ def calculate_all_metrics(
             tenant_placement_months_per_year=tenant_months,
             stress_annual_rate_pct=stress_rate,
             acquisition_config=acquisition_cfg,
+            sinking_fund_percent_of_maintenance=sinking_pct,
+            renovation_cost=area_sqft * renovation_psf,
         )
 
         comparable_records = project_bed.get((project, bedrooms)) if bedrooms is not None else None
@@ -1114,7 +1944,7 @@ def calculate_all_metrics(
             "total_score": total_score,
             "shortlist_eligible": "yes" if eligible else "no",
             "data_notes": "; ".join(notes),
-            "project_name": project,
+            "project_name": item.get("project_name", ""),
             "address": item.get("address", ""),
             "state": item.get("state", ""),
             "area_name": item.get("area_name", ""),
@@ -1132,7 +1962,7 @@ def calculate_all_metrics(
             "rent_asking": rent_asking,
             "rent_basis": rent["rent_basis"],
             "rent_confidence": confidence,
-            "rent_sample_count": rent["rent_sample_count"],
+            "rent_sample_count": rent["independent_rent_count"],
             "rent_source": rent["rent_source"],
             "rent_listing_count": rent_count,
             "sale_listing_count": competition_count,
@@ -1147,18 +1977,34 @@ def calculate_all_metrics(
             "monthly_tax_insurance": cash["monthly_tax_insurance"],
             "monthly_agent_fee": cash["monthly_agent_fee"],
             "monthly_tenant_placement": cash["monthly_tenant_placement"],
+            "monthly_sinking_fund": cash.get("monthly_sinking_fund", 0.0),
+            "monthly_operating_costs_excluding_sinking": cash.get(
+                "monthly_operating_costs_excluding_sinking"
+            ),
             "down_payment": cash["down_payment"],
             "loan_amount": cash["loan_amount"],
             "monthly_loan": cash["monthly_loan_repayment"],
             "monthly_operating_costs": cash["monthly_operating_costs"],
             "total_monthly_costs": cash["total_monthly_costs"],
             "net_monthly_cash_flow": cash["net_monthly_cash_flow"],
+            "net_monthly_cash_flow_including_sinking": cash.get(
+                "net_monthly_cash_flow_including_sinking"
+            ),
             "monthly_noi": cash["monthly_noi"],
             "annual_rent": cash["annual_rent"],
             "annual_noi": cash["annual_noi"],
             "gross_yield_pct": cash["gross_yield_pct"],
             "net_yield_pct": cash["net_yield_pct"],
+            "net_yield_pct_excluding_sinking": cash.get(
+                "net_yield_pct_excluding_sinking"
+            ),
             "cash_on_cash_return_pct": cash["cash_on_cash_return_pct"],
+            "cash_on_cash_return_pct_legacy": cash.get(
+                "cash_on_cash_return_pct_legacy"
+            ),
+            "cash_invested_excluding_renovation": cash.get(
+                "cash_invested_excluding_renovation"
+            ),
             "dscr": cash["dscr"],
             "cash_invested": cash["cash_invested"],
             "transfer_stamp_duty": cash["transfer_stamp_duty"],
@@ -1173,6 +2019,19 @@ def calculate_all_metrics(
             "stress_monthly_loan_repayment": cash["stress_monthly_loan_repayment"],
             "stress_net_monthly_cash_flow": cash["stress_net_monthly_cash_flow"],
             "stress_dscr": cash["stress_dscr"],
+            "net_monthly_cash_flow_excluding_sinking": cash.get(
+                "net_monthly_cash_flow_excluding_sinking"
+            ),
+            "annual_noi_excluding_sinking": cash.get(
+                "annual_noi_excluding_sinking"
+            ),
+            "monthly_noi_excluding_sinking": cash.get(
+                "monthly_noi_excluding_sinking"
+            ),
+            "renovation_cost": cash.get("renovation_cost"),
+            "monthly_operating_costs_includes_sinking": cash.get(
+                "monthly_operating_costs_includes_sinking"
+            ),
             "score_cash_flow": round(cf_score, 2),
             "score_net_yield": round(yield_score, 2),
             "score_rental_demand": round(demand_score, 2),
@@ -1188,11 +2047,47 @@ def calculate_all_metrics(
             "listing_verified_at": "",
             "sale_scraped_at": item.get("scraped_at", ""),
             "rent_scraped_at": rent.get("rent_data_as_of", ""),
+            "rent_observed_at": rent.get("rent_data_as_of", ""),
+            "monthly_rent_legacy_asking": rent_asking,
         }
+        _attach_rent_fields(result, rent)
+        result.update({
+            "canonical_project_id": project,
+            "canonical_unit_id": canonical_unit_id,
+            "unit_token": unit_token,
+            "price_semantic_type": item.get("price_semantic_type", ""),
+            "price_semantic_status": item.get("price_semantic_status", ""),
+            "price_qualifier": item.get("price_qualifier", ""),
+            "raw_price_primary": item.get("raw_price_primary", ""),
+            "raw_price_fallback": item.get("raw_price_fallback", ""),
+            "raw_price_display": item.get("raw_price_display", ""),
+            "price_field_path": item.get("price_field_path", ""),
+            "currency": item.get("currency", ""),
+            "payment_frequency": item.get("payment_frequency", ""),
+            "parser_version": item.get("parser_version", ""),
+            "source_payload_hash": item.get("source_payload_hash", ""),
+            "source_observed_at": item.get("source_observed_at", ""),
+            "area_source_value": item.get("area_source_value"),
+            "area_source_unit": item.get("area_source_unit", ""),
+            "area_unit_status": item.get("area_unit_status", ""),
+            "bedrooms_raw": item.get("bedrooms_raw", ""),
+            "bedrooms_status": item.get("bedrooms_status", ""),
+            "layout_type": item.get("layout_type", ""),
+            "transaction_type": item.get("transaction_type", ""),
+            "transaction_type_status": item.get("transaction_type_status", ""),
+            "source_project_id": item.get("source_project_id", ""),
+            "project_identity_status": item.get("project_identity_status", ""),
+            "search_purpose": item.get("search_purpose", "acquisition"),
+            "verification_freshness_status": "NOT_CHECKED",
+            "evidence_level": "SEARCH_CARD_ONLY",
+            "material_review_required": False,
+            "material_review_reasons": "",
+            "rent_estimate_eligible": bool(rent.get("rent_estimate_eligible")),
+            "rent_exclusion_reason": rent.get("rent_exclusion_reason", ""),
+            "rent_listing_count": rent_count,
+        })
         result.update(_listing_meta_fields(item))
         result.update({
-            "canonical_project_id": "",
-            "canonical_unit_id": "",
             "credibility_score": None,
             "risk_level": "",
             "risk_reasons": "",
@@ -1216,16 +2111,31 @@ def calculate_all_metrics(
             "stress_resilience_score": None,
             "connectivity_age_score": None,
             "default_shortlist_eligible": "no",
-            "price_original": price,
-            "price_corrected_by_ai": "no",
+            "price_original": (
+                item.get("price_original")
+                if item.get("price_original") is not None else price
+            ),
+            "price_corrected_by_ai": item.get("price_corrected_by_ai") or "no",
+            "price_correction_status": item.get("price_correction_status", ""),
+            "price_correction_reason": item.get("price_correction_reason", ""),
+            "price_correction_verified_at": item.get(
+                "price_correction_verified_at", ""
+            ),
+            "price_correction_evidence_hash": item.get(
+                "price_correction_evidence_hash", ""
+            ),
         })
         analysis.add_analysis_columns(result, config)
+        for field in SCORED_FIELDS:
+            result.setdefault(field, "")
         results.append(result)
 
     for row in unscored:
         analysis.add_analysis_columns(
             row, config, missing_reason=row.get("unscored_reason", "insufficient data"),
         )
+        for field in UNSCORED_FIELDS:
+            row.setdefault(field, "")
 
     log.info(
         "Scoring: %s sale listings → %s scored, %s unscored",
@@ -1272,6 +2182,70 @@ SCORED_FIELDS = [
     "cash_on_cash_score", "rental_evidence_score", "stress_resilience_score",
     "connectivity_age_score", "default_shortlist_eligible",
     "price_original", "price_corrected_by_ai",
+    "weighted_score", "monthly_sinking_fund", "monthly_operating_costs_excluding_sinking",
+    "cash_on_cash_return_pct_legacy", "cash_invested_excluding_renovation",
+    "net_monthly_cash_flow_excluding_sinking", "annual_noi_excluding_sinking",
+    "monthly_noi_excluding_sinking", "renovation_cost",
+    "net_monthly_cash_flow_including_sinking",
+    "net_yield_pct_excluding_sinking",
+    "monthly_operating_costs_includes_sinking",
+    "price_semantic_type", "price_semantic_status", "price_qualifier",
+    "raw_price_primary", "raw_price_fallback", "raw_price_display",
+    "price_field_path", "currency", "payment_frequency", "parser_version",
+    "source_payload_hash", "source_observed_at", "area_source_value",
+    "area_source_unit", "area_unit_status", "bedrooms_raw", "bedrooms_status",
+    "layout_type", "transaction_type", "transaction_type_status",
+    "source_project_id", "project_identity_status", "search_purpose",
+    "semantic_price_status", "data_integrity_valid", "opportunity_eligible",
+    "price_reference_eligible", "price_evidence_status",
+    "rent_estimate_eligible", "investment_data_eligible",
+    "project_rank_eligible", "material_review_required",
+    "material_review_reasons", "verification_freshness_status", "evidence_level",
+    "eligibility_reasons", "reference_basis", "reference_confidence",
+    "reference_evidence_kind", "comparable_price", "comparable_psf",
+    "comparable_count", "raw_comparable_count", "retained_comparable_count",
+    "same_project_comparable_count", "external_comparable_count",
+    "transaction_comparable_count", "indicative_anomaly_pct",
+    "small_sample_review_triggered", "cluster_review", "reference_insufficient",
+    "reference_status", "comp_unit_ids", "comp_listing_ids",
+    "cluster_ratio", "cluster_independent_expected_psf",
+    "cluster_segment_median_psf", "cross_bedroom_ratio",
+    "cross_bedroom_diagnostic",
+    "reference_excluded_ids", "reference_exclusion_reasons",
+    "raw_median_asking_rent", "estimated_asking_rent", "estimated_contract_rent",
+    "indicative_estimated_contract_rent", "rent_haircut_pct",
+    "compatible_rent_count", "independent_rent_count", "rent_psf",
+    "area_adjusted_asking_rent", "estimator_disagreement",
+    "estimator_disagreement_pct", "rent_exclusion_reason",
+    "matched_rent_listing_ids", "matched_rent_unit_ids", "matched_area_min",
+    "matched_area_max", "matched_bedrooms", "rent_dispersion",
+    "rent_dispersion_basis", "rent_observation_age", "rent_data_as_of",
+    "indicative_area_expanded_asking_rent", "indicative_area_expanded_count",
+    "indicative_area_expanded_confidence",
+    "cross_bedroom_indicative_asking_rent", "cross_bedroom_indicative_count",
+    "cross_bedroom_indicative_confidence",
+    "cross_bedroom_indicative_rank_eligible", "rent_observed_at",
+    "layout_unknown_count", "furnishing_unknown_count",
+    "property_type_unknown_count", "layout_assumption_disclosed",
+    "sale_observation_age_days", "rent_observation_age_days",
+    "detail_observation_age_days", "sale_rent_observation_gap_days",
+    "proposed_price", "proposed_price_status", "proposed_price_validation_reason",
+    "proposed_price_source", "proposed_price_evidence",
+    "monthly_contract_rent", "expected_collected_rent",
+    "monthly_repairs_reserve", "monthly_other_operating_costs",
+    "monthly_mortgage_payment", "average_monthly_principal_5y",
+    "average_monthly_interest_5y", "average_monthly_rental_tax_5y",
+    "recurring_after_tax_cash_flow", "acquisition_costs",
+    "renovation_furnishing_costs",
+    "total_initial_cash_invested_including_renovation",
+    "monthly_acquisition_renovation_allocation",
+    "average_monthly_wealth_creation_5y", "cumulative_wealth_creation_5y",
+    "outstanding_loan_after_5y", "wealth_creation_reconciliation_residual",
+    "stress_after_tax_cash_flow", "tax_model", "financial_model_version",
+    "legacy_net_worth_monthly", "net_worth_unrounded_monthly",
+    "default_shortlist_reason", "capital_efficiency_5y",
+    "price_correction_status", "price_correction_reason",
+    "price_correction_verified_at", "price_correction_evidence_hash",
 ]
 
 UNSCORED_FIELDS = [
@@ -1286,6 +2260,48 @@ UNSCORED_FIELDS = [
     "credibility_eligible", "requires_manual_verification",
     "verification_status", "verification_source", "verification_checked_at",
     "default_shortlist_eligible",
+    "price_semantic_type", "price_semantic_status", "price_qualifier",
+    "raw_price_primary", "raw_price_fallback", "raw_price_display",
+    "price_field_path", "parser_version", "source_payload_hash",
+    "source_observed_at", "area_source_value", "area_source_unit",
+    "area_unit_status", "bedrooms_raw", "bedrooms_status", "transaction_type",
+    "transaction_type_status", "source_project_id", "layout_type",
+    "rent_confidence", "rent_basis", "rent_estimate_eligible",
+    "rent_exclusion_reason", "compatible_rent_count", "independent_rent_count",
+    "raw_median_asking_rent", "estimated_contract_rent", "rent_haircut_pct",
+    "matched_rent_listing_ids", "matched_rent_unit_ids", "matched_area_min",
+    "matched_area_max", "matched_bedrooms", "rent_dispersion",
+    "rent_observation_age", "rent_data_as_of", "rent_observed_at",
+    "layout_unknown_count", "furnishing_unknown_count",
+    "property_type_unknown_count", "layout_assumption_disclosed",
+    "semantic_price_status", "data_integrity_valid", "opportunity_eligible",
+    "price_reference_eligible", "price_evidence_status",
+    "investment_data_eligible", "project_rank_eligible",
+    "material_review_required", "material_review_reasons",
+    "verification_freshness_status", "evidence_level", "eligibility_reasons",
+    "reference_basis", "reference_confidence", "reference_insufficient",
+    "cluster_review", "small_sample_review_triggered",
+]
+
+SCORED_FIELDS = list(dict.fromkeys(SCORED_FIELDS))
+UNSCORED_FIELDS = list(dict.fromkeys(UNSCORED_FIELDS))
+DATA_INTEGRITY_FIELDS = list(evidence_mod.audit_fields({}).keys()) + [
+    "raw_payload_json", "rejection_reason",
+]
+
+OPPORTUNITY_FIELDS = [
+    "listing_id", "project_name", "address", "state", "area_name",
+    "canonical_project_id", "canonical_unit_id", "price", "psf", "area_sqft",
+    "bedrooms", "bathrooms", "property_type", "layout_type", "tenure",
+    "semantic_price_status", "price_semantic_type", "project_identity_status",
+    "opportunity_eligible", "price_reference_eligible",
+    "rent_estimate_eligible", "investment_data_eligible",
+    "project_rank_eligible", "material_review_required",
+    "eligibility_reasons", "risk_level", "risk_reasons", "credibility_score",
+    "rent_confidence", "compatible_rent_count", "independent_rent_count",
+    "raw_median_asking_rent", "estimated_contract_rent",
+    "gross_yield_pct", "net_worth_monthly", "listing_status", "url",
+    "sale_scraped_at", "rent_scraped_at", "unscored_reason",
 ]
 
 
@@ -1298,6 +2314,23 @@ def write_csv(results: list[dict], output_path: Path, fieldnames: list[str]) -> 
     log.info("Wrote %s rows to %s", len(results), output_path)
 
 
+def _workbook_audit_preview(
+    rows: list[dict[str, Any]], limit: int = 5000,
+) -> list[dict[str, Any]]:
+    """Most relevant audit rows for the workbook; full data stays in CSV."""
+    risk_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "": 4}
+    ordered = sorted(
+        rows,
+        key=lambda row: (
+            0 if str(row.get("material_review_required")).lower() in {"true", "yes", "1"} else 1,
+            risk_order.get(str(row.get("risk_level") or "").upper(), 4),
+            0 if str(row.get("investment_data_eligible")).lower() in {"false", "no", "0"} else 1,
+            str(row.get("listing_id") or ""),
+        ),
+    )
+    return ordered[:limit]
+
+
 def write_rent_listings_csv(db_path: str, output_path: Path) -> int:
     if not Path(db_path).exists():
         log.warning("Rent cache DB not found: %s", db_path)
@@ -1306,17 +2339,32 @@ def write_rent_listings_csv(db_path: str, output_path: Path) -> int:
     conn.row_factory = sqlite3.Row
     try:
         rows = [dict(row) for row in conn.execute(
-            "SELECT project_name, listing_id, rent, bedrooms, bathrooms, area_sqft, "
-            "address, district, region, url, source_query, scraped_at "
-            "FROM rent_project_listings ORDER BY project_name, bedrooms, rent"
+            "SELECT a.canonical_project_id, a.project_name, a.match_status, "
+            "o.listing_id, o.project_title, o.rent, o.bedrooms, o.bathrooms, "
+            "o.area_sqft, o.address, o.district, o.region, o.url, "
+            "o.source_query, o.observed_at, o.whole_unit_status, "
+            "o.rental_frequency, o.canonical_rent_unit_id, o.property_type, "
+            "o.layout_type, o.price_semantic_type, o.price_semantic_status, "
+            "o.payment_frequency, o.raw_price_primary, o.raw_price_display, "
+            "o.area_unit_status, o.furnishing_status, o.agent_identifier, "
+            "o.photo_hash, o.evidence_status, o.source_evidence "
+            "FROM rent_observations o "
+            "JOIN rent_listing_projects a ON a.listing_id = o.listing_id "
+            "ORDER BY a.canonical_project_id, a.project_name, o.bedrooms, o.rent"
         ).fetchall()]
     except sqlite3.OperationalError:
         rows = []
     finally:
         conn.close()
     fieldnames = [
-        "project_name", "listing_id", "rent", "bedrooms", "bathrooms", "area_sqft",
-        "address", "district", "region", "url", "source_query", "scraped_at",
+        "canonical_project_id", "project_name", "match_status", "listing_id",
+        "project_title", "rent", "bedrooms", "bathrooms", "area_sqft",
+        "address", "district", "region", "url", "source_query", "observed_at",
+        "whole_unit_status", "rental_frequency", "canonical_rent_unit_id",
+        "property_type", "layout_type", "price_semantic_type",
+        "price_semantic_status", "payment_frequency", "raw_price_primary",
+        "raw_price_display", "area_unit_status", "furnishing_status",
+        "agent_identifier", "photo_hash", "evidence_status", "source_evidence",
     ]
     write_csv(rows, output_path, fieldnames)
     return len(rows)
@@ -1334,12 +2382,22 @@ def write_area_progress_csv(
     scrape_state: dict[tuple[str, str], dict] = {}
     try:
         for row in conn.execute(
-            "SELECT state, area_name, completed, last_page, total_pages, scraped_at "
+            "SELECT state, area_name, completed, last_page, total_pages, scraped_at, "
+            "coverage_status, expected_pages, pages_fetched, reported_result_count, "
+            "parsed_count, rejected_count_json, search_param_hash, observation_at "
             "FROM scrape_state WHERE listing_type = 'sale'"
         ):
             scrape_state[(row[0], row[1])] = {
                 "completed": bool(row[2]), "last_page": row[3],
                 "total_pages": row[4], "scraped_at": row[5] or "",
+                "coverage_status": row[6] or "",
+                "expected_pages": row[7] or 0,
+                "pages_fetched": row[8] or 0,
+                "reported_result_count": row[9] or 0,
+                "parsed_count": row[10] or 0,
+                "rejected_count_json": row[11] or "{}",
+                "search_param_hash": row[12] or "",
+                "observation_at": row[13] or "",
             }
         sale_counts = {
             (row[0], row[1]): row[2]
@@ -1381,11 +2439,22 @@ def write_area_progress_csv(
                 "last_page": state_info.get("last_page", ""),
                 "total_pages": state_info.get("total_pages", ""),
                 "scraped_at": state_info.get("scraped_at", ""),
+                "coverage_status": state_info.get("coverage_status", ""),
+                "expected_pages": state_info.get("expected_pages", ""),
+                "pages_fetched": state_info.get("pages_fetched", ""),
+                "reported_result_count": state_info.get("reported_result_count", ""),
+                "parsed_count": state_info.get("parsed_count", ""),
+                "rejected_count_json": state_info.get("rejected_count_json", "{}"),
+                "search_param_hash": state_info.get("search_param_hash", ""),
+                "observation_at": state_info.get("observation_at", ""),
             })
 
     fieldnames = [
         "area_name", "state", "district_code", "qualified_sale_listings",
         "completed", "last_page", "total_pages", "scraped_at",
+        "coverage_status", "expected_pages", "pages_fetched",
+        "reported_result_count", "parsed_count", "rejected_count_json",
+        "search_param_hash", "observation_at",
     ]
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     with open(AREA_PROGRESS_CSV, "w", newline="", encoding="utf-8") as handle:
@@ -1406,8 +2475,18 @@ def write_run_metadata(
         clean = sorted(value for value in values if value)
         return {"min": clean[0] if clean else "", "max": clean[-1] if clean else ""}
 
-    sale_range = _range([str(row.get("sale_scraped_at") or "") for row in scored])
-    rent_range = _range([str(row.get("rent_scraped_at") or "") for row in scored])
+    all_metric_rows = scored + unscored
+    sale_range = _range([
+        str(row.get("sale_scraped_at") or row.get("source_observed_at") or "")
+        for row in all_metric_rows
+    ])
+    rent_range = _range([
+        str(
+            row.get("rent_observed_at") or row.get("rent_scraped_at")
+            or row.get("rent_data_as_of") or ""
+        )
+        for row in all_metric_rows
+    ])
     with open(CITIES_FILE, encoding="utf-8") as handle:
         cities = json.load(handle)
     defined_areas = sum(len(areas) for areas in cities.values())
@@ -1427,6 +2506,12 @@ def write_run_metadata(
         rent_projects_with_data = rent_conn.execute(
             "SELECT COUNT(*) FROM rent_project_stats WHERE listing_count > 0"
         ).fetchone()[0]
+        if not rent_range["max"]:
+            observed = rent_conn.execute(
+                "SELECT MAX(observed_at) FROM rent_observations"
+            ).fetchone()[0]
+            if observed:
+                rent_range = {"min": observed, "max": observed}
     except sqlite3.OperationalError:
         rent_rows = rent_projects_with_data = 0
     finally:
@@ -1473,6 +2558,38 @@ def write_run_metadata(
             "project_rows": len(v3_result.get("project_rows") or []),
             "project_ranked": v3_result.get("project_ranked", 0),
             "project_provisional": v3_result.get("project_provisional", 0),
+            "segment_ranked": v3_result.get("segment_ranked", 0),
+            "evidence_coverage": v3_result.get("evidence_coverage"),
+            "qualifying_history_observation": v3_result.get(
+                "qualifying_history_observation"
+            ),
+            "configuration_hash": v3_result.get("configuration_hash"),
+            "accepted_price_corrections": v3_result.get(
+                "accepted_price_corrections", 0
+            ),
+            "evidence_states": {
+                "data_integrity_valid": sum(
+                    1 for row in scored + unscored if row.get("data_integrity_valid")
+                ),
+                "opportunity_eligible": sum(
+                    1 for row in scored + unscored if row.get("opportunity_eligible")
+                ),
+                "price_reference_eligible": sum(
+                    1 for row in scored + unscored if row.get("price_reference_eligible")
+                ),
+                "rent_estimate_eligible": sum(
+                    1 for row in scored + unscored if row.get("rent_estimate_eligible")
+                ),
+                "investment_data_eligible": sum(
+                    1 for row in scored + unscored if row.get("investment_data_eligible")
+                ),
+                "project_rank_eligible": sum(
+                    1 for row in scored + unscored if row.get("project_rank_eligible")
+                ),
+                "material_review_required": sum(
+                    1 for row in scored + unscored if row.get("material_review_required")
+                ),
+            },
             "history_database": str(PROJECT_ROOT / config.get("history", {}).get(
                 "database", "market_history.db",
             )),
@@ -1503,6 +2620,9 @@ def write_run_metadata(
             "credibility": config.get("credibility", {}),
             "project_ranking": config.get("project_ranking", {}),
             "verification": config.get("verification", {}),
+            "market_reference": config.get("market_reference", {}),
+            "data_quality": config.get("data_quality", {}),
+            "rent_matching": config.get("rent_matching", {}),
         },
     }
     if (metadata["sale_data_age_days"] or 0) > 30:
@@ -1530,12 +2650,14 @@ def write_run_metadata(
         )
     if v3_result and not v3_result.get("project_ranked"):
         metadata["warnings"].append(
-            "No project met the current five-sale-unit/five-rental evidence threshold."
+            "No project met the v3.1 evidence-qualified segment thresholds. "
+            "This can be the correct result for a stale or incomplete snapshot; "
+            "do not relax data-quality gates merely to populate a ranking."
         )
     elif v3_result:
         metadata["warnings"].append(
-            "Project ranking is provisional: historical consistency needs at least "
-            "3 independent completed monthly snapshots (6+ for stronger confidence)."
+            "Project ranking confidence reflects qualifying independent monthly "
+            "observations (3 minimum, 6+ for stronger confidence)."
         )
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     with open(RUN_METADATA_JSON, "w", encoding="utf-8") as handle:
@@ -1585,6 +2707,7 @@ def run_scraper(
     target_area: str | None = None, skip_sale: bool = False,
     rescore_only: bool = False, refresh_rent: bool = False,
     verify_shortlist: bool = False,
+    scrape_reference: bool = False,
 ) -> None:
     config = load_config()
     scraper: cloudscraper.CloudScraper | None = None
@@ -1595,6 +2718,13 @@ def run_scraper(
         scraper = cloudscraper.create_scraper(
             browser={"browser": "chrome", "platform": "darwin", "desktop": True},
         )
+        agents = config.get("user_agents") or []
+        if agents and hasattr(scraper, "headers"):
+            try:
+                import random
+                scraper.headers["User-Agent"] = str(random.choice(list(agents)))
+            except Exception:
+                pass
         if proxy_url:
             log.info("Using proxy: %s", proxy_url)
             scraper.proxies = {"http": proxy_url, "https": proxy_url}
@@ -1654,6 +2784,25 @@ def run_scraper(
         if not Path(STATE_DB).exists() or not Path(RENT_CACHE_DB).exists():
             log.warning("State/rent DB missing; run a full scrape first.")
 
+    if scrape_reference and not rescore_only and scraper is not None:
+        log.info("Phase B2: scraping separate market-reference observations...")
+        create_state_schema(str(STATE_DB))
+        cities = load_cities()
+        reference_candidates = [
+            (state, area) for state, areas in cities.items() for area in areas
+            if not target_area or target_area.lower() in area.lower()
+        ]
+        if max_areas:
+            reference_candidates = reference_candidates[:max_areas]
+        for state, area_name in tqdm(
+            reference_candidates, desc="Reference", unit="area", leave=True,
+        ):
+            code = district_map.get(pgb.area_key(state, area_name)) or None
+            scrape_sale_area(
+                state, area_name, code, config, scraper, str(STATE_DB),
+                resume=resume, purpose="market_reference",
+            )
+
     create_state_schema(str(STATE_DB))
     rp.create_rent_cache_schema(str(RENT_CACHE_DB))
 
@@ -1692,6 +2841,26 @@ def run_scraper(
     write_csv(shortlist, SHORTLIST_CSV, SCORED_FIELDS)
     write_csv(v3_result["project_rows"], BEST_PROJECTS_CSV, project_ranking.PROJECT_COLUMNS)
     write_csv(
+        v3_result.get("segment_rows", []), PROJECT_SEGMENTS_CSV,
+        project_ranking.SEGMENT_COLUMNS,
+    )
+    write_csv(
+        v3_result.get("opportunity_watchlist_rows", []),
+        OPPORTUNITY_WATCHLIST_CSV, OPPORTUNITY_FIELDS,
+    )
+    write_csv(
+        v3_result.get("market_reference_rows", []), MARKET_REFERENCE_CSV,
+        v3_pipeline.REFERENCE_AUDIT_FIELDS,
+    )
+    write_csv(
+        v3_result.get("data_integrity_rows", []), DATA_INTEGRITY_AUDIT_CSV,
+        DATA_INTEGRITY_FIELDS,
+    )
+    write_csv(
+        v3_result.get("rental_match_audit_rows", []), RENTAL_MATCH_AUDIT_CSV,
+        v3_pipeline.RENTAL_AUDIT_FIELDS,
+    )
+    write_csv(
         v3_result["suspicious_rows"], SUSPICIOUS_CSV,
         v3_pipeline.SUSPICIOUS_FIELDS,
     )
@@ -1699,27 +2868,58 @@ def run_scraper(
         v3_result["project_history_rows"], PROJECT_HISTORY_CSV,
         ["Snapshot Month"] + project_ranking.PROJECT_COLUMNS,
     )
-    audit_fields = list(v3_result["verification_audit_rows"][0].keys()) if v3_result["verification_audit_rows"] else []
+    audit_fields = list(v3_result["verification_audit_rows"][0].keys()) if v3_result["verification_audit_rows"] else [
+        "listing_id", "project_name", "price", "verification_status",
+        "verification_freshness_status", "evidence_level",
+    ]
     write_csv(v3_result["verification_audit_rows"], VERIFICATION_AUDIT_CSV, audit_fields)
     project_rank_rows = [
         {**row, "Rank": row.get("Rank") if isinstance(row.get("Rank"), int) else "—"}
         for row in v3_result["project_rows"]
     ]
+    best_project_rows = [
+        {
+            **row,
+            "Rank": row.get("Rank") if isinstance(row.get("Rank"), int) else "—",
+        }
+        for row in v3_result["project_rows"]
+    ]
+    # Excel audit previews are capped for practical workbook size; the
+    # complete provenance/audit rows remain in the CSV files.
+    workbook_audit_limit = 2000
+    data_quality_preview = _workbook_audit_preview(
+        v3_result.get("data_integrity_rows", []), workbook_audit_limit,
+    )
+    verification_preview = _workbook_audit_preview(
+        v3_result.get("verification_audit_rows", []), workbook_audit_limit,
+    )
     wrote_workbook = excel_export.export_workbook(
         WORKBOOK_PATH,
         [
-            ("Best Projects", project_rank_rows, project_ranking.PROJECT_COLUMNS),
+            ("Best Projects", best_project_rows,
+             project_ranking.BEST_PROJECT_VISIBLE_COLUMNS),
+            ("Project Segments", v3_result.get("segment_rows", []),
+             project_ranking.SEGMENT_COLUMNS),
             ("Top Shortlist", shortlist, SCORED_FIELDS),
-            ("Suspicious Listings", v3_result["suspicious_rows"], v3_pipeline.SUSPICIOUS_FIELDS),
+            ("Opportunity Watchlist",
+             v3_result.get("opportunity_watchlist_rows", []), OPPORTUNITY_FIELDS),
             ("Project History", v3_result["project_history_rows"],
              ["Snapshot Month"] + project_ranking.PROJECT_COLUMNS),
-            ("Verification Audit", v3_result["verification_audit_rows"], audit_fields),
+            ("Data Quality", data_quality_preview,
+             DATA_INTEGRITY_FIELDS),
+            ("Suspicious Listings", v3_result["suspicious_rows"], v3_pipeline.SUSPICIOUS_FIELDS),
+            ("Verification Audit", verification_preview, audit_fields),
         ],
         notes=[
             "Asking prices and rents are not achieved transaction/tenancy data.",
             "A live listing page is not proof that the unit is genuinely available at that price.",
-            "Project ranking is provisional until at least 3 independent monthly completed snapshots exist.",
+            "Best Projects reports each project's strongest qualifying segment; "
+            "segment economics are not the project average.",
+            "Project ranking confidence uses qualifying independent monthly observations "
+            "(3 minimum, 6+ stronger). Unknown history is not confirmed history.",
             "Review suspicious_listings.csv and verification_audit.csv before contacting agents.",
+            f"Workbook audit sheets are capped at {workbook_audit_limit} "
+            "most relevant rows; complete audit data is in the CSV files.",
         ],
     )
     if wrote_workbook:
@@ -1773,6 +2973,9 @@ def main() -> None:
                         help="Fetch budgeted candidate detail pages even during "
                              "--rescore-only, then run selective DeepSeek review "
                              "when a key is configured")
+    parser.add_argument("--scrape-reference", action="store_true",
+                        help="Also collect separate market-reference asking prices "
+                             "without the acquisition budget filter")
     parser.add_argument("--verbose", "-v", action="store_true",
                         help="Verbose debug logging")
     args = parser.parse_args()
@@ -1795,6 +2998,7 @@ def main() -> None:
             rescore_only=args.rescore_only,
             refresh_rent=args.refresh_rent,
             verify_shortlist=args.verify_shortlist,
+            scrape_reference=args.scrape_reference,
         )
     except KeyboardInterrupt:
         log.info("Interrupted by user")

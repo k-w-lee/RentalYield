@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 
 import identity
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 KUALA_LUMPUR = ZoneInfo("Asia/Kuala_Lumpur")
 
 
@@ -49,6 +49,18 @@ def create_history_schema(db_path: str) -> None:
     conn = sqlite3.connect(db_path)
     try:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
+        existing = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )}
+        if version < SCHEMA_VERSION and existing:
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            src = Path(db_path)
+            backup = src.with_name(f"{src.stem}.v{version}-backup-{stamp}{src.suffix}")
+            try:
+                import shutil
+                shutil.copy2(src, backup)
+            except Exception:
+                backup = None
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS runs (
                 run_id TEXT PRIMARY KEY,
@@ -58,7 +70,17 @@ def create_history_schema(db_path: str) -> None:
                 completed_at TEXT,
                 completed INTEGER NOT NULL DEFAULT 0,
                 mode TEXT,
-                notes TEXT
+                notes TEXT,
+                run_kind TEXT,
+                source_snapshot_id TEXT,
+                observation_period TEXT,
+                sale_source_watermark TEXT,
+                rent_source_watermark TEXT,
+                evidence_coverage TEXT,
+                data_quality_version TEXT,
+                financial_model_version TEXT,
+                configuration_hash TEXT,
+                qualifying_history_observation INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS listing_snapshots (
@@ -82,6 +104,16 @@ def create_history_schema(db_path: str) -> None:
                 net_worth_monthly REAL,
                 revised_investment_score REAL,
                 shortlist_eligible TEXT,
+                price_semantic_type TEXT,
+                price_semantic_status TEXT,
+                evidence_level TEXT,
+                verification_freshness_status TEXT,
+                rent_estimate_eligible TEXT,
+                investment_data_eligible TEXT,
+                project_rank_eligible TEXT,
+                eligibility_reasons TEXT,
+                data_quality_version TEXT,
+                financial_model_version TEXT,
                 PRIMARY KEY (run_id, listing_id)
             );
 
@@ -106,7 +138,43 @@ def create_history_schema(db_path: str) -> None:
                 project_investment_score REAL,
                 ranking_confidence TEXT,
                 metrics_json TEXT,
+                segment_key TEXT,
+                observation_period TEXT,
+                source_snapshot_id TEXT,
+                evidence_coverage TEXT,
+                data_quality_version TEXT,
+                financial_model_version TEXT,
+                configuration_hash TEXT,
+                qualifying_history_observation INTEGER NOT NULL DEFAULT 0,
+                ranking_category TEXT,
+                qualification_status TEXT,
                 PRIMARY KEY (run_id, canonical_project_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS segment_snapshots (
+                run_id TEXT NOT NULL,
+                snapshot_date TEXT NOT NULL,
+                snapshot_month TEXT NOT NULL,
+                canonical_project_id TEXT NOT NULL,
+                segment_key TEXT NOT NULL,
+                project_name TEXT,
+                median_net_worth_5y REAL,
+                median_net_monthly_cash_flow REAL,
+                median_net_yield REAL,
+                median_coc REAL,
+                median_gross_yield REAL,
+                sale_units INTEGER,
+                rental_comps INTEGER,
+                agent_count INTEGER,
+                project_rank INTEGER,
+                project_investment_score REAL,
+                ranking_confidence TEXT,
+                ranking_category TEXT,
+                metrics_json TEXT,
+                qualifying_history_observation INTEGER NOT NULL DEFAULT 0,
+                data_quality_version TEXT,
+                financial_model_version TEXT,
+                PRIMARY KEY (run_id, canonical_project_id, segment_key)
             );
 
             CREATE TABLE IF NOT EXISTS listing_units (
@@ -179,6 +247,72 @@ def create_history_schema(db_path: str) -> None:
                      "ON project_snapshots (snapshot_month, canonical_project_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_listing_units_project "
                      "ON listing_units (canonical_project_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_segment_snapshot_month "
+                     "ON segment_snapshots (snapshot_month, canonical_project_id)")
+
+        # Idempotent additive migrations for v1 databases.
+        migrations = {
+            "runs": {
+                "run_kind": "TEXT",
+                "source_snapshot_id": "TEXT",
+                "observation_period": "TEXT",
+                "sale_source_watermark": "TEXT",
+                "rent_source_watermark": "TEXT",
+                "evidence_coverage": "TEXT",
+                "data_quality_version": "TEXT",
+                "financial_model_version": "TEXT",
+                "configuration_hash": "TEXT",
+                "qualifying_history_observation": "INTEGER NOT NULL DEFAULT 0",
+            },
+            "listing_snapshots": {
+                "price_semantic_type": "TEXT",
+                "price_semantic_status": "TEXT",
+                "evidence_level": "TEXT",
+                "verification_freshness_status": "TEXT",
+                "rent_estimate_eligible": "TEXT",
+                "investment_data_eligible": "TEXT",
+                "project_rank_eligible": "TEXT",
+                "eligibility_reasons": "TEXT",
+                "data_quality_version": "TEXT",
+                "financial_model_version": "TEXT",
+            },
+            "project_snapshots": {
+                "segment_key": "TEXT",
+                "observation_period": "TEXT",
+                "source_snapshot_id": "TEXT",
+                "evidence_coverage": "TEXT",
+                "data_quality_version": "TEXT",
+                "financial_model_version": "TEXT",
+                "configuration_hash": "TEXT",
+                "qualifying_history_observation": "INTEGER NOT NULL DEFAULT 0",
+                "ranking_category": "TEXT",
+                "qualification_status": "TEXT",
+            },
+        }
+        for table, columns in migrations.items():
+            present = {
+                row[1] for row in conn.execute(f"PRAGMA table_info({table})")
+            }
+            for column, definition in columns.items():
+                if column not in present:
+                    conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {column} {definition}"
+                    )
+        if version < SCHEMA_VERSION:
+            # Existing completed full runs that predate the explicit flag are
+            # treated as market observations; rescore calculations are not.
+            conn.execute(
+                "UPDATE runs SET qualifying_history_observation = CASE "
+                "WHEN completed = 1 AND COALESCE(mode, 'full') != 'rescore' "
+                "AND COALESCE(run_kind, 'market_observation') != 'calculation_run' "
+                "THEN 1 ELSE 0 END "
+                "WHERE qualifying_history_observation = 0"
+            )
+            conn.execute(
+                "UPDATE project_snapshots SET qualifying_history_observation = "
+                "(SELECT qualifying_history_observation FROM runs r "
+                " WHERE r.run_id = project_snapshots.run_id)"
+            )
         if version < SCHEMA_VERSION:
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
@@ -278,6 +412,23 @@ def _financial_payload(row: Mapping[str, Any]) -> dict[str, Any]:
         "price_anomaly_pct", "comparable_price", "shortlist_eligible",
         "default_shortlist_eligible", "rent_basis", "rent_confidence",
         "rent_sample_count",
+        "compatible_rent_count", "independent_rent_count",
+        "price_semantic_type", "price_semantic_status",
+        "evidence_level", "verification_freshness_status",
+        "rent_estimate_eligible", "investment_data_eligible",
+        "project_rank_eligible", "material_review_required",
+        "eligibility_reasons", "expected_collected_rent",
+        "raw_price_primary", "raw_price_fallback", "raw_price_display",
+        "price_field_path", "parser_version", "source_payload_hash",
+        "source_observed_at", "area_unit_status", "bedrooms_raw",
+        "bedrooms_status", "transaction_type", "transaction_type_status",
+        "proposed_price", "proposed_price_status",
+        "price_original", "price_corrected_by_ai",
+        "price_correction_status", "price_correction_verified_at",
+        "price_correction_evidence_hash",
+        "recurring_after_tax_cash_flow", "average_monthly_wealth_creation_5y",
+        "cumulative_wealth_creation_5y", "stress_after_tax_cash_flow",
+        "data_quality_version", "financial_model_version",
     )
     return {key: row.get(key) for key in keys if row.get(key) is not None}
 
@@ -293,21 +444,48 @@ def save_run(
     started_at: str | None = None,
     completed: bool = True,
     notes: str = "",
+    segment_rows: list[dict[str, Any]] | None = None,
+    source_snapshot_id: str | None = None,
+    observation_period: str | None = None,
+    sale_source_watermark: str | None = None,
+    rent_source_watermark: str | None = None,
+    evidence_coverage: str | None = None,
+    data_quality_version: str | None = None,
+    financial_model_version: str | None = None,
+    configuration_hash: str | None = None,
+    qualifying_history_observation: bool | None = None,
+    run_kind: str | None = None,
 ) -> None:
     """Append one completed observation run without deleting old snapshots."""
     create_history_schema(db_path)
     snapshot_month = snapshot_date[:7]
     now = utc_now()
+    if qualifying_history_observation is None:
+        qualifying_history_observation = bool(
+            completed and mode != "rescore"
+        )
+    qualifying_flag = int(bool(qualifying_history_observation))
+    if run_kind is None:
+        run_kind = "market_observation" if qualifying_history_observation else "calculation_run"
+    source_snapshot_id = source_snapshot_id or run_id
+    observation_period = observation_period or snapshot_month
     conn = sqlite3.connect(db_path)
     try:
         with conn:
             conn.execute(
                 """INSERT OR REPLACE INTO runs
                    (run_id, snapshot_date, snapshot_month, started_at, completed_at,
-                    completed, mode, notes)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    completed, mode, notes, run_kind, source_snapshot_id,
+                    observation_period, sale_source_watermark, rent_source_watermark,
+                    evidence_coverage, data_quality_version, financial_model_version,
+                    configuration_hash, qualifying_history_observation)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (run_id, snapshot_date, snapshot_month, started_at or now,
-                 now if completed else None, int(completed), mode, notes),
+                 now if completed else None, int(completed), mode, notes,
+                 run_kind, source_snapshot_id, observation_period,
+                 sale_source_watermark, rent_source_watermark, evidence_coverage,
+                 data_quality_version, financial_model_version,
+                 configuration_hash, qualifying_flag),
             )
             for row in rows:
                 project_id = row.get("canonical_project_id") or identity.canonical_project_id(
@@ -327,8 +505,13 @@ def save_run(
                         estimated_rent, financial_metrics, credibility_score,
                         adjusted_score, listing_status, agent_identifier,
                         project_name, listing_url, risk_level, risk_reasons,
-                        net_worth_monthly, revised_investment_score, shortlist_eligible)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        net_worth_monthly, revised_investment_score, shortlist_eligible,
+                        price_semantic_type, price_semantic_status, evidence_level,
+                        verification_freshness_status, rent_estimate_eligible,
+                        investment_data_eligible, project_rank_eligible,
+                        eligibility_reasons, data_quality_version, financial_model_version)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                               ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         run_id, snapshot_date, snapshot_month, row.get("listing_id"),
                         project_id, unit_id, row.get("price"), row.get("monthly_rent"),
@@ -342,6 +525,14 @@ def save_run(
                         row.get("net_worth_monthly"),
                         row.get("revised_investment_score"),
                         row.get("default_shortlist_eligible") or row.get("shortlist_eligible"),
+                        row.get("price_semantic_type"), row.get("price_semantic_status"),
+                        row.get("evidence_level"), row.get("verification_freshness_status"),
+                        row.get("rent_estimate_eligible"),
+                        row.get("investment_data_eligible"),
+                        row.get("project_rank_eligible"),
+                        row.get("eligibility_reasons"),
+                        row.get("data_quality_version") or data_quality_version,
+                        row.get("financial_model_version") or financial_model_version,
                     ),
                 )
             for project in project_rows or []:
@@ -352,8 +543,14 @@ def save_run(
                         median_net_yield, median_coc, median_credibility,
                         median_stress_cf, sale_units, rental_comps, agent_count,
                         suspicious_rate, historical_months, project_rank,
-                        project_investment_score, ranking_confidence, metrics_json)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        project_investment_score, ranking_confidence, metrics_json,
+                        segment_key, observation_period, source_snapshot_id,
+                        evidence_coverage, data_quality_version,
+                        financial_model_version, configuration_hash,
+                        qualifying_history_observation, ranking_category,
+                        qualification_status)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                               ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         run_id, snapshot_date, snapshot_month,
                         project.get("canonical_project_id"), project.get("project_name"),
@@ -372,27 +569,71 @@ def save_run(
                         project.get("Project Investment Score"),
                         project.get("Ranking Confidence"),
                         _json(project),
+                        project.get("Segment Key") or project.get("_segment_key") or "",
+                        observation_period, source_snapshot_id, evidence_coverage,
+                        data_quality_version, financial_model_version,
+                        configuration_hash, qualifying_flag,
+                        project.get("Ranking Category"),
+                        project.get("Ranking Status"),
+                    ),
+                )
+            for segment in segment_rows or []:
+                conn.execute(
+                    """INSERT OR REPLACE INTO segment_snapshots
+                       (run_id, snapshot_date, snapshot_month, canonical_project_id,
+                        segment_key, project_name, median_net_worth_5y,
+                        median_net_monthly_cash_flow, median_net_yield, median_coc,
+                        median_gross_yield, sale_units, rental_comps, agent_count,
+                        project_rank, project_investment_score, ranking_confidence,
+                        ranking_category, metrics_json,
+                        qualifying_history_observation, data_quality_version,
+                        financial_model_version)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        run_id, snapshot_date, snapshot_month,
+                        segment.get("canonical_project_id"),
+                        segment.get("Segment Key") or segment.get("_segment_key") or "",
+                        segment.get("Project Name"),
+                        segment.get("Median Monthly Net Worth Improvement (First 5 Years)"),
+                        segment.get("Median Net Monthly Cash Flow"),
+                        segment.get("Median Net Yield (%)"),
+                        segment.get("Median Cash-on-Cash ROI (%)"),
+                        segment.get("Median Gross Yield (%)"),
+                        segment.get("Unique Credible Sale Units"),
+                        segment.get("Unique Rental Comparables"),
+                        segment.get("Independent Agent Count"),
+                        segment.get("Rank") if isinstance(segment.get("Rank"), int) else None,
+                        segment.get("Project Investment Score"),
+                        segment.get("Ranking Confidence"),
+                        segment.get("Ranking Category"),
+                        _json(segment), qualifying_flag, data_quality_version,
+                        financial_model_version,
                     ),
                 )
     finally:
         conn.close()
 
 
-def latest_completed_runs_by_month(db_path: str) -> list[dict[str, Any]]:
+def latest_completed_runs_by_month(
+    db_path: str, *, qualifying_only: bool = False,
+) -> list[dict[str, Any]]:
     """One latest completed run per calendar month (never per repeat run)."""
     create_history_schema(db_path)
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     try:
+        qualifying_clause = (
+            " AND qualifying_history_observation = 1" if qualifying_only else ""
+        )
         rows = conn.execute(
-            """SELECT run_id, snapshot_date, snapshot_month, completed_at
+            f"""SELECT run_id, snapshot_date, snapshot_month, completed_at
                FROM (
                  SELECT run_id, snapshot_date, snapshot_month, completed_at,
                         ROW_NUMBER() OVER (
                           PARTITION BY snapshot_month
                           ORDER BY completed_at DESC, run_id DESC
                         ) AS rn
-                 FROM runs WHERE completed = 1
+                 FROM runs WHERE completed = 1{qualifying_clause}
                ) WHERE rn = 1
                ORDER BY snapshot_month"""
         ).fetchall()
@@ -408,6 +649,7 @@ def latest_completed_run(db_path: str) -> dict[str, Any] | None:
 
 def project_history(
     db_path: str, *, snapshot_months: Iterable[str] | None = None,
+    qualifying_only: bool = True,
 ) -> list[dict[str, Any]]:
     """Return project metrics for the chosen latest-completed run/month."""
     create_history_schema(db_path)
@@ -415,8 +657,11 @@ def project_history(
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     try:
+        qualifying_clause = (
+            " AND qualifying_history_observation = 1" if qualifying_only else ""
+        )
         rows = conn.execute(
-            """SELECT p.* FROM project_snapshots p
+            f"""SELECT p.* FROM project_snapshots p
                WHERE p.run_id IN (
                  SELECT run_id FROM (
                    SELECT run_id, snapshot_month,
@@ -424,9 +669,40 @@ def project_history(
                             PARTITION BY snapshot_month
                             ORDER BY completed_at DESC, run_id DESC
                           ) AS rn
-                   FROM runs WHERE completed = 1
+                   FROM runs WHERE completed = 1{qualifying_clause}
                  ) WHERE rn = 1
                ) ORDER BY p.snapshot_month, p.project_name"""
+        ).fetchall()
+    finally:
+        conn.close()
+    return [dict(row) for row in rows if months is None or row["snapshot_month"] in months]
+
+
+def segment_history(
+    db_path: str, *, snapshot_months: Iterable[str] | None = None,
+    qualifying_only: bool = True,
+) -> list[dict[str, Any]]:
+    """Return segment snapshots for qualifying monthly observations."""
+    create_history_schema(db_path)
+    months = set(snapshot_months) if snapshot_months is not None else None
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        qualifying_clause = (
+            " AND qualifying_history_observation = 1" if qualifying_only else ""
+        )
+        rows = conn.execute(
+            f"""SELECT s.* FROM segment_snapshots s
+                WHERE s.run_id IN (
+                  SELECT run_id FROM (
+                    SELECT run_id, snapshot_month,
+                           ROW_NUMBER() OVER (
+                             PARTITION BY snapshot_month
+                             ORDER BY completed_at DESC, run_id DESC
+                           ) AS rn
+                    FROM runs WHERE completed = 1{qualifying_clause}
+                  ) WHERE rn = 1
+                ) ORDER BY s.snapshot_month, s.canonical_project_id, s.segment_key"""
         ).fetchall()
     finally:
         conn.close()
@@ -649,6 +925,7 @@ __all__ = [
     "latest_completed_runs_by_month",
     "latest_completed_run",
     "project_history",
+    "segment_history",
     "cached_detail",
     "upsert_detail",
     "get_ai_cache",

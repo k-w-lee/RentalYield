@@ -190,6 +190,8 @@ def net_monthly_cash_flow(
     stress_annual_rate_pct: float | None = None,
     acquisition_config: Mapping[str, Any] | None = None,
     first_year_interest_out: bool = False,
+    sinking_fund_percent_of_maintenance: float = 0.0,
+    renovation_cost: float = 0.0,
 ) -> dict[str, Any]:
     """Calculate operating metrics, financing cash flow and stress cash flow.
 
@@ -200,6 +202,12 @@ def net_monthly_cash_flow(
         raise ValueError("purchase_price must be positive")
     if monthly_rent < 0:
         raise ValueError("monthly_rent cannot be negative")
+    sinking_pct = float(sinking_fund_percent_of_maintenance or 0.0)
+    renovation_cost = float(renovation_cost or 0.0)
+    if sinking_pct < 0 or sinking_pct > 100:
+        raise ValueError("sinking_fund_percent_of_maintenance must be between 0 and 100")
+    if renovation_cost < 0:
+        raise ValueError("renovation_cost cannot be negative")
 
     down_pct = float(down_payment_pct)
     down_payment = purchase_price * down_pct / 100.0
@@ -212,11 +220,17 @@ def net_monthly_cash_flow(
     m_tax_ins = tax_insurance_monthly
     m_agent = monthly_rent * agent_fee_pct / 100.0
     m_tenant_place = monthly_rent * tenant_placement_months_per_year / 12.0
+    m_sinking = m_maint * sinking_pct / 100.0
 
-    monthly_opex = m_maint + m_repairs + m_vacancy + m_tax_ins + m_agent + m_tenant_place
+    monthly_opex_legacy = (
+        m_maint + m_repairs + m_vacancy + m_tax_ins + m_agent + m_tenant_place
+    )
+    monthly_opex = monthly_opex_legacy + m_sinking
     total_outgoings = monthly_opex + m_loan
     net_cf = monthly_rent - total_outgoings
     monthly_noi = monthly_rent - monthly_opex
+    net_cf_legacy = monthly_rent - (monthly_opex_legacy + m_loan)
+    monthly_noi_legacy = monthly_rent - monthly_opex_legacy
 
     annual_rent = monthly_rent * 12.0
     annual_noi = monthly_noi * 12.0
@@ -225,8 +239,13 @@ def net_monthly_cash_flow(
     net_yield = annual_noi / purchase_price * 100.0 if purchase_price > 0 else 0.0
 
     acq = acquisition_costs(purchase_price, loan_amount, acquisition_config)
-    cash_invested = down_payment + acq["total_acquisition_costs"]
+    cash_invested_legacy = down_payment + acq["total_acquisition_costs"]
+    cash_invested = cash_invested_legacy + renovation_cost
     cash_on_cash = (net_cf * 12.0 / cash_invested * 100.0) if cash_invested > 0 else 0.0
+    cash_on_cash_legacy = (
+        net_cf_legacy * 12.0 / cash_invested_legacy * 100.0
+        if cash_invested_legacy > 0 else 0.0
+    )
 
     dscr = (monthly_noi / m_loan) if m_loan > 0 else None
 
@@ -245,15 +264,30 @@ def net_monthly_cash_flow(
         "monthly_tax_insurance": round(m_tax_ins, 2),
         "monthly_agent_fee": round(m_agent, 2),
         "monthly_tenant_placement": round(m_tenant_place, 2),
+        "monthly_sinking_fund": round(m_sinking, 2),
+        "monthly_operating_costs_excluding_sinking": round(monthly_opex_legacy, 2),
         "monthly_operating_costs": round(monthly_opex, 2),
         "total_monthly_costs": round(total_outgoings, 2),
-        "net_monthly_cash_flow": round(net_cf, 2),
+        # Legacy column semantics are preserved: this is the pre-tax cash flow
+        # excluding the sinking-fund reserve.  The v3.1 after-tax recurring
+        # cash flow is produced by net_worth.py on the same total-cost basis
+        # as the net-worth identity.
+        "net_monthly_cash_flow": round(net_cf_legacy, 2),
+        "net_monthly_cash_flow_including_sinking": round(net_cf, 2),
+        "net_monthly_cash_flow_excluding_sinking": round(net_cf_legacy, 2),
         "monthly_noi": round(monthly_noi, 2),
+        "monthly_noi_excluding_sinking": round(monthly_noi_legacy, 2),
         "annual_rent": round(annual_rent, 2),
         "annual_noi": round(annual_noi, 2),
+        "annual_noi_excluding_sinking": round(monthly_noi_legacy * 12.0, 2),
         "gross_yield_pct": round(gross_yield, 2),
         "net_yield_pct": round(net_yield, 2),
         "cash_on_cash_return_pct": round(cash_on_cash, 2),
+        "cash_on_cash_return_pct_legacy": round(cash_on_cash_legacy, 2),
+        "net_yield_pct_excluding_sinking": round(
+            (monthly_noi_legacy * 12.0 / purchase_price * 100.0)
+            if purchase_price > 0 else 0.0, 2,
+        ),
         "dscr": round(dscr, 2) if dscr is not None else None,
         "interest_rate_pct": round(annual_rate_pct, 2),
         "stress_interest_rate_pct": round(stress_rate, 2),
@@ -261,6 +295,9 @@ def net_monthly_cash_flow(
         "stress_net_monthly_cash_flow": round(stress_cf, 2),
         "stress_dscr": round(stress_dscr, 2) if stress_dscr is not None else None,
         "cash_invested": round(cash_invested, 2),
+        "cash_invested_excluding_renovation": round(cash_invested_legacy, 2),
+        "renovation_cost": round(renovation_cost, 2),
+        "monthly_operating_costs_includes_sinking": True,
     }
     result.update(acq)
     if first_year_interest_out:

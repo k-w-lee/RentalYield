@@ -30,6 +30,10 @@
     # Recompute everything from the existing DBs, no network
     python scraper.py --rescore-only
 
+    # Also collect separate MARKET_REFERENCE asking prices (no acquisition
+    # budget filter); bounded by the reference page cap
+    python scraper.py --scrape-reference
+
     # Recompute, inspect promising/suspicious detail pages, and optionally ask
     # DeepSeek about ambiguous, attractive candidates (requires API key)
     python scraper.py --rescore-only --verify-shortlist
@@ -54,6 +58,8 @@
     --rescore-only    No network; recalculate outputs from existing DBs
     --verify-shortlist Fetch budgeted detail pages even during --rescore-only;
                        run selective DeepSeek review when a key is configured
+    --scrape-reference  Collect separate market-reference observations without
+                        the RM100k-1m acquisition budget filter
     --proxy URL       HTTP/HTTPS proxy
     --verbose / -v    Debug logging
     --help            Full help
@@ -74,24 +80,32 @@
 
   OUTPUT FILES (output/)
   ──────────────────────
-    all_sales_listings.csv       Scored rows + risk + v3 scores + prompt + 5-year net worth
-    unscored_sales_listings.csv  Missing rent / marketing title + flags
-    top_shortlist.csv            Top credible, live-active units by adjusted score
-    best_project_ranking.csv     Project medians + historical-consistency ranking
+    all_sales_listings.csv       Scored rows + evidence + risk + v3 scores + prompt + wealth
+    unscored_sales_listings.csv  Missing/unresolved evidence + reasons + flags
+    top_shortlist.csv            Evidence-qualified, live-active, positive-wealth units
+    best_project_ranking.csv     Strongest qualifying segment per project; unranked shown too
+    project_segment_ranking.csv  Full stable segment table (bedrooms/layout/type/size band)
+    opportunity_watchlist.csv    Unresolved but not invalid opportunities (never ranked)
+    market_reference_comparables.csv  Independent reference evidence per subject
+    data_integrity_audit.csv     Provenance, parser/identity/semantic/reference/rejection audit
+    rental_match_audit.csv       Compatible-rent subject match audit
     suspicious_listings.csv      Risk penalties + supporting evidence
-    project_history.csv          One latest completed snapshot per month
+    project_history.csv          Qualifying independent monthly observations
     verification_audit.csv       Deterministic, detail and AI verification audit
-    rental_yield_v3.xlsx         Optional Excel workbook (Best Projects sheet)
-    all_rentals_listings.csv     Clean rent-listing trace
-    area_progress.csv            154 state-qualified areas + progress
-    run_metadata.json            Data ages, assumptions, source links
+    rental_yield_v3.xlsx         Optional workbook (concise Best Projects + audit sheets)
+    all_rentals_listings.csv     Raw rent observation/association trace
+    area_progress.csv            Coverage status, pages, counts, rejected reasons, search hash
+    run_metadata.json            Data ages, evidence states, coverage, assumptions, config hash
 
   DATA / CACHE FILES (project root)
   ─────────────────────────────────
     scrape_state.db      Resume state + sale listings
-    rent_cache.db        Clean rent listings, caches, search status
+    rent_cache.db        rent_observations + canonical project associations + caches
     market_history.db    Append-only listing/project snapshots + verification caches
     rent_cache.v1-backup-*.db   Automatic backup of the legacy dirty cache
+    rent_cache.v2-backup-*.db   Automatic backup before v3.1 canonical migration
+    scrape_state.v1-backup-*.db Automatic backup before v3.1 sale-provenance migration
+    market_history.v1-backup-*.db Automatic backup before v3.1 snapshot migration
 
   THE CACHE REFRESHES
   ───────────────────
@@ -99,13 +113,16 @@
     --refresh-rent forces a new search.
     A no-result search is also timestamped so the same empty project is not
     re-requested every run.
-    Old rent cache v1 files are backed up and replaced with the validated v2
-    schema; do not copy the old medians back in.
+    Old rent cache v1 files are backed up and replaced; v2 files are migrated
+    to v4 (canonical associations + retained source_evidence). Backups are
+    created before each migration. Legacy v2 observations remain auditable but
+    have unknown whole-unit/frequency semantics and do not automatically
+    qualify. Never copy old medians back in.
 
   SCORING
   ───────
     Legacy total_score: 7 components and weights preserved for comparison.
-    v3 revised score: 5-year net worth 30%, net cash flow 20%, net yield 15%,
+    v3 revised score: 5-year wealth creation 30%, after-tax cash flow 20%, net yield 15%,
     cash-on-cash 10%, rental evidence 10%, stress 10%, connectivity/age 5%.
     adjusted_score = revised_investment_score × credibility_score / 100.
     All weights must be present, non-negative and sum to 1.0.
@@ -115,9 +132,20 @@
     Deterministic checks run for every listing. Hard flags exclude confirmed
     auction/room/bait/invalid/inactive/materially misrepresented rows from the
     default shortlist. Price anomalies are penalised, not auto-excluded.
-    Stage 2 fetches up to verification.detail.max_promising / max_suspicious
-    detail pages. Stage 3 calls DeepSeek only for ambiguous attractive rows,
-    within configurable budget and with cache/retry/fallback. No key: deterministic.
+    Stage 2 fetches a 50/30/20 promising/suspicious/QC detail budget (bounded
+    by shortlist.max_verification_checks). Stage 3 calls DeepSeek only for
+    ambiguous attractive rows, within configurable budget and with
+    cache/retry/fallback. No key: deterministic. AI price corrections are
+    proposals only by default; an accepted correction requires retained detail
+    evidence matching the same listing/unit and whole-unit price semantics.
+
+  V3.1 EVIDENCE QUALIFICATION
+  ───────────────────────────
+    Credibility is no longer the ranking gate. Every row carries evidence
+    states: SUPPORTED / UNRESOLVED / INVALID, data integrity, semantic price
+    status, project identity, opportunity/reference/rent/investment/project
+    rank eligibility, material-review requirement, evidence level and
+    eligibility reasons. An empty shortlist or project ranking is valid.
     Individual default shortlist: 5+ comparable units, medium+ rent confidence,
     positive 5-year net worth, active listing, 15% gross-yield cap.
     Project ranking: 5 credible sale units + 5 rental comps; negative-median

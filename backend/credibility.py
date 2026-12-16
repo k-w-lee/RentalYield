@@ -18,6 +18,7 @@ Key principles:
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 import statistics
@@ -26,6 +27,11 @@ from typing import Any, Iterable, Mapping
 
 import identity
 import pg_common as pgb
+import evidence as evidence_mod
+import price_semantics as price_sem
+import reference_engine
+
+log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Pattern sets. Kept explicit so English, Malay and Chinese terms are covered.
@@ -50,8 +56,8 @@ _NEGATION = re.compile(
     r"不是|非|无|没有|不)")
 _ROOM_OR_PARTIAL = re.compile(
     r"(?i)(?:"
-    r"\broom\s+(?:for\s+sale|for\s+rent|rental|only)\b|"
-    r"\bsingle\s+room\b|\bmaster\s+room\b|\bmiddle\s+room\b|\bsmall\s+room\b|"
+    r"\b(?:master|single|middle|small)?\s*room\s+(?:for\s+(?:sale|rent|rental)|rental|only)\b|"
+    r"\broom\s+rental\b|"
     r"\bbilik\s+(?:sewa|untuk\s+disewa|kosong|sewa)\b|\bsewa\s+bilik\b|"
     r"\bpartial\s+ownership\b|\bpart\s+ownership\b|\bhalf\s+share\b|"
     r"\bshared\s+ownership\b|\bfractional\s+ownership\b|\btimeshare\b|"
@@ -137,8 +143,26 @@ def _result_snippet(text: str, start: int, end: int, radius: int = 70) -> str:
 
 
 def _is_negated(text: str, start: int, end: int) -> bool:
-    left = text[max(0, start - 35):start]
-    right = text[end:min(len(text), end + 25)]
+    """Clause-aware negation test.
+
+    The old fixed 35-character window let a negation in a different clause
+    cancel an auction/room term (or vice versa).  Only the clause containing
+    the match is inspected; sentences, commas and contrast conjunctions are
+    clause boundaries.
+    """
+    left_boundary = max(
+        text.rfind(ch, 0, start) for ch in ".;!?\n,"
+    )
+    right_candidates = [
+        text.find(ch, end) for ch in ".;!?\n,"
+    ]
+    right_candidates = [pos for pos in right_candidates if pos != -1]
+    right_boundary = min(right_candidates) if right_candidates else len(text)
+    clause = text[max(0, left_boundary + 1):right_boundary]
+    relative_end = start - max(0, left_boundary + 1)
+    relative_start = end - max(0, left_boundary + 1)
+    left = clause[max(0, relative_end - 40):max(0, relative_end)]
+    right = clause[relative_start:relative_start + 30]
     return bool(_NEGATION.search(left) or _NEGATION.search(right))
 
 
@@ -244,7 +268,10 @@ def _invalid_numeric(row: Mapping[str, Any]) -> str | None:
         return "missing or non-positive price/area"
     if not (100 <= area <= 20_000):
         return "implausible built-up area"
-    if not (50 <= price / area <= 4_000):
+    # Broad numeric sanity only.  Investment affordability/PSF plausibility is
+    # a separate filter; a luxury property must not be invalid solely because
+    # its PSF exceeds an arbitrary global threshold.
+    if not (10 <= price / area <= 20_000):
         return "implausible price psf"
     loan = _as_float(row.get("loan_amount"))
     if loan is not None and loan > price * 1.001:
@@ -359,6 +386,8 @@ def _robust_comparables(
         "comp_unit_ids": [],
         "insufficient_evidence": True,
         "subject_psf": subject_psf,
+        "indicative_anomaly_pct": None,
+        "small_sample_review_triggered": False,
     }
     if not project_id or bedrooms is None or not subject_area or subject_psf is None:
         return out
@@ -430,33 +459,25 @@ def _robust_comparables(
         out["price_band_penalty"] = _price_band_penalty(
             round(anomaly, 2), cfg.get("price_anomaly_bands", []),
         )
+    if 0 < len(candidates) < min_comps and anomaly is not None:
+        threshold = float(cfg.get("small_sample_review_discount_pct", 35.0))
+        out["indicative_anomaly_pct"] = round(anomaly, 2)
+        out["small_sample_review_triggered"] = bool(anomaly >= threshold)
     return out
 
 
 def _unit_representatives(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
-    """One robust PSF/price observation per canonical unit for comparable use."""
-    groups: dict[str, list[dict[str, Any]]] = {}
-    for row in rows:
-        unit_id = row.get("canonical_unit_id")
-        if unit_id:
-            groups.setdefault(unit_id, []).append(row)
-    reps: list[dict[str, Any]] = []
-    for unit_id, group in groups.items():
-        prices = [float(x["price"]) for x in group if _as_float(x.get("price"))]
-        areas = [float(x["area_sqft"]) for x in group if _as_float(x.get("area_sqft"))]
-        psfs = [float(x["psf"]) for x in group if _as_float(x.get("psf"))]
-        if not prices or not areas or not psfs:
-            continue
-        sample = group[0]
-        reps.append({
-            "canonical_unit_id": unit_id,
-            "canonical_project_id": sample.get("canonical_project_id"),
-            "bedrooms": sample.get("bedrooms"),
-            "area_sqft": statistics.median(areas),
-            "price": statistics.median(prices),
-            "psf": statistics.median(psfs),
-        })
-    return reps
+    """One evidence-selected row per canonical unit.
+
+    Price, area and PSF are taken from the *same* selected advertisement so
+    they can never form an internally inconsistent synthetic unit.  Selection
+    is by evidence quality, recency and identity, never by highest score or
+    lowest price; identical credible price disagreements are flagged.
+    """
+    representatives, _groups = reference_engine.build_unit_representatives(
+        list(rows), {},
+    )
+    return representatives
 
 
 def _risk_level(score: float, levels: Mapping[str, Any], hard: list[str]) -> str:
@@ -485,27 +506,46 @@ def evaluate_listings(
     *,
     details_by_id: Mapping[str, Mapping[str, Any]] | None = None,
     checked_at: str | None = None,
+    reference_rows: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Annotate rows with credibility/risk fields in-place and return them.
+    """Annotate rows with credibility/risk fields and evidence states.
 
-    ``rows`` should contain all current sale-ad rows, including duplicate
-    advertisements, because comparable counts and duplicate-group detection
-    need the full advertisement set. The caller can subsequently deduplicate
-    for financial scoring.
+    Ordered processing:
+      1. raw validity and semantic classification;
+      2. first independent reference construction;
+      3. bait/material ambiguity resolution;
+      4. final reference rebuild excluding rejected advertisements;
+      5. final comparable statistics and investment scoring.
+
+    Rejected advertisements therefore cannot remain in another property's
+    final reference population.  All selection and aggregation is keyed by
+    listing/unit identity and sorted, so decisions are invariant to input row
+    order.
     """
     cfg = config.get("credibility", {})
     details_by_id = details_by_id or {}
     checked_at = checked_at or _utc_now()
+    now = evidence_mod.parse_time(checked_at)
 
-    # Attach details and canonical identities before building comps.
+    pool_rows: list[dict[str, Any]] = list(rows)
+    if reference_rows:
+        by_listing: dict[str, dict[str, Any]] = {}
+        for item in [*rows, *reference_rows]:
+            key = str(item.get("listing_id") or id(item))
+            by_listing.setdefault(key, item)
+        pool_rows = list(by_listing.values())
+
+    # Attach details, canonical identities and numeric PSF.
     for row in rows:
         listing_id = str(row.get("listing_id"))
         detail = details_by_id.get(listing_id)
         if detail:
             _attach_detail(row, detail)
-        row.setdefault("canonical_project_id", identity.canonical_project_id(
-            row.get("project_name", ""), row.get("state", ""),
-        ))
+        if not row.get("canonical_project_id"):
+            identity_info = identity.project_identity(row)
+            row["canonical_project_id"] = identity_info["canonical_project_id"]
+            if not row.get("project_identity_status"):
+                row["project_identity_status"] = identity_info["status"]
         if not row.get("canonical_unit_id"):
             if not row.get("unit_token"):
                 row["unit_token"] = identity.extract_unit_token(
@@ -522,31 +562,53 @@ def evaluate_listings(
         area = _as_float(row.get("area_sqft"))
         row["psf"] = price / area if price and area else None
 
-    # Initial flags that do not depend on comparables.
     hard_by_id: dict[str, list[str]] = {}
     soft_by_id: dict[str, dict[str, Any]] = {}
-    texts_by_id: dict[str, dict[str, str]] = {}
-    invalid_by_id: dict[str, str | None] = {}
+    fields_by_id: dict[str, dict[str, str]] = {}
+    mismatch_by_id: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         lid = str(row.get("listing_id"))
         fields = listing_text_fields(row)
-        texts_by_id[lid] = fields
+        fields_by_id[lid] = fields
         hard: list[str] = []
         soft: dict[str, Any] = {}
         invalid_reason = _invalid_numeric(row)
-        invalid_by_id[lid] = invalid_reason
         if invalid_reason:
             hard.append("invalid_listing")
-
+        semantic_status = price_sem.semantic_status_for_row(row)
+        semantic_type = str(row.get("price_semantic_type") or "")
+        if semantic_status == price_sem.INVALID:
+            hard.append("invalid_price_semantics")
+            if semantic_type in {
+                price_sem.DEPOSIT, price_sem.BOOKING_FEE,
+                price_sem.MONTHLY_INSTALMENT, price_sem.MONTHLY_RENT,
+                price_sem.ROOM_OR_PARTIAL_SHARE,
+            }:
+                hard.append("bait_price")
+        if semantic_type == price_sem.AUCTION_RESERVE:
+            hard.append("auction_confirmed")
+        if semantic_type == price_sem.STARTING_FROM:
+            soft["starting_price_unresolved"] = True
+        if semantic_status == price_sem.UNRESOLVED and semantic_type not in {
+            price_sem.STARTING_FROM, price_sem.AUCTION_RESERVE,
+        }:
+            soft["semantic_price_unresolved"] = True
+        identity_status = str(row.get("project_identity_status") or "").upper()
+        if identity_status == "AMBIGUOUS" or row.get("project_identity_ambiguous"):
+            hard.append("project_identity_ambiguous")
         auction_strong = _dedupe_matches(_scan_fields(fields, _STRONG_AUCTION))
         auction_weak = _dedupe_matches(_scan_fields(fields, _WEAK_AUCTION))
         room = _dedupe_matches(_scan_fields(fields, _ROOM_OR_PARTIAL))
         bait = _dedupe_matches(_scan_fields(fields, _BAIT_PRICE))
         click = _dedupe_matches(_scan_fields(fields, _STRONG_CLICKBAIT))
-        generic = _dedupe_matches(_scan_fields(fields, _GENERIC_MARKETING, skip_negated=False))
+        generic = _dedupe_matches(
+            _scan_fields(fields, _GENERIC_MARKETING, skip_negated=False)
+        )
         ad_title = _dedupe_matches(
-            _scan_fields({"project_name": fields["project_name"]}, _PROJECT_TITLE_AD,
-                         skip_negated=False),
+            _scan_fields(
+                {"project_name": fields["project_name"]}, _PROJECT_TITLE_AD,
+                skip_negated=False,
+            ),
         )
         soft.update({
             "auction_weak": auction_weak,
@@ -564,20 +626,72 @@ def evaluate_listings(
         status = _page_has_detail_status(row)
         if status in {"inactive", "removed", "not_found"}:
             hard.append("inactive_listing")
-        if _detail_mismatches(row):
+        mismatches = _detail_mismatches(row)
+        mismatch_by_id[lid] = mismatches
+        non_price = [item for item in mismatches if item.get("field") != "price"]
+        if non_price:
             hard.append("material_misrepresentation")
+        elif mismatches:
+            soft["live_price_changed"] = mismatches
         hard_by_id[lid] = hard
         soft_by_id[lid] = soft
 
-    # Comparable pool: exclude hard-excluded listings and count each canonical
-    # unit once. Use one representative unit per canonical_unit_id.
-    comp_rows = [row for row in rows if not hard_by_id[str(row.get("listing_id"))]]
-    representatives = _unit_representatives(comp_rows)
-    unit_by_project: dict[str, list[dict[str, Any]]] = {}
-    for rep in representatives:
-        unit_by_project.setdefault(rep.get("canonical_project_id", ""), []).append(rep)
+    for row in rows:
+        row["_hard_flags"] = hard_by_id[str(row.get("listing_id"))]
+    log.info("credibility: initial validation complete (%s rows)", len(rows))
 
-    # Build duplicate group counts using all raw rows.
+    # Preliminary reference.  It is used only to resolve bait/starting-price
+    # ambiguity; the final reference is rebuilt after all hard decisions.
+    reference_engine.build_reference_evidence(
+        rows, config, now=now, reference_rows=pool_rows,
+    )
+    log.info("credibility: preliminary reference complete")
+
+    # Resolve bait semantics.  A supported whole-unit price is never rejected
+    # merely because its description mentions a booking fee.  Legacy rows
+    # without retained semantic fields fall back to the old discount +
+    # language rule, without overriding a validated structured price.
+    default_bait = float(cfg.get("bait_price_min_discount_pct", 45))
+    starting_discount = float(cfg.get("starting_price_min_discount_pct", 25))
+    for row in rows:
+        lid = str(row.get("listing_id"))
+        hard = hard_by_id.get(lid, [])
+        soft = soft_by_id.get(lid, {})
+        anomaly = row.get("price_anomaly_pct")
+        bait_terms = soft.get("bait_price_terms", [])
+        semantic_status = price_sem.semantic_status_for_row(row)
+        has_semantic_fields = bool(
+            row.get("price_semantic_type") or row.get("price_semantic_status")
+        )
+        if bait_terms and anomaly is not None and not has_semantic_fields:
+            lower = " ".join(item["term"].lower() for item in bait_terms)
+            if anomaly >= default_bait and any(
+                term in lower for term in (
+                    "deposit", "booking", "downpayment", "down payment",
+                    "instalment", "installment", "定金", "订金", "首付", "月供",
+                )
+            ):
+                hard.append("bait_price")
+            elif anomaly >= starting_discount and any(
+                term in lower for term in (
+                    "starting", "from rm", "price from", "harga dari",
+                    "mula dari", "起价", "starting price",
+                )
+            ):
+                hard.append("bait_price")
+        elif bait_terms and semantic_status == price_sem.INVALID:
+            hard.append("bait_price")
+        hard_by_id[lid] = list(dict.fromkeys(hard))
+        row["_hard_flags"] = hard_by_id[lid]
+
+    # Final reference population excludes all finally rejected ads.
+    log.info("credibility: bait/ambiguity resolution complete")
+    reference_engine.build_reference_evidence(
+        rows, config, now=now, reference_rows=pool_rows,
+    )
+    log.info("credibility: final reference complete")
+
+    # Duplicate group counts use every raw advertisement.
     unit_counts: dict[str, int] = {}
     unit_ids_by_unit: dict[str, list[str]] = {}
     for row in rows:
@@ -587,21 +701,55 @@ def evaluate_listings(
         unit_counts[unit] = unit_counts.get(unit, 0) + 1
         unit_ids_by_unit.setdefault(unit, []).append(str(row.get("listing_id")))
 
-    bands = cfg.get("price_anomaly_bands", [])
     penalties_cfg = cfg.get("penalties", {})
     levels = cfg.get("risk_levels", {})
     min_rent_comps = int(cfg.get("min_rental_comparables", 5))
     min_area_per_bed = float(cfg.get("min_area_per_bedroom_sqft", 150))
     stale_days = int(cfg.get("stale_snapshot_days", 90))
+    representatives, _groups = reference_engine.build_unit_representatives(
+        [row for row in rows if not hard_by_id.get(str(row.get("listing_id")))],
+        config,
+    )
+    area_index: dict[tuple[str, Any], list[float]] = {}
+    for rep in representatives:
+        area = _as_float(rep.get("area_sqft"))
+        if area:
+            key = (rep.get("canonical_project_id"), rep.get("bedrooms"))
+            area_index.setdefault(key, []).append(area)
 
     for row in rows:
         lid = str(row.get("listing_id"))
         hard = hard_by_id.get(lid, [])
         soft = soft_by_id.get(lid, {})
-        comp = _robust_comparables(
-            unit_by_project.get(row.get("canonical_project_id", ""), []), row, cfg,
-        )
         reasons: list[str] = list(hard)
+        material_reasons: list[str] = []
+        if hard:
+            material_reasons.extend(hard)
+        if row.get("small_sample_review_triggered"):
+            reasons.append("small_sample_price_discrepancy")
+            material_reasons.append("small_sample_price_discrepancy")
+        if row.get("cluster_review"):
+            reasons.append("cluster_contamination_review")
+            material_reasons.append("cluster_contamination_review")
+        if row.get("reference_insufficient") or row.get("reference_basis") in {
+            "INSUFFICIENT", "REFERENCE_INSUFFICIENT",
+        }:
+            reasons.append("reference_insufficient")
+        if soft.get("starting_price_unresolved"):
+            reasons.append("starting_price_unresolved")
+            material_reasons.append("starting_price_unresolved")
+        if soft.get("semantic_price_unresolved"):
+            reasons.append("price_semantics_unresolved")
+            material_reasons.append("price_semantics_unresolved")
+        if soft.get("live_price_changed"):
+            reasons.append("live_price_changed")
+            material_reasons.append("live_price_changed")
+        if row.get("project_identity_status") == "AMBIGUOUS":
+            material_reasons.append("project_identity_ambiguous")
+        if row.get("unit_price_conflict"):
+            reasons.append("unit_price_conflict")
+            material_reasons.append("unit_price_conflict")
+
         evidence: dict[str, Any] = {
             "hard_flags": hard,
             "auction": {
@@ -613,126 +761,116 @@ def evaluate_listings(
             "clickbait": soft.get("clickbait", []),
             "generic_marketing": soft.get("generic_marketing", []),
             "project_title_ad": soft.get("project_title_ad", []),
-            "detail_mismatches": _detail_mismatches(row),
-            "comparables": comp,
+            "detail_mismatches": mismatch_by_id.get(lid, []),
+            "comparables": row.get("reference_evidence") or {},
             "duplicate_group_size": unit_counts.get(row.get("canonical_unit_id"), 1),
-            "duplicate_listing_ids": unit_ids_by_unit.get(row.get("canonical_unit_id"), [lid]),
+            "duplicate_listing_ids": unit_ids_by_unit.get(
+                row.get("canonical_unit_id"), [lid]
+            ),
             "checked_at": checked_at,
         }
         penalty_detail: dict[str, Any] = {
             "hard": 0 if not hard else 100,
-            "price_anomaly": comp.get("price_band_penalty", 0),
+            "price_anomaly": row.get("price_band_penalty", 0) or 0,
             "hype_group": 0,
             "uncertainty_group": 0,
             "consistency_group": 0,
             "duplicate": 0,
         }
-
-        # Bait/starting-price confirmation needs deep-discount comparable
-        # evidence as well as the language. Without comps it remains an
-        # uncertainty/soft flag, not a fraud verdict.
-        anomaly = comp.get("price_anomaly_pct")
-        bait_terms = soft.get("bait_price_terms", [])
-        if bait_terms and anomaly is not None:
-            lower = " ".join(item["term"].lower() for item in bait_terms)
-            if anomaly >= float(cfg.get("bait_price_min_discount_pct", 45)) and any(
-                term in lower for term in (
-                    "deposit", "booking", "downpayment", "down payment",
-                    "instalment", "installment", "定金", "订金", "首付", "月供",
-                )
-            ):
-                hard.append("bait_price")
-                reasons.append("bait_price")
-                evidence["hard_flags"] = hard
-                evidence["price_is_not_full_unit_price"] = bait_terms
-                penalty_detail["hard"] = 100
-            elif anomaly >= float(cfg.get("starting_price_min_discount_pct", 25)) and any(
-                term in lower for term in (
-                    "starting", "from rm", "price from", "harga dari", "mula dari",
-                    "起价", "starting price",
-                )
-            ):
-                hard.append("bait_price")
-                reasons.append("bait_price")
-                evidence["hard_flags"] = hard
-                evidence["price_is_not_full_unit_price"] = bait_terms
-                penalty_detail["hard"] = 100
-
-        # Hard flags short-circuit soft-group scoring; correlated flags are kept
-        # in evidence but do not double count.
         if not hard:
-            if comp.get("price_band_penalty"):
+            if penalty_detail["price_anomaly"]:
                 reasons.append("price_anomaly")
-            # Hype group: strong ad/clickbait terms and weak auction language
-            # are correlated marketing signals, so take the largest, not sum.
             hype = max(
-                float(penalties_cfg.get("auction_language", 0)) if soft.get("auction_weak") else 0.0,
-                float(penalties_cfg.get("clickbait", 0)) if soft.get("clickbait") else 0.0,
-                float(penalties_cfg.get("project_title_advertisement", 0)) if soft.get("project_title_ad") else 0.0,
+                float(penalties_cfg.get("auction_language", 0))
+                if soft.get("auction_weak") else 0.0,
+                float(penalties_cfg.get("clickbait", 0))
+                if soft.get("clickbait") else 0.0,
+                float(penalties_cfg.get("project_title_advertisement", 0))
+                if soft.get("project_title_ad") else 0.0,
             )
             hype = min(hype, float(penalties_cfg.get("hype_group_cap", 25)))
             penalty_detail["hype_group"] = round(hype, 2)
             if hype:
                 reasons.append("marketing_clickbait")
 
-            # Uncertainty group: weak rental evidence, stale/unverified data,
-            # insufficient comparables. Group by max.
             uncertainty = 0.0
             rental_conf = str(row.get("rent_confidence") or "none").lower()
-            rent_count = _as_float(row.get("rent_listing_count")) or 0
+            compatible = row.get("compatible_rent_count")
+            if compatible is None:
+                compatible = row.get("rent_sample_count")
+            if compatible is None:
+                # Legacy rows remain auditable; project-wide advertisement
+                # counts are not presented as compatible sample counts.
+                compatible = row.get("rent_listing_count")
+            rent_count = _as_float(compatible) or 0
             if row.get("monthly_rent") is not None:
-                if rental_conf in {"low", "none"} or rent_count < min_rent_comps:
-                    uncertainty = max(uncertainty, float(penalties_cfg.get("rental_evidence_weak", 0)))
+                if rental_conf in {"low", "none", "indicative"} or rent_count < min_rent_comps:
+                    uncertainty = max(
+                        uncertainty,
+                        float(penalties_cfg.get("rental_evidence_weak", 0)),
+                    )
                     reasons.append("rental_evidence_weak")
             status = _page_has_detail_status(row)
             if status not in {"active", "price_changed"}:
-                # Age the sale snapshot. A live-active page is current enough;
-                # an unverified old snapshot is uncertain.
                 age = _age_days(row.get("sale_scraped_at"))
                 if age is None or age > stale_days:
-                    uncertainty = max(uncertainty, float(penalties_cfg.get("stale_unverified", 0)))
+                    uncertainty = max(
+                        uncertainty,
+                        float(penalties_cfg.get("stale_unverified", 0)),
+                    )
                     reasons.append("stale_unverified")
-            if comp.get("insufficient_evidence"):
-                uncertainty = max(uncertainty, float(penalties_cfg.get("insufficient_comparables", 0)))
+            if row.get("reference_insufficient") or row.get("comparable_count", 0) < int(
+                cfg.get("min_comparables", 5)
+            ):
                 reasons.append("insufficient_comparables")
+                uncertainty = max(
+                    uncertainty,
+                    float(penalties_cfg.get("insufficient_comparables", 0)),
+                )
             penalty_detail["uncertainty_group"] = round(
-                min(uncertainty, float(penalties_cfg.get("uncertainty_group_cap", 20))), 2,
+                min(
+                    uncertainty,
+                    float(penalties_cfg.get("uncertainty_group_cap", 20)),
+                ),
+                2,
             )
 
-            # Data consistency group.
             consistency = 0.0
             if _bedroom_area_mismatch(row, min_area_per_bed):
-                consistency = max(consistency, float(penalties_cfg.get("data_inconsistency", 0)))
+                consistency = max(
+                    consistency,
+                    float(penalties_cfg.get("data_inconsistency", 0)),
+                )
                 reasons.append("bedroom_area_mismatch")
             gross_yield = _as_float(row.get("gross_yield_pct"))
-            if (
-                gross_yield is not None
-                and gross_yield > float(cfg.get("implausible_gross_yield_pct", 15.0))
+            if gross_yield is not None and gross_yield > float(
+                cfg.get("implausible_gross_yield_pct", 15.0)
             ):
                 consistency = max(
                     consistency,
                     float(penalties_cfg.get("implausible_gross_yield", 0)),
                 )
                 reasons.append("implausible_gross_yield")
-            if _is_area_outlier(row, representatives):
-                consistency = max(consistency, float(penalties_cfg.get("data_inconsistency", 0)))
+            if _is_area_outlier(row, representatives, area_index):
+                consistency = max(
+                    consistency,
+                    float(penalties_cfg.get("data_inconsistency", 0)),
+                )
                 reasons.append("floor_area_outlier")
-            if _detail_mismatches(row):
-                # Should have been hard, kept for transparency.
-                consistency = max(consistency, float(penalties_cfg.get("data_inconsistency", 0)))
             penalty_detail["consistency_group"] = round(
-                min(consistency, float(penalties_cfg.get("consistency_group_cap", 20))), 2,
+                min(
+                    consistency,
+                    float(penalties_cfg.get("consistency_group_cap", 20)),
+                ),
+                2,
             )
-
-            # Duplicate ads are one unit; do not let them look independent.
             if unit_counts.get(row.get("canonical_unit_id"), 1) > 1:
-                penalty_detail["duplicate"] = float(penalties_cfg.get("duplicate_advertisement", 0))
+                penalty_detail["duplicate"] = float(
+                    penalties_cfg.get("duplicate_advertisement", 0)
+                )
                 reasons.append("duplicate_advertisement")
-        else:
-            penalty_detail["price_anomaly"] = comp.get("price_band_penalty", 0)
-
         if hard:
-            score = 0
+            score = 0.0
         else:
             score = 100.0 - sum(
                 penalty_detail[key] for key in (
@@ -742,10 +880,8 @@ def evaluate_listings(
             )
             score = max(0.0, min(100.0, score))
         risk_level = _risk_level(score, levels, hard)
-        requires_manual = bool(
-            hard or risk_level in {"HIGH", "CRITICAL"}
-            or comp.get("insufficient_evidence")
-        )
+        material_reasons = list(dict.fromkeys(material_reasons))
+        requires_manual = bool(material_reasons or hard)
         verification_status = _status_for_flags(hard, risk_level)
         if row.get("listing_status") == "active":
             verification_status = "LIVE_PAGE_ONLY"
@@ -753,26 +889,49 @@ def evaluate_listings(
             verification_status = "REJECTED"
         elif risk_level in {"HIGH", "CRITICAL"}:
             verification_status = "MANUAL_REVIEW_REQUIRED"
-        verification_source = "deterministic"
+        evidence["price_provenance"] = {
+            "price": row.get("price"),
+            "raw_price_primary": row.get("raw_price_primary"),
+            "raw_price_fallback": row.get("raw_price_fallback"),
+            "raw_price_display": row.get("raw_price_display"),
+            "price_semantic_type": row.get("price_semantic_type"),
+            "price_semantic_status": row.get("price_semantic_status"),
+            "price_parser_reasons": row.get("price_parser_reasons"),
+        }
+        evidence["decision_reasons"] = list(dict.fromkeys(reasons))
+        evidence["verification_method"] = "deterministic"
+        evidence["evidence_nature"] = (
+            "unresolved"
+            if row.get("small_sample_review_triggered")
+            or row.get("cluster_review")
+            or soft.get("semantic_price_unresolved")
+            or soft.get("starting_price_unresolved")
+            else ("direct" if hard else "indirect")
+        )
         row.update({
             "credibility_score": int(round(score)),
             "risk_level": risk_level,
             "risk_reasons": "; ".join(dict.fromkeys(reasons)),
-            "risk_evidence": json.dumps(evidence, ensure_ascii=False, separators=(",", ":")),
-            "comparable_price": comp.get("comparable_price"),
-            "comparable_psf": comp.get("comparable_psf"),
-            "price_anomaly_pct": comp.get("price_anomaly_pct"),
-            "comparable_count": comp.get("comparable_count", 0),
+            "risk_evidence": json.dumps(
+                evidence, ensure_ascii=False, separators=(",", ":")
+            ),
             "credibility_eligible": "yes" if not hard else "no",
             "requires_manual_verification": "yes" if requires_manual else "no",
+            "material_review_required": bool(material_reasons),
+            "material_review_reasons": "; ".join(material_reasons),
+            "_material_review_reasons": material_reasons,
             "verification_status": verification_status,
-            "verification_source": verification_source,
+            "verification_source": "deterministic",
             "verification_checked_at": checked_at,
             "_hard_flags": hard,
             "_risk_penalties": penalty_detail,
             "_risk_evidence_obj": evidence,
             "_duplicate_group_size": unit_counts.get(row.get("canonical_unit_id"), 1),
         })
+    # Shared evidence states are attached after the final reference pass.
+    for row in rows:
+        evidence_mod.qualify_row(row, config, now=now)
+    log.info("credibility: final evidence qualification complete")
     return rows
 
 
@@ -834,15 +993,23 @@ def _age_days(value: Any) -> int | None:
     return max(0, (datetime.now(timezone.utc) - parsed).days)
 
 
-def _is_area_outlier(row: Mapping[str, Any], representatives: list[dict[str, Any]]) -> bool:
+def _is_area_outlier(
+    row: Mapping[str, Any], representatives: list[dict[str, Any]],
+    area_index: Mapping[tuple[str, Any], list[float]] | None = None,
+) -> bool:
     area = _as_float(row.get("area_sqft"))
     if not area:
         return False
-    same = [
-        float(item["area_sqft"]) for item in representatives
-        if item.get("canonical_project_id") == row.get("canonical_project_id")
-        and item.get("bedrooms") == row.get("bedrooms")
-    ]
+    if area_index is not None:
+        same = list(area_index.get(
+            (row.get("canonical_project_id"), row.get("bedrooms")), []
+        ))
+    else:
+        same = [
+            float(item["area_sqft"]) for item in representatives
+            if item.get("canonical_project_id") == row.get("canonical_project_id")
+            and item.get("bedrooms") == row.get("bedrooms")
+        ]
     if len(same) < 5:
         return False
     median = statistics.median(same)

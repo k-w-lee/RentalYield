@@ -81,7 +81,12 @@ class AnalysisColumnTests(unittest.TestCase):
         self.assertIn("5-year net-worth improvement", prompt)
         self.assertIn("Klang Valley high-rise gross", prompt)
         self.assertIn("loan principal and down payment are not treated as expenses", prompt)
-        self.assertIn("vacancy is not tax-deductible", prompt)
+        # Previous contract described vacancy as not tax-deductible under the
+        # legacy full-contract-rent tax mode.  v3.1 defaults to expected
+        # collected rent: vacancy is not a deductible expense and is counted
+        # once by reducing receipts.  The prompt must disclose the mode.
+        self.assertIn("expected_collected_rent", prompt)
+        self.assertIn("vacancy is not a deductible expense", prompt)
         self.assertNotIn("\n", prompt)
 
     def test_missing_data_is_flagged_not_invented(self):

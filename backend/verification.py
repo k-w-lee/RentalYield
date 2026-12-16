@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -102,7 +103,11 @@ def extract_listing_detail(
         return base
     page_data, _ = pgb.extract_page_payload(html)
     if not page_data:
-        base["status"] = "inactive"
+        # A missing Next.js payload is a parser/blocking failure, not evidence
+        # that the listing was removed.  Only a parsed redirect/project page
+        # with no listingData is treated as inactive.
+        base["status"] = "fetch_failed"
+        base["error"] = "no_next_data_or_blocked_page"
         return base
     data = page_data.get("data", {}) or {}
     listing = data.get("listingData") or {}
@@ -587,8 +592,21 @@ def fetch_details(
     detail_cfg = config.get("verification", {}).get("detail", {})
     ttl = int(detail_cfg.get("cache_ttl_days", 30))
     timeout = int(detail_cfg.get("timeout_seconds", 30))
-    delay = float(detail_cfg.get("request_delay_seconds", 0.5))
+    delay = max(
+        float(detail_cfg.get("request_delay_seconds", 0.5)),
+        float(
+            config.get("shortlist", {}).get(
+                "verification_delay_seconds", 0.0
+            )
+        ),
+    )
     refresh = bool(detail_cfg.get("refresh_cache", False))
+    user_agent = str(detail_cfg.get("user_agent") or "").strip()
+    if user_agent and hasattr(scraper, "headers"):
+        try:
+            scraper.headers["User-Agent"] = user_agent
+        except Exception:
+            pass
     by_id = {str(row.get("listing_id")): row for row in rows}
     found: dict[str, dict[str, Any]] = {}
     for index, listing_id in enumerate(listing_ids, 1):
@@ -616,19 +634,36 @@ def fetch_details(
 
 def select_detail_candidates(
     rows: list[dict[str, Any]], config: Mapping[str, Any],
-    *, extra_ids: list[Any] | None = None,
+    *, extra_ids: list[Any] | None = None, max_total: int | None = None,
 ) -> list[Any]:
     """Choose promising and suspicious listings for stage-2 page inspection."""
     cfg = config.get("verification", {}).get("detail", {})
     max_promising = int(cfg.get("max_promising", 120))
     max_suspicious = int(cfg.get("max_suspicious", 80))
+    total_budget = int(cfg.get("max_total_checks", max_promising + max_suspicious))
+    if max_total is not None:
+        total_budget = min(total_budget, int(max_total))
+    promising_share = float(cfg.get("promising_share", 0.50))
+    suspicious_share = float(cfg.get("suspicious_share", 0.30))
+    qc_share = float(cfg.get("quality_control_share", 0.20))
+    share_total = promising_share + suspicious_share + qc_share
+    if share_total > 0:
+        promising_limit = max(1, int(round(total_budget * promising_share / share_total)))
+        suspicious_limit = max(0, int(round(total_budget * suspicious_share / share_total)))
+        promising_limit = min(promising_limit, max_promising)
+        suspicious_limit = min(suspicious_limit, max_suspicious)
+        qc_limit = max(
+            0, total_budget - promising_limit - suspicious_limit
+        )
+    else:
+        promising_limit, suspicious_limit, qc_limit = max_promising, max_suspicious, 0
     eligible = [
         row for row in rows
         if row.get("credibility_eligible") == "yes"
         and row.get("adjusted_score") is not None
     ]
     eligible.sort(key=lambda r: float(r.get("adjusted_score") or 0), reverse=True)
-    promising = [row.get("listing_id") for row in eligible[:max_promising]]
+    promising = [row.get("listing_id") for row in eligible[:promising_limit]]
     suspicious = [
         row for row in rows
         if row.get("credibility_eligible") != "yes"
@@ -639,10 +674,45 @@ def select_detail_candidates(
         0 if r.get("credibility_eligible") != "yes" else 1,
         -float(r.get("credibility_score") or 0),
     ))
+    suspicious_ids = [
+        row.get("listing_id") for row in suspicious[:suspicious_limit]
+    ]
     selected = list(dict.fromkeys(
-        list(promising) + [row.get("listing_id") for row in suspicious[:max_suspicious]]
-        + list(extra_ids or [])
+        list(promising) + suspicious_ids + list(extra_ids or [])
     ))
+    # Deterministic stratified quality-control sample.  It is not used to
+    # estimate population-wide fraud or active-listing rates.
+    if qc_limit > 0:
+        selected_ids = {str(item) for item in selected}
+        qc_target = len(selected) + qc_limit
+        strata: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            if str(row.get("listing_id")) in selected_ids:
+                continue
+            key = str(row.get("canonical_project_id") or row.get("project_name") or "")
+            strata.setdefault(key, []).append(row)
+        for project in strata:
+            strata[project].sort(
+                key=lambda row: hashlib.sha256(
+                    f"qc|{row.get('listing_id')}|{row.get('canonical_project_id')}".encode(
+                        "utf-8"
+                    )
+                ).hexdigest()
+            )
+        project_order = sorted(strata)
+        index = 0
+        while len(selected) < qc_target:
+            progressed = False
+            for project in project_order:
+                group = strata.get(project) or []
+                if index < len(group):
+                    selected.append(group[index].get("listing_id"))
+                    progressed = True
+                    if len(selected) >= qc_target:
+                        break
+            if not progressed:
+                break
+            index += 1
     return [x for x in selected if x is not None]
 
 
@@ -661,6 +731,163 @@ def apply_detail_results(
         row["detail_status"] = detail.get("status") or ""
         row["detail_http_status"] = detail.get("http_status")
         row["detail_url"] = detail.get("final_url") or detail.get("url") or ""
+        mismatches = detail_field_mismatches(row, detail)
+        row["detail_mismatch_fields"] = "; ".join(
+            str(item.get("field")) for item in mismatches
+        )
+        row["detail_fields_matched"] = not bool(mismatches) and str(
+            detail.get("status") or ""
+        ).lower() == "active"
+        if row["detail_fields_matched"]:
+            row["evidence_level"] = "DETAIL_FIELDS_MATCHED"
+            row["verification_level"] = "DETAIL_FIELDS_MATCHED"
+        elif str(detail.get("status") or "").lower() == "active":
+            row["evidence_level"] = "LIVE_PAGE_ONLY"
+            row["verification_level"] = "LIVE_PAGE_ONLY"
+        status = str(detail.get("status") or "").lower()
+        if status == "active":
+            detail_price = _num(detail.get("price"))
+            card_price = _num(row.get("price"))
+            if detail_price is not None and card_price is not None and abs(
+                detail_price - card_price
+            ) > max(1000.0, card_price * 0.01):
+                row["verification_freshness_status"] = "PRICE_CHANGED"
+            else:
+                row["verification_freshness_status"] = "ACTIVE"
+        elif status in {"inactive", "removed", "not_found"}:
+            row["verification_freshness_status"] = "INACTIVE"
+        elif status == "fetch_failed":
+            row["verification_freshness_status"] = "CHECK_FAILED"
+        else:
+            row["verification_freshness_status"] = "NOT_CHECKED"
+
+
+def _num(value: Any) -> float | None:
+    if value in (None, ""):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def detail_field_mismatches(
+    row: Mapping[str, Any], detail: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Compare the retained detail page with the search-card identity.
+
+    A live page proves only that a page existed at observation time.  It
+    confirms a *specific* listing only when listing ID, transaction type,
+    project identity, area, bedrooms and price semantics are consistent.
+    """
+    mismatches: list[dict[str, Any]] = []
+    detail_id = detail.get("listing_id")
+    listing_id = row.get("listing_id")
+    if detail_id is not None and listing_id is not None and str(detail_id) != str(listing_id):
+        mismatches.append({"field": "listing_id", "card": listing_id, "detail": detail_id})
+        return mismatches
+    detail_type = str(detail.get("listing_type") or "").upper()
+    if detail_type and detail_type not in {"SALE", "NEW"}:
+        mismatches.append({"field": "listing_type", "detail": detail_type})
+    detail_area = _num(detail.get("floor_area"))
+    card_area = _num(row.get("area_sqft"))
+    if detail_area and card_area and abs(detail_area - card_area) > max(10.0, card_area * 0.02):
+        mismatches.append({"field": "floor_area", "card": card_area, "detail": detail_area})
+    detail_bed = _num(detail.get("bedrooms"))
+    card_bed = _num(row.get("bedrooms"))
+    if detail_bed is not None and card_bed is not None and detail_bed != card_bed:
+        mismatches.append({"field": "bedrooms", "card": card_bed, "detail": detail_bed})
+    detail_name = str(detail.get("property_name") or detail.get("title") or "").strip()
+    if detail_name and row.get("project_name"):
+        import identity
+        if identity.canonical_project_id(
+            detail_name, row.get("state") or ""
+        ) != identity.canonical_project_id(
+            str(row.get("project_name") or ""), row.get("state") or ""
+        ):
+            # The detail title may be the listing's own headline rather than
+            # the project name; only flag when both are project-like and
+            # clearly incompatible.
+            if not pgb.project_matches(detail_name, str(row.get("project_name") or "")):
+                mismatches.append({
+                    "field": "project_name", "card": row.get("project_name"),
+                    "detail": detail_name,
+                })
+    detail_price = _num(detail.get("price"))
+    card_price = _num(row.get("price"))
+    if detail_price and card_price and abs(detail_price - card_price) > max(
+        1000.0, card_price * 0.01
+    ):
+        mismatches.append({"field": "price", "card": card_price, "detail": detail_price})
+    return mismatches
+
+
+def validate_price_correction(
+    row: Mapping[str, Any],
+    result: Mapping[str, Any],
+    detail: Mapping[str, Any] | None,
+    config: Mapping[str, Any],
+) -> tuple[bool, str]:
+    """Allow an AI correction only when retained source content confirms it.
+
+    A URL plus an AI ``REAL`` label/confidence is not evidence.  The corrected
+    whole-unit price must be present on the same listing's retained detail
+    page with matching identity and sale semantics.
+    """
+    ai_cfg = config.get("verification", {}).get("ai", {})
+    if not bool(ai_cfg.get("auto_apply_corrected_price", False)):
+        return False, "auto_apply_disabled"
+    proposed = _num(result.get("corrected_price_if_supported"))
+    if proposed is None or proposed <= 0:
+        return False, "no_proposed_price"
+    if str(result.get("classification") or "").upper() != "REAL":
+        return False, "classification_not_real"
+    if float(result.get("confidence") or 0) < float(
+        ai_cfg.get("corrected_price_min_confidence", 0.85)
+    ):
+        return False, "confidence_below_threshold"
+    if not detail or str(detail.get("status") or "").lower() != "active":
+        return False, "no_active_detail_evidence"
+    validation_row = dict(row)
+    validation_row["price"] = proposed
+    mismatches = detail_field_mismatches(validation_row, detail)
+    if mismatches:
+        return False, "detail_identity_mismatch:" + ",".join(
+            str(item.get("field")) for item in mismatches
+        )
+    detail_price = _num(detail.get("price"))
+    if detail_price is None or abs(detail_price - proposed) > max(
+        1000.0, proposed * 0.01
+    ):
+        return False, "proposed_price_not_confirmed_by_detail"
+    if str(detail.get("listing_type") or "").upper() not in {"SALE", "NEW"}:
+        return False, "detail_not_sale"
+    return True, "detail_fields_match_and_price_confirmed"
+
+
+def restore_cached_details(
+    rows: list[dict[str, Any]], history_db: str, config: Mapping[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """Restore only fresh cached detail evidence for an offline rescore.
+
+    Original timestamps are preserved.  Expired cache rows stay in the
+    history database for audit but are not attached and cannot qualify a
+    current ranking.
+    """
+    detail_cfg = config.get("verification", {}).get("detail", {})
+    ttl = int(detail_cfg.get("cache_ttl_days", 14))
+    restored: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        listing_id = row.get("listing_id")
+        if listing_id is None:
+            continue
+        cached = history_mod.cached_detail(history_db, listing_id, ttl)
+        if cached:
+            restored[str(listing_id)] = cached_detail_payload(cached)
+    if restored:
+        apply_detail_results(rows, restored)
+    return restored
 
 
 def apply_ai_result(row: dict[str, Any], result: Mapping[str, Any], config: Mapping[str, Any]) -> None:
@@ -678,6 +905,22 @@ def apply_ai_result(row: dict[str, Any], result: Mapping[str, Any], config: Mapp
     row["ai_source_urls"] = " | ".join(result.get("source_urls") or [])
     row["ai_recommended_action"] = result.get("recommended_action") or ""
     row["ai_error"] = result.get("error") or ""
+    proposed = result.get("corrected_price_if_supported")
+    if proposed not in (None, ""):
+        row["proposed_price"] = proposed
+        row["proposed_price_source"] = "deepseek_proposal"
+        row["proposed_price_status"] = "AI_PROPOSED_UNVERIFIED"
+        row["proposed_price_evidence"] = json.dumps({
+            "classification": result.get("classification"),
+            "confidence": result.get("confidence"),
+            "evidence": result.get("evidence") or [],
+            "source_urls": result.get("source_urls") or [],
+            "note": (
+                "AI proposal only. Not used as effective price until retained "
+                "source content independently confirms the same listing/unit "
+                "identity and whole-unit price semantics."
+            ),
+        }, ensure_ascii=False, separators=(",", ":"))
     if result.get("error"):
         return
     classification = str(result.get("classification") or "").upper()
@@ -735,6 +978,9 @@ __all__ = [
     "details_by_listing",
     "select_detail_candidates",
     "apply_detail_results",
+    "detail_field_mismatches",
+    "validate_price_correction",
+    "restore_cached_details",
     "AICallBudget",
     "DeepSeekClient",
     "WebSearchClient",

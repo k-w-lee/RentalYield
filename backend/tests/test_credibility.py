@@ -29,6 +29,23 @@ def make_row(listing_id, price=600_000, bedrooms=3, area=900, **overrides):
         "rent_confidence": "high",
         "rent_listing_count": 20,
         "monthly_rent": 3000,
+        # v3.1 explicit evidence semantics.  The old fixture omitted these;
+        # semantic price/measurement units are now required for a listing to
+        # participate in qualified reference statistics.
+        "price_semantic_type": "WHOLE_UNIT_ASK",
+        "price_semantic_status": "SUPPORTED",
+        "price_qualifier": "asking",
+        "area_unit_status": "sqft",
+        "area_source_unit": "sqft",
+        "area_source_value": area,
+        "transaction_type": "SUBSALE",
+        "transaction_type_status": "CONFIRMED",
+        "project_identity_status": "SUPPORTED",
+        "compatible_rent_count": 5,
+        "independent_rent_count": 5,
+        "rent_sample_count": 5,
+        "rent_estimate_eligible": True,
+        "matched_rent_unit_ids": [f"rent-unit-{i}" for i in range(5)],
         "url": f"https://www.propertyguru.com.my/property-listing/test-{listing_id}",
         "listing_agent": "Agent",
     }
@@ -151,15 +168,28 @@ class CredibilityTests(unittest.TestCase):
     def test_bait_price_needs_deep_discount_and_deposit_language(self):
         rows = project_rows(subject_price=300_000)
         rows[0]["listing_title"] = "RM 300K Booking Fee Only"
+        # A real parser would classify this value as a booking fee, not a
+        # whole-unit asking price.
+        rows[0]["price_semantic_type"] = "BOOKING_FEE"
+        rows[0]["price_semantic_status"] = "INVALID"
         credibility.evaluate_listings(rows, CONFIG)
         self.assertIn("bait_price", rows[0]["_hard_flags"])
         self.assertEqual(rows[0]["credibility_eligible"], "no")
 
     def test_starting_price_bait(self):
+        # Previous contract: "Starting from RM420K" was hard-flagged bait.
+        # New contract: a starting-from price is an unresolved semantic
+        # (excluded from qualified statistics and material review), not an
+        # automatic fraud/bait verdict for a genuine new launch.
         rows = project_rows(subject_price=420_000)  # 30% discount
         rows[0]["listing_title"] = "Starting from RM 420K"
+        rows[0]["price_semantic_type"] = "STARTING_FROM"
+        rows[0]["price_semantic_status"] = "UNRESOLVED"
         credibility.evaluate_listings(rows, CONFIG)
-        self.assertIn("bait_price", rows[0]["_hard_flags"])
+        self.assertNotIn("bait_price", rows[0]["_hard_flags"])
+        self.assertIn("starting_price_unresolved", rows[0]["risk_reasons"])
+        self.assertTrue(rows[0]["material_review_required"])
+        self.assertEqual(rows[0]["semantic_price_status"], "UNRESOLVED")
 
     def test_inactive_invalid_room_and_detail_mismatch(self):
         rows = project_rows()

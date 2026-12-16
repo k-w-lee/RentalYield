@@ -1,0 +1,85 @@
+# Changelog
+
+## v3.1.0 — 2026-12-16
+
+### Added
+
+- Explicit evidence states and one shared investment-data qualification function
+  (`backend/evidence.py`): data integrity, semantic price status, project
+  identity, opportunity/reference/rent/investment/project-rank eligibility,
+  material-review requirement, verification freshness/evidence level and
+  eligibility reasons.
+- Provenance-aware price parsing (`backend/price_semantics.py`) with supported
+  semantic types, currency/payment-frequency validation, k/m parsing, conflict
+  detection, payload hashes, source timestamps and parser version.
+- Area-unit validation (sqft vs m² conversion only when known) and bedroom raw
+  text/status preservation (studio, composite, non-integral, unknown).
+- ACQUISITION and MARKET_REFERENCE search purposes; separate
+  `sale_reference_listings` storage and `--scrape-reference`.
+- Canonical project associations for rent (`rent_observations` +
+  `rent_listing_projects`), subject-aware compatible rent estimation and
+  confidence thresholds.
+- Independent reference engine (`backend/reference_engine.py`) with
+  same-project/nearby-project hierarchy, small-sample review, cluster review
+  and order-invariant processing.
+- Segment-first project ranking (`project_segment_ranking.csv`), unresolved
+  opportunity watchlist, qualification reasons, unattractive category,
+  agent/source concentration before minimum sample checks and near-median
+  representatives.
+- Evidence/verification freshness, offline cache restore/expiry, 50/30/20
+  verification budget, AI proposed-price separation and validated promotion.
+- Retained rent `source_evidence` and persisted validated effective prices
+  without losing original advertised values or validated correction metadata.
+- Financial tax modes, recurring after-tax cash flow, wealth-creation
+  decomposition, loan-schedule reconciliation, capital efficiency, incremental
+  fields and legacy bridges.
+- Qualified-history semantics, segment snapshots, collection coverage metadata
+  and adaptive extra rent pages within a configurable request budget.
+- New CSVs: `project_segment_ranking.csv`, `opportunity_watchlist.csv`,
+  `market_reference_comparables.csv`, `data_integrity_audit.csv`,
+  `rental_match_audit.csv`; workbook sheets for Project Segments, Opportunity
+  Watchlist and Data Quality.
+- Regression suite `backend/tests/test_v31_remediation.py` covering T01–T78.
+
+### Changed
+
+- `include_price=False` now omits both `minPrice` and `maxPrice`.
+- Deduplication no longer collapses identical price/bedroom/area fingerprints;
+  only confirmed listing IDs, URLs or reliable physical-unit identifiers merge.
+- Rental lookup no longer uses project-wide bedroom/PSF fallback as a qualified
+  estimate; unknown bedrooms do not borrow a different bedroom group.
+- Credibility is contextual/clause-aware and separates hard flags, unresolved
+  semantics, anomalies, scarcity and material review.
+- Project ranking uses segments and shared qualification rather than project
+  medians selected by credibility alone.
+- Net worth defaults to `expected_collected_rent`; the legacy
+  `full_contract_rent_conservative` mode is preserved explicitly.
+- Top-level `shortlist` is the single shortlist eligibility source; the
+  overlapping legacy `ranking.shortlist` configuration is rejected.
+- New configuration validation rejects invalid types, ranges, contradictory
+  thresholds and weights at startup.
+- Resolving units/history now uses only qualifying independent monthly
+  observations for historical consistency; historical model versions and
+  segment identity must match.
+- Workbook audit sheets are capped previews; full audit rows remain in CSV.
+
+### Fixed
+
+- Price/deposit/monthly-instalment/starting-from semantics no longer become
+  whole-unit sale prices.
+- Reference populations no longer use rejected bait/auction/invalid rows or a
+  contaminated cluster as its own market validation.
+- Known-agent independence and concentration are enforced before qualification.
+- Capped/failed/partial scrapes no longer purge unseen listings or claim
+  full-market coverage.
+- HTTP blocking/CAPTCHA/timeout/parser failures are `CHECK_FAILED`, not
+  `INACTIVE`.
+- AI cannot overwrite a price without retained source evidence confirming the
+  same listing/unit identity and whole-unit price semantics.
+- Legacy rent cache v2 is migrated with raw fields preserved but not
+  automatically qualified.
+
+## v3.0.0 — 2026-12-16
+
+- Credibility/fraud-risk engine, selective detail and DeepSeek verification,
+  v3 scores, project history and workbook export.

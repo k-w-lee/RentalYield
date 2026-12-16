@@ -1,49 +1,80 @@
 #!/usr/bin/env python3
-"""Rent scraping and rent-cache lookup.
+"""Rent scraping, canonical rental storage and compatible-unit estimation (v3.1).
 
-What changed from the first version
------------------------------------
-* Rent is searched with ``freetext=<project>``, not by re-scraping entire
-  districts or with ``_freetextDisplay``. Only a small number of pages are
-  needed, and the project is searched directly.
-* Project matching is deliberately conservative. Two shared words no longer
-  merge unrelated buildings (which previously attached the same rental to
-  several projects and produced RM 200,000 "monthly rents").
-* Prices are read from ``listingData.price.value``. The old code relied on
-  ``gaProduct.price`` and could pick up a sale price from a promoted card.
-* A listing must have a plausible monthly rent and rent-per-sqft. Outliers
-  are removed within each bedroom group.
-* The old project-wide median fallback for a missing bedroom count is gone.
-  When there is no same-bedroom comp we either use a rent-psf × sale-area
-  estimate (low confidence) or return no estimate. Averaging 1BR and 3BR rents
-  was a material source of error.
-* Rent data is timestamped and has a TTL, so monthly runs actually refresh it.
+Key corrections over v3.0
+-------------------------
+* Rental observations are stored separately from their project association.
+  A source listing can never be silently reassigned from Project A to Project
+  B by ``INSERT OR REPLACE``.  A listing that matches two incompatible
+  projects is marked ``AMBIGUOUS`` and excluded from qualified statistics.
+* The cache is keyed by ``canonical_project_id``; project names are display
+  aliases only.
+* A subject-aware estimator requires compatible project identity, whole-unit
+  long-term rental, bedroom count, property/layout type, floor area within
+  the configured band, fresh observations and independent rental units.
+* Project-wide rent PSF/median fallback is never a qualified estimate.  An
+  expanded-area or cross-bedroom estimate is retained only as clearly
+  separated indicative information.
+* Confidence is count-based (HIGH >= 5, MEDIUM 3-4, LOW 2, INDICATIVE 1,
+  NONE 0 independent compatible units).  These are screening thresholds, not
+  probabilities.
+* The asking-to-achieved haircut is applied exactly once and the raw asking
+  median is exported alongside it.
+
+Legacy v1 caches are backed up and reset (they contained cross-project,
+sale-price contamination).  Legacy v2 observations are migrated with their
+raw fields preserved; because their whole-unit/frequency semantics were not
+recorded they remain auditable but do not automatically qualify.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import math
+import re
 import shutil
 import sqlite3
 import statistics
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 import cloudscraper
 
+import identity
 import pg_common as pgb
+import segments
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4
 MIN_MONTHLY_RENT = 300.0
 MAX_MONTHLY_RENT = 50_000.0
 MIN_AREA_SQFT = 100.0
 MAX_AREA_SQFT = 10_000.0
 MIN_RENT_PSF = 0.20
 MAX_RENT_PSF = 50.0
+
+CONFIDENCE_ORDER = {
+    "none": 0, "indicative": 1, "low": 2, "medium": 3, "high": 4,
+}
+
+_ROOM_TERMS = re.compile(
+    r"(?i)\b(?:room\s+(?:for\s+rent|rental|only)|master\s+room\s+for\s+rent|"
+    r"single\s+room|middle\s+room|small\s+room|bilik\s+sewa|sewa\s+bilik|"
+    r"partial\s+ownership|half\s+share|shared\s+room)\b|房间出租|单间出租|分租|合租"
+)
+_SHORT_TERM_TERMS = re.compile(
+    r"(?i)\b(?:short[\s-]*term|daily|weekly|nightly|per\s+night|homestay|"
+    r"airbnb|transient|hourly)\b|日租|短租|周租"
+)
+_FURNISHING_TERMS = (
+    ("fully_furnished", re.compile(r"(?i)\b(?:fully|full)\s+furnished\b|全装修|家具齐全")),
+    ("partially_furnished", re.compile(r"(?i)\bpart(?:ially|ial)[\s-]*furnished\b|半装修")),
+    ("unfurnished", re.compile(r"(?i)\bunfurnished\b|无家具")),
+)
 
 
 class RentScrapeError(RuntimeError):
@@ -66,6 +97,14 @@ def _parse_iso(value: str | None) -> datetime | None:
     return parsed
 
 
+def _age_days(value: str | None, now: datetime | None = None) -> float | None:
+    parsed = _parse_iso(value)
+    if not parsed:
+        return None
+    current = now or datetime.now(timezone.utc)
+    return max((current - parsed).total_seconds() / 86400.0, 0.0)
+
+
 # ---------------------------------------------------------------------------
 # Schema and migration
 # ---------------------------------------------------------------------------
@@ -76,86 +115,292 @@ def _existing_tables(conn: sqlite3.Connection) -> set[str]:
     ).fetchall()}
 
 
-def _backup_legacy_db(db_path: str, stamp: str) -> str:
+def _backup_db(db_path: str, label: str) -> str:
     src = Path(db_path)
-    backup = src.with_name(f"{src.stem}.v1-backup-{stamp}{src.suffix}")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    backup = src.with_name(f"{src.stem}.{label}-backup-{stamp}{src.suffix}")
     shutil.copy2(src, backup)
     return str(backup)
 
 
-def create_rent_cache_schema(db_path: str) -> None:
-    """Create the v2 rent tables.
+def _create_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS rent_observations (
+            listing_id INTEGER PRIMARY KEY,
+            project_title TEXT,
+            rent REAL NOT NULL,
+            bedrooms INTEGER,
+            bedrooms_raw TEXT,
+            bathrooms INTEGER,
+            area_sqft REAL,
+            area_source_value REAL,
+            area_source_unit TEXT,
+            area_unit_status TEXT,
+            property_type TEXT,
+            layout_type TEXT,
+            whole_unit_status TEXT NOT NULL DEFAULT 'unknown',
+            rental_frequency TEXT NOT NULL DEFAULT 'unknown',
+            furnishing_status TEXT,
+            agent_identifier TEXT,
+            address TEXT,
+            district TEXT,
+            region TEXT,
+            url TEXT,
+            source_query TEXT,
+            observed_at TEXT NOT NULL,
+            raw_price_primary TEXT,
+            raw_price_fallback TEXT,
+            raw_price_display TEXT,
+            price_field_path TEXT,
+            currency TEXT,
+            payment_frequency TEXT,
+            price_qualifier TEXT,
+            price_semantic_type TEXT,
+            price_semantic_status TEXT,
+            parser_version TEXT,
+            source_payload_hash TEXT,
+            source_observed_at TEXT,
+            canonical_rent_unit_id TEXT,
+            photo_hash TEXT,
+            identity_ambiguous INTEGER NOT NULL DEFAULT 0,
+            evidence_status TEXT,
+            source_evidence TEXT
+        );
 
-    v1 caches contained unvalidated, cross-project rents. They are backed up
-    (never silently discarded) and replaced with an empty v2 schema. The next
-    Phase C run repopulates them using direct project searches.
-    """
+        CREATE TABLE IF NOT EXISTS rent_listing_projects (
+            listing_id INTEGER NOT NULL,
+            canonical_project_id TEXT NOT NULL,
+            project_name TEXT NOT NULL,
+            match_status TEXT NOT NULL DEFAULT 'MATCHED',
+            source_query TEXT,
+            first_seen TEXT,
+            last_seen TEXT,
+            PRIMARY KEY (listing_id, canonical_project_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS rent_project_listings (
+            canonical_project_id TEXT NOT NULL,
+            project_name TEXT NOT NULL,
+            listing_id INTEGER NOT NULL,
+            project_title TEXT,
+            rent REAL NOT NULL,
+            bedrooms INTEGER,
+            bathrooms INTEGER,
+            area_sqft REAL,
+            address TEXT,
+            district TEXT,
+            region TEXT,
+            url TEXT,
+            source_query TEXT,
+            scraped_at TEXT NOT NULL,
+            whole_unit_status TEXT,
+            rental_frequency TEXT,
+            canonical_rent_unit_id TEXT,
+            property_type TEXT,
+            layout_type TEXT,
+            PRIMARY KEY (canonical_project_id, listing_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_rent_listing_project
+            ON rent_project_listings (canonical_project_id);
+
+        CREATE TABLE IF NOT EXISTS rent_cache (
+            canonical_project_id TEXT NOT NULL,
+            project_name TEXT,
+            bedrooms INTEGER NOT NULL,
+            median_rent REAL NOT NULL,
+            listing_count INTEGER NOT NULL,
+            median_rent_psf REAL,
+            scraped_at TEXT,
+            PRIMARY KEY (canonical_project_id, bedrooms)
+        );
+
+        CREATE TABLE IF NOT EXISTS rent_project_stats (
+            canonical_project_id TEXT PRIMARY KEY,
+            project_name TEXT,
+            listing_count INTEGER NOT NULL,
+            median_rent REAL,
+            median_rent_psf REAL,
+            scraped_at TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS rent_project_searches (
+            canonical_project_id TEXT PRIMARY KEY,
+            project_name TEXT,
+            searched_at TEXT NOT NULL,
+            status TEXT NOT NULL,
+            page_count INTEGER NOT NULL DEFAULT 0,
+            result_count INTEGER NOT NULL DEFAULT 0,
+            matched_count INTEGER NOT NULL DEFAULT 0,
+            message TEXT
+        );
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_rent_obs_project "
+                 "ON rent_listing_projects (canonical_project_id)")
+
+
+def _drop_rent_tables(conn: sqlite3.Connection) -> None:
+    for table in (
+        "rent_observations", "rent_listing_projects", "rent_project_listings",
+        "rent_cache", "rent_project_stats", "rent_project_searches",
+    ):
+        conn.execute(f"DROP TABLE IF EXISTS {table}")
+
+
+def _migrate_v2_rows(conn: sqlite3.Connection, tables: set[str]) -> None:
+    """Preserve v2 raw observations and associations without inventing fields."""
+    old_listings: list[sqlite3.Row] = []
+    if "rent_project_listings" in tables:
+        conn.row_factory = sqlite3.Row
+        old_listings = conn.execute("SELECT * FROM rent_project_listings").fetchall()
+    old_searches: list[sqlite3.Row] = []
+    if "rent_project_searches" in tables:
+        conn.row_factory = sqlite3.Row
+        old_searches = conn.execute("SELECT * FROM rent_project_searches").fetchall()
+    old_stats: list[sqlite3.Row] = []
+    if "rent_project_stats" in tables:
+        old_stats = conn.execute("SELECT * FROM rent_project_stats").fetchall()
+
+    _drop_rent_tables(conn)
+    _create_schema(conn)
+    now = utc_now()
+    name_to_project: dict[str, str] = {}
+    for row in old_listings:
+        data = dict(row)
+        project_name = str(data.get("project_name") or "")
+        region = str(data.get("region") or "")
+        canonical = identity.canonical_project_id(project_name, region)
+        name_to_project.setdefault(project_name, canonical)
+        listing_id = data.get("listing_id")
+        observed = str(data.get("scraped_at") or now)
+        conn.execute(
+            """INSERT OR REPLACE INTO rent_observations
+               (listing_id, project_title, rent, bedrooms, bathrooms, area_sqft,
+                property_type, layout_type, whole_unit_status, rental_frequency,
+                furnishing_status, agent_identifier, address, district, region,
+                url, source_query, observed_at, price_semantic_status,
+                canonical_rent_unit_id, evidence_status, source_evidence,
+                identity_ambiguous)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unknown', 'unknown', NULL, '',
+                       ?, ?, ?, ?, ?, ?, 'UNRESOLVED', ?, 'legacy_v2_unverified',
+                       'legacy_v2_migration', 0)""",
+            (
+                listing_id, data.get("project_title") or project_name,
+                data.get("rent"), data.get("bedrooms"), data.get("bathrooms"),
+                data.get("area_sqft"), "", "", data.get("address") or "",
+                data.get("district") or "", region, data.get("url") or "",
+                data.get("source_query") or project_name, observed,
+                f"legacy-{listing_id}",
+            ),
+        )
+        conn.execute(
+            """INSERT OR REPLACE INTO rent_project_listings
+               (canonical_project_id, project_name, listing_id, project_title,
+                rent, bedrooms, bathrooms, area_sqft, address, district, region,
+                url, source_query, scraped_at, whole_unit_status,
+                rental_frequency, canonical_rent_unit_id, property_type, layout_type)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unknown',
+                       'unknown', ?, '', '')""",
+            (
+                canonical, project_name, listing_id,
+                data.get("project_title") or project_name, data.get("rent"),
+                data.get("bedrooms"), data.get("bathrooms"), data.get("area_sqft"),
+                data.get("address") or "", data.get("district") or "", region,
+                data.get("url") or "", data.get("source_query") or project_name,
+                observed, f"legacy-{listing_id}",
+            ),
+        )
+        conn.execute(
+            """INSERT OR REPLACE INTO rent_listing_projects
+               (listing_id, canonical_project_id, project_name, match_status,
+                source_query, first_seen, last_seen)
+               VALUES (?, ?, ?, 'MATCHED', ?, ?, ?)""",
+            (listing_id, canonical, project_name,
+             data.get("source_query") or project_name, observed, observed),
+        )
+    for row in old_stats:
+        data = dict(row)
+        project_name = str(data.get("project_name") or "")
+        canonical = name_to_project.get(project_name) or identity.canonical_project_id(
+            project_name, "",
+        )
+        conn.execute(
+            """INSERT OR REPLACE INTO rent_project_stats
+               (canonical_project_id, project_name, listing_count, median_rent,
+                median_rent_psf, scraped_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                canonical, project_name, data.get("listing_count") or 0,
+                data.get("median_rent"), data.get("median_rent_psf"),
+                data.get("scraped_at"),
+            ),
+        )
+    for row in old_searches:
+        data = dict(row)
+        project_name = str(data.get("project_name") or "")
+        canonical = name_to_project.get(project_name) or identity.canonical_project_id(
+            project_name, "",
+        )
+        conn.execute(
+            """INSERT OR REPLACE INTO rent_project_searches
+               (canonical_project_id, project_name, searched_at, status,
+                page_count, result_count, matched_count, message)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                canonical, project_name, data.get("searched_at") or now,
+                data.get("status") or "ok", data.get("page_count") or 0,
+                data.get("result_count") or 0, data.get("matched_count") or 0,
+                data.get("message") or "",
+            ),
+        )
+
+
+def create_rent_cache_schema(db_path: str) -> None:
+    """Create/migrate the rent tables.  Migrations are idempotent."""
     conn = sqlite3.connect(db_path)
     try:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         tables = _existing_tables(conn)
-        if version < SCHEMA_VERSION and tables:
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            backup = _backup_legacy_db(db_path, stamp)
+        if version < 2 and tables:
+            backup = _backup_db(db_path, "v1")
             log.warning(
                 "Old rent cache schema (v%s) backed up to %s and reset; "
-                "rent data will be refreshed by Phase C.",
+                "v1 data contained unvalidated cross-project rents.",
                 version, backup,
             )
-            for table in (
-                "rent_cache", "rent_project_listings", "rent_project_stats",
-                "rent_project_searches",
-            ):
-                conn.execute(f"DROP TABLE IF EXISTS {table}")
-
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS rent_project_listings (
-                listing_id INTEGER PRIMARY KEY,
-                project_name TEXT NOT NULL,
-                project_title TEXT,
-                rent REAL NOT NULL,
-                bedrooms INTEGER,
-                bathrooms INTEGER,
-                area_sqft REAL,
-                address TEXT,
-                district TEXT,
-                region TEXT,
-                url TEXT,
-                source_query TEXT,
-                scraped_at TEXT NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_rent_listing_project
-                ON rent_project_listings (project_name);
-
-            CREATE TABLE IF NOT EXISTS rent_cache (
-                project_name TEXT NOT NULL,
-                bedrooms INTEGER NOT NULL,
-                median_rent REAL NOT NULL,
-                listing_count INTEGER NOT NULL,
-                median_rent_psf REAL,
-                scraped_at TEXT,
-                PRIMARY KEY (project_name, bedrooms)
-            );
-
-            CREATE TABLE IF NOT EXISTS rent_project_stats (
-                project_name TEXT PRIMARY KEY,
-                listing_count INTEGER NOT NULL,
-                median_rent REAL,
-                median_rent_psf REAL,
-                scraped_at TEXT
-            );
-
-            CREATE TABLE IF NOT EXISTS rent_project_searches (
-                project_name TEXT PRIMARY KEY,
-                searched_at TEXT NOT NULL,
-                status TEXT NOT NULL,
-                page_count INTEGER NOT NULL DEFAULT 0,
-                result_count INTEGER NOT NULL DEFAULT 0,
-                matched_count INTEGER NOT NULL DEFAULT 0,
-                message TEXT
-            );
-        """)
+            _drop_rent_tables(conn)
+            _create_schema(conn)
+        elif version == 2 and tables:
+            backup = _backup_db(db_path, "v2")
+            log.warning(
+                "Migrating rent cache schema v2 to v%s (backup: %s); legacy "
+                "observations are retained for audit but not auto-qualified.",
+                SCHEMA_VERSION, backup,
+            )
+            _migrate_v2_rows(conn, tables)
+        elif version == 3 and tables:
+            columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(rent_observations)")
+            }
+            if "source_evidence" not in columns:
+                backup = _backup_db(db_path, "v3")
+                log.warning(
+                    "Migrating rent cache schema v3 to v%s (backup: %s); "
+                    "adding retained source_evidence.",
+                    SCHEMA_VERSION, backup,
+                )
+                conn.execute(
+                    "ALTER TABLE rent_observations ADD COLUMN source_evidence TEXT"
+                )
+                conn.execute(
+                    "UPDATE rent_observations SET source_evidence = "
+                    "'legacy_v3_migration' WHERE source_evidence IS NULL"
+                )
+            _create_schema(conn)
+        elif version < SCHEMA_VERSION:
+            _create_schema(conn)
+        else:
+            _create_schema(conn)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
     finally:
@@ -170,9 +415,10 @@ def _to_float(value: Any) -> float | None:
     if value in (None, ""):
         return None
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return None
+    return number if math.isfinite(number) else None
 
 
 def _to_int(value: Any) -> int | None:
@@ -185,19 +431,92 @@ def _to_int(value: Any) -> int | None:
 
 
 def build_rent_url(project_name: str, page: int = 1, config: Mapping[str, Any] | None = None) -> str:
-    """Build a project-keyword rent search URL.
-
-    The old signature took a district code and scraped every rental page in
-    the district for each project. That was both slow and vulnerable to
-    unrelated-project contamination.
-    """
     if not project_name.strip():
         raise ValueError("project_name is required")
     return pgb.build_search_url("rent", page, freetext=project_name, config=config)
 
 
-def parse_listing_card(listing_entry: dict, *, source_query: str = "") -> dict | None:
-    """Extract a validated rent listing from one ``listingsData`` entry."""
+def _whole_unit_status(title: str, address: str = "") -> str:
+    text = f"{title} {address}"
+    if _ROOM_TERMS.search(text):
+        return "room_or_partial"
+    return "whole"
+
+
+def _rental_frequency(price_details: Mapping[str, Any], title: str, price_display: str) -> str:
+    text = f"{title} {price_display}"
+    if _SHORT_TERM_TERMS.search(text):
+        return "short_term"
+    # A monthly frequency must be explicit on the advertisement; the search
+    # endpoint's default is not sufficient evidence for a qualified
+    # long-term estimate.
+    if re.search(r"(?i)/\s*(?:mo|month)\b|per\s+month|monthly|/\s*月|月租", text):
+        return "monthly"
+    frequency = str(price_details.get("payment_frequency") or "").lower()
+    if frequency in {"daily", "weekly", "nightly"}:
+        return "short_term"
+    return "unknown"
+
+
+def _furnishing_status(text: str) -> str:
+    for label, pattern in _FURNISHING_TERMS:
+        if pattern.search(text):
+            return label
+    return "unknown"
+
+
+def _layout_type(title: str, features: Mapping[str, Any]) -> str:
+    text = title.lower()
+    for token, label in (
+        ("dual key", "dual_key"), ("dual-key", "dual_key"),
+        ("duplex", "duplex"), ("penthouse", "penthouse"),
+        ("soho", "soho"), ("studio", "studio"),
+    ):
+        if token in text:
+            return label
+    bedrooms = features.get("bedrooms")
+    if bedrooms == 0:
+        return "studio"
+    return "standard"
+
+
+def _photo_hash(listing_data: Mapping[str, Any]) -> str:
+    photos = listing_data.get("photos") or listing_data.get("images") or []
+    if not isinstance(photos, list):
+        return ""
+    urls = []
+    for photo in photos:
+        if isinstance(photo, Mapping):
+            url = photo.get("url") or photo.get("src") or photo.get("large")
+            if url:
+                urls.append(str(url))
+        elif isinstance(photo, str):
+            urls.append(photo)
+    if not urls:
+        return ""
+    return __import__("hashlib").sha1("|".join(sorted(urls)).encode("utf-8")).hexdigest()[:20]
+
+
+def _agent_identifier(listing_data: Mapping[str, Any]) -> str:
+    agent = listing_data.get("agent") or {}
+    if not isinstance(agent, Mapping):
+        return ""
+    license_id = str(agent.get("license") or agent.get("licenseNumber") or "").strip()
+    if license_id:
+        return f"license:{license_id.lower()}"
+    name = str(agent.get("name") or "").strip()
+    agency = str(agent.get("agencyName") or agent.get("agency") or "").strip()
+    if name or agency:
+        return f"name:{(name + '|' + agency).lower()}"
+    return ""
+
+
+def parse_listing_card(
+    listing_entry: dict, *, source_query: str = "",
+    config: Mapping[str, Any] | None = None,
+    observed_at: str | None = None,
+) -> dict | None:
+    """Extract a validated rental observation from one ``listingsData`` entry."""
     try:
         listing_data = listing_entry.get("listingData", {}) or {}
         listing_id = listing_data.get("id")
@@ -208,27 +527,70 @@ def parse_listing_card(listing_entry: dict, *, source_query: str = "") -> dict |
         if type_code and str(type_code).upper() != "RENT":
             return None
 
-        rent = pgb.parse_price(listing_entry)
-        if not (MIN_MONTHLY_RENT <= rent <= MAX_MONTHLY_RENT):
+        price_details = pgb.parse_price_details(
+            listing_entry, listing_purpose="rent",
+            config=config, observed_at=observed_at,
+        )
+        if price_details.get("price_semantic_status") != "SUPPORTED":
+            return None
+        rent = _to_float(price_details.get("price"))
+        if rent is None or not (MIN_MONTHLY_RENT <= rent <= MAX_MONTHLY_RENT):
             return None
 
         features = pgb.parse_listing_features(listing_data.get("listingFeatures"))
-        bedrooms = listing_data.get("bedrooms")
-        if bedrooms is None:
-            bedrooms = features.get("bedrooms")
-        bathrooms = listing_data.get("bathrooms")
-        if bathrooms is None:
-            bathrooms = features.get("bathrooms")
-        area_sqft = _to_float(listing_data.get("floorArea"))
-        if area_sqft is None:
-            area_sqft = features.get("area_sqft")
-
-        bedrooms = _to_int(bedrooms)
-        bathrooms = _to_int(bathrooms)
+        bedroom_data = pgb.parse_bedroom_text(
+            listing_data.get("bedrooms")
+            if listing_data.get("bedrooms") not in (None, "")
+            else features.get("bedrooms_raw", features.get("bedrooms"))
+        )
+        if listing_data.get("bedrooms") not in (None, "") and _to_int(listing_data.get("bedrooms")) is not None:
+            bedrooms = _to_int(listing_data.get("bedrooms"))
+            if bedrooms is not None and bedrooms >= 0:
+                bedroom_data = {
+                    "bedrooms": bedrooms,
+                    "bedrooms_raw": str(listing_data.get("bedrooms")),
+                    "bedrooms_status": "studio" if bedrooms == 0 else "known",
+                }
+        bedrooms = bedroom_data.get("bedrooms")
         if bedrooms is not None and not (0 <= bedrooms <= 12):
             return None
+        bathrooms = _to_int(
+            listing_data.get("bathrooms")
+            if listing_data.get("bathrooms") is not None
+            else features.get("bathrooms")
+        )
+
+        area = pgb.parse_area_text(
+            # Prefer the human-readable feature text because it carries the
+            # measurement unit; structured floorArea is usually sqft but its
+            # unit is not always explicit.
+            " ".join(
+                str(item.get("text") or "")
+                for item in pgb.flatten_features(listing_data.get("listingFeatures"))
+                if "area" in str(item.get("dataAutomationId") or "").lower()
+            )
+        )
+        structured_area = _to_float(listing_data.get("floorArea"))
+        if area["area_sqft"] is None and structured_area and area["area_source_value"]:
+            # Same numeric value in the structured field inherits the textual
+            # unit; otherwise the unit is unresolved.
+            if abs(structured_area - float(area["area_source_value"])) <= max(
+                1.0, float(area["area_source_value"]) * 0.02
+            ):
+                area["area_sqft"] = (
+                    structured_area * pgb.SQFT_PER_SQM
+                    if area["area_unit_status"] == "sqm_converted"
+                    else structured_area
+                )
+        if area["area_sqft"] is None and structured_area and not features.get("area_source_value"):
+            # Retain the raw structured value, but without a unit it remains
+            # unresolved and cannot be used for compatible matching.
+            area["area_source_value"] = structured_area
+            area["area_unit_status"] = "unknown"
+        area_sqft = area["area_sqft"]
         if area_sqft is not None and not (MIN_AREA_SQFT <= area_sqft <= MAX_AREA_SQFT):
             area_sqft = None
+            area["area_unit_status"] = "out_of_range"
         if area_sqft and area_sqft > 0:
             rent_psf = rent / area_sqft
             if not (MIN_RENT_PSF <= rent_psf <= MAX_RENT_PSF):
@@ -239,24 +601,75 @@ def parse_listing_card(listing_entry: dict, *, source_query: str = "") -> dict |
         address = listing_data.get("fullAddress", "") or ""
         url = listing_data.get("url", "") or ""
         property_data = listing_data.get("property", {}) or {}
+        region = str(additional.get("regionText") or "").strip()
+        property_type = (
+            features.get("property_type")
+            or property_data.get("subTypeText")
+            or ""
+        )
+        title_and_desc = " ".join(str(value or "") for value in (
+            listing_data.get("localizedTitle"),
+            listing_data.get("propertyName"),
+            listing_data.get("description"),
+        ))
+        whole_status = _whole_unit_status(title_and_desc, address)
+        frequency = _rental_frequency(
+            price_details, title_and_desc,
+            str(price_details.get("raw_price_display") or ""),
+        )
+        layout = _layout_type(title_and_desc, features)
+        agent_identifier = _agent_identifier(listing_data)
+        photo_hash = _photo_hash(listing_data)
+        unit_token = identity.extract_unit_token(title_and_desc, address)
+        canonical_rent_unit_id = (
+            identity.canonical_unit_id(
+                identity.canonical_project_id(project_title, region),
+                bedrooms, bathrooms, area_sqft, rent,
+                listing_id=listing_id, unit_token=unit_token,
+            )
+            if unit_token or photo_hash
+            else f"listing-{listing_id}"
+        )
+        if photo_hash and not unit_token:
+            canonical_rent_unit_id = "photo-" + photo_hash
 
         return {
             "id": listing_id,
             "rent": float(rent),
             "bedrooms": bedrooms,
+            "bedrooms_raw": bedroom_data.get("bedrooms_raw", ""),
+            "bedrooms_status": bedroom_data.get("bedrooms_status", "unknown"),
             "bathrooms": bathrooms,
             "area_sqft": area_sqft,
+            "area_source_value": area.get("area_source_value"),
+            "area_source_unit": area.get("area_source_unit", ""),
+            "area_unit_status": area.get("area_unit_status", "unknown"),
             "project_title": project_title,
-            "property_type": (
-                features.get("property_type")
-                or property_data.get("subTypeText")
-                or ""
-            ),
+            "property_type": property_type,
+            "layout_type": layout,
+            "whole_unit_status": whole_status,
+            "rental_frequency": frequency,
+            "furnishing_status": _furnishing_status(title_and_desc),
+            "agent_identifier": agent_identifier,
             "address": address,
             "district": additional.get("districtText", "") or "",
-            "region": additional.get("regionText", "") or "",
+            "region": region,
             "url": url,
             "source_query": source_query,
+            "photo_hash": photo_hash,
+            "unit_token": unit_token,
+            "canonical_rent_unit_id": canonical_rent_unit_id,
+            "price_details": price_details,
+            "source_evidence": json.dumps({
+                "listing_title": project_title,
+                "url": url,
+                "price_primary": price_details.get("raw_price_primary"),
+                "price_display": price_details.get("raw_price_display"),
+                "price_semantic_type": price_details.get("price_semantic_type"),
+                "price_semantic_status": price_details.get("price_semantic_status"),
+                "source_payload_hash": price_details.get("source_payload_hash"),
+                "observed_at": observed_at or utc_now(),
+            }, ensure_ascii=False, separators=(",", ":")),
         }
     except Exception as exc:  # parsing failure must not kill the whole page
         log.warning("Failed to parse rent listing: %s", exc)
@@ -264,13 +677,24 @@ def parse_listing_card(listing_entry: dict, *, source_query: str = "") -> dict |
 
 
 def _filter_rent_outliers(listings: list[dict]) -> list[dict]:
-    """Remove extreme rents within each bedroom group for one project."""
-    groups: dict[int | None, list[dict]] = {}
+    """Remove extreme rents within bedroom + area/layout groups.
+
+    Small groups are not over-filtered.  The filter is an audit/display aid;
+    the compatible estimator performs its own robust statistics on the
+    subject-specific sample.
+    """
+    groups: dict[tuple, list[dict]] = {}
     for listing in listings:
-        groups.setdefault(listing.get("bedrooms"), []).append(listing)
+        area = _to_float(listing.get("area_sqft"))
+        area_bucket = int(round(area / 200.0)) if area else None
+        key = (
+            listing.get("bedrooms"), area_bucket,
+            listing.get("layout_type") or "",
+        )
+        groups.setdefault(key, []).append(listing)
 
     kept: list[dict] = []
-    for _, group in groups.items():
+    for group in groups.values():
         if len(group) < 3:
             kept.extend(group)
             continue
@@ -280,15 +704,13 @@ def _filter_rent_outliers(listings: list[dict]) -> list[dict]:
             continue
         for item in group:
             rent = float(item["rent"])
-            # Tight enough to remove promoted sale prices / agent typos, loose
-            # enough to retain unusually cheap or upgraded units.
             if 0.30 * median_rent <= rent <= 3.0 * median_rent:
                 kept.append(item)
     return kept
 
 
 def calculate_median_rent(project_listings: list[dict]) -> dict:
-    """Calculate per-bedroom and project-level medians for clean listings."""
+    """Legacy project-wide display statistics (liquidity, not estimation)."""
     listings = _filter_rent_outliers([
         item for item in project_listings
         if item.get("rent") and float(item["rent"]) > 0
@@ -333,12 +755,14 @@ def scrape_rent_by_project(
     delay: float = 0.5,
     max_pages: int = 2,
     config: Mapping[str, Any] | None = None,
+    canonical_project_id: str | None = None,
+    state: str | None = None,
 ) -> tuple[list[dict], dict]:
     """Search rent listings directly by project keyword.
 
-    Returns ``(matched_listings, metadata)``. Raises RentScrapeError on a page
-    error so the caller can preserve the previous cache instead of replacing
-    it with an empty result.
+    Location/project identity is enforced: a title that matches the project
+    name but sits in a different state is not accepted.  Returns
+    ``(matched_listings, metadata)``.
     """
     matched: list[dict] = []
     seen_ids: set[int] = set()
@@ -370,11 +794,29 @@ def scrape_rent_by_project(
         result_count = max(result_count, pgb.page_result_count(page_data))
         raw_listings = pgb.page_listings(page_data)
         for entry in raw_listings:
-            parsed = parse_listing_card(entry, source_query=project_name)
+            parsed = parse_listing_card(
+                entry, source_query=project_name, config=config,
+                observed_at=utc_now(),
+            )
             if not parsed or parsed["id"] in seen_ids:
                 continue
             if not pgb.project_matches(parsed.get("project_title", ""), project_name):
                 continue
+            if state and parsed.get("region") and not pgb.state_matches(
+                parsed.get("region"), state,
+            ):
+                continue
+            if canonical_project_id:
+                implicit = identity.canonical_project_id(
+                    parsed.get("project_title", ""), state or parsed.get("region", ""),
+                )
+                # Only reject an explicit mismatch when the title itself
+                # matches the expected project name conservatively.
+                if (
+                    implicit != canonical_project_id
+                    and not pgb.project_matches(parsed.get("project_title", ""), project_name)
+                ):
+                    continue
             seen_ids.add(parsed["id"])
             matched.append(parsed)
 
@@ -384,15 +826,51 @@ def scrape_rent_by_project(
             break
         page += 1
 
-    matched = _filter_rent_outliers(matched)
     meta = {
         "page_count": page_count,
         "result_count": result_count,
         "matched_count": len(matched),
         "status": "ok",
         "message": "",
+        "expected_pages": total_pages,
+        "coverage_status": "COMPLETE" if page >= total_pages else "CAPPED",
     }
     return matched, meta
+
+
+def _resolve_project_id(
+    db_path: str, project_name: str | None, canonical_project_id: str | None,
+) -> str | None:
+    if canonical_project_id:
+        return canonical_project_id
+    if not project_name:
+        return None
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT DISTINCT canonical_project_id FROM rent_listing_projects "
+            "WHERE project_name = ?", (project_name,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    finally:
+        conn.close()
+    if len(rows) == 1:
+        return str(rows[0][0])
+    if len(rows) > 1:
+        return None
+    # A zero-result search may only exist in the searches table.
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT canonical_project_id FROM rent_project_searches "
+            "WHERE project_name = ?", (project_name,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    finally:
+        conn.close()
+    return str(rows[0][0]) if len(rows) == 1 else None
 
 
 def replace_project_rents(
@@ -402,74 +880,224 @@ def replace_project_rents(
     *,
     searched_at: str | None = None,
     meta: Mapping[str, Any] | None = None,
+    canonical_project_id: str | None = None,
+    state: str | None = None,
+    config: Mapping[str, Any] | None = None,
 ) -> dict:
-    """Replace all cached rent records for one project atomically."""
+    """Replace observations *for this project* without reassigning listings.
+
+    Raw rental observations are upserted by listing ID.  Project association
+    is a separate many-to-many table; an existing association with another
+    project is never overwritten.  If a listing matches two incompatible
+    projects both associations are marked AMBIGUOUS and the observation is
+    excluded from qualified statistics.
+    """
     searched_at = searched_at or utc_now()
     meta = dict(meta or {})
-    listings = _filter_rent_outliers(listings)
+    if canonical_project_id is None:
+        region = str(state or "")
+        if not region and listings:
+            region = str(listings[0].get("region") or listings[0].get("district") or "")
+        canonical_project_id = identity.canonical_project_id(project_name, region)
+    canonical_project_id = str(canonical_project_id)
     summary = calculate_median_rent(listings)
-
-    for listing in listings:
-        listing["project_name"] = project_name
 
     conn = sqlite3.connect(db_path)
     try:
         with conn:
-            conn.execute("DELETE FROM rent_project_listings WHERE project_name = ?", (project_name,))
-            conn.execute("DELETE FROM rent_cache WHERE project_name = ?", (project_name,))
-            conn.execute("DELETE FROM rent_project_stats WHERE project_name = ?", (project_name,))
-
-            conn.executemany(
-                """INSERT OR REPLACE INTO rent_project_listings
-                   (listing_id, project_name, project_title, rent, bedrooms,
-                    bathrooms, area_sqft, address, district, region, url,
-                    source_query, scraped_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                [
-                    (
-                        item.get("id"), project_name, item.get("project_title", ""),
-                        item.get("rent"), item.get("bedrooms"), item.get("bathrooms"),
-                        item.get("area_sqft"), item.get("address", ""),
-                        item.get("district", ""), item.get("region", ""),
-                        item.get("url", ""), item.get("source_query", project_name),
-                        searched_at,
-                    )
-                    for item in listings
-                ],
+            conn.execute(
+                "DELETE FROM rent_listing_projects WHERE canonical_project_id = ?",
+                (canonical_project_id,),
             )
+            conn.execute(
+                "DELETE FROM rent_project_listings WHERE canonical_project_id = ?",
+                (canonical_project_id,),
+            )
+            conn.execute(
+                "DELETE FROM rent_cache WHERE canonical_project_id = ?",
+                (canonical_project_id,),
+            )
+            conn.execute(
+                "DELETE FROM rent_project_stats WHERE canonical_project_id = ?",
+                (canonical_project_id,),
+            )
+            for item in listings:
+                listing_id = item.get("id")
+                if listing_id in (None, ""):
+                    continue
+                price_details = item.get("price_details") or {}
+                observed = str(
+                    item.get("observed_at") or searched_at
+                )
+                canonical_rent_unit_id = item.get("canonical_rent_unit_id") or (
+                    f"listing-{listing_id}"
+                )
+                conn.execute(
+                    """INSERT INTO rent_observations
+                       (listing_id, project_title, rent, bedrooms, bedrooms_raw,
+                        bathrooms, area_sqft, area_source_value, area_source_unit,
+                        area_unit_status, property_type, layout_type,
+                        whole_unit_status, rental_frequency, furnishing_status,
+                        agent_identifier, address, district, region, url,
+                        source_query, observed_at, raw_price_primary,
+                        raw_price_fallback, raw_price_display, price_field_path,
+                        currency, payment_frequency, price_qualifier,
+                        price_semantic_type, price_semantic_status, parser_version,
+                        source_payload_hash, source_observed_at,
+                        canonical_rent_unit_id, photo_hash, evidence_status,
+                        source_evidence)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                               ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(listing_id) DO UPDATE SET
+                        project_title=excluded.project_title,
+                        rent=excluded.rent,
+                        bedrooms=excluded.bedrooms,
+                        bathrooms=excluded.bathrooms,
+                        area_sqft=excluded.area_sqft,
+                        property_type=excluded.property_type,
+                        layout_type=excluded.layout_type,
+                        whole_unit_status=excluded.whole_unit_status,
+                        rental_frequency=excluded.rental_frequency,
+                        furnishing_status=excluded.furnishing_status,
+                        agent_identifier=excluded.agent_identifier,
+                        address=excluded.address,
+                        district=excluded.district,
+                        region=excluded.region,
+                        url=excluded.url,
+                        observed_at=excluded.observed_at,
+                        raw_price_primary=excluded.raw_price_primary,
+                        raw_price_fallback=excluded.raw_price_fallback,
+                        raw_price_display=excluded.raw_price_display,
+                        price_semantic_type=excluded.price_semantic_type,
+                        price_semantic_status=excluded.price_semantic_status,
+                        canonical_rent_unit_id=excluded.canonical_rent_unit_id,
+                        evidence_status=excluded.evidence_status,
+                        source_evidence=excluded.source_evidence""",
+                    (
+                        listing_id, item.get("project_title") or project_name,
+                        item.get("rent"), item.get("bedrooms"),
+                        item.get("bedrooms_raw") or str(item.get("bedrooms") or ""),
+                        item.get("bathrooms"), item.get("area_sqft"),
+                        item.get("area_source_value"),
+                        item.get("area_source_unit") or "",
+                        item.get("area_unit_status") or "unknown",
+                        item.get("property_type") or "",
+                        item.get("layout_type") or "standard",
+                        item.get("whole_unit_status") or "unknown",
+                        item.get("rental_frequency") or "unknown",
+                        item.get("furnishing_status") or "unknown",
+                        item.get("agent_identifier") or "",
+                        item.get("address") or "", item.get("district") or "",
+                        item.get("region") or "", item.get("url") or "",
+                        item.get("source_query") or project_name, observed,
+                        str(price_details.get("raw_price_primary") or ""),
+                        str(price_details.get("raw_price_fallback") or ""),
+                        str(price_details.get("raw_price_display") or ""),
+                        str(price_details.get("price_field_path") or ""),
+                        str(price_details.get("currency") or ""),
+                        str(price_details.get("payment_frequency") or ""),
+                        str(price_details.get("price_qualifier") or ""),
+                        str(price_details.get("price_semantic_type") or ""),
+                        str(price_details.get("price_semantic_status") or ""),
+                        str(price_details.get("parser_version") or ""),
+                        str(price_details.get("source_payload_hash") or ""),
+                        str(price_details.get("source_observed_at") or ""),
+                        canonical_rent_unit_id, item.get("photo_hash") or "",
+                        "current", str(item.get("source_evidence") or ""),
+                    ),
+                )
+
+                existing = conn.execute(
+                    """SELECT canonical_project_id FROM rent_listing_projects
+                       WHERE listing_id = ? AND canonical_project_id != ?""",
+                    (listing_id, canonical_project_id),
+                ).fetchall()
+                ambiguous = bool(existing)
+                if ambiguous:
+                    conn.execute(
+                        "UPDATE rent_listing_projects SET match_status = 'AMBIGUOUS' "
+                        "WHERE listing_id = ?", (listing_id,),
+                    )
+                    conn.execute(
+                        "UPDATE rent_observations SET identity_ambiguous = 1 "
+                        "WHERE listing_id = ?", (listing_id,),
+                    )
+                conn.execute(
+                    """INSERT INTO rent_listing_projects
+                       (listing_id, canonical_project_id, project_name, match_status,
+                        source_query, first_seen, last_seen)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(listing_id, canonical_project_id) DO UPDATE SET
+                        match_status=excluded.match_status,
+                        source_query=excluded.source_query,
+                        last_seen=excluded.last_seen""",
+                    (
+                        listing_id, canonical_project_id, project_name,
+                        "AMBIGUOUS" if ambiguous else "MATCHED",
+                        item.get("source_query") or project_name,
+                        observed, observed,
+                    ),
+                )
+                conn.execute(
+                    """INSERT OR REPLACE INTO rent_project_listings
+                       (canonical_project_id, project_name, listing_id, project_title,
+                        rent, bedrooms, bathrooms, area_sqft, address, district,
+                        region, url, source_query, scraped_at, whole_unit_status,
+                        rental_frequency, canonical_rent_unit_id, property_type,
+                        layout_type)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        canonical_project_id, project_name, listing_id,
+                        item.get("project_title") or project_name, item.get("rent"),
+                        item.get("bedrooms"), item.get("bathrooms"),
+                        item.get("area_sqft"), item.get("address") or "",
+                        item.get("district") or "", item.get("region") or "",
+                        item.get("url") or "", item.get("source_query") or project_name,
+                        observed, item.get("whole_unit_status") or "unknown",
+                        item.get("rental_frequency") or "unknown",
+                        canonical_rent_unit_id, item.get("property_type") or "",
+                        item.get("layout_type") or "standard",
+                    ),
+                )
 
             for key, value in summary.items():
                 if key in {"project_median", "project_median_rent_psf", "project_count"}:
                     continue
                 conn.execute(
                     """INSERT OR REPLACE INTO rent_cache
-                       (project_name, bedrooms, median_rent, listing_count,
-                        median_rent_psf, scraped_at)
-                       VALUES (?, ?, ?, ?, ?, ?)""",
+                       (canonical_project_id, project_name, bedrooms, median_rent,
+                        listing_count, median_rent_psf, scraped_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
                     (
-                        project_name, int(key), value["median_rent"],
-                        value["count"], value.get("median_rent_psf"), searched_at,
+                        canonical_project_id, project_name, int(key),
+                        value["median_rent"], value["count"],
+                        value.get("median_rent_psf"), searched_at,
                     ),
                 )
 
+            # Project-wide counts are a liquidity proxy only and are explicitly
+            # labelled as such; they are never used as estimation quality.
             conn.execute(
                 """INSERT OR REPLACE INTO rent_project_stats
-                   (project_name, listing_count, median_rent, median_rent_psf, scraped_at)
-                   VALUES (?, ?, ?, ?, ?)""",
+                   (canonical_project_id, project_name, listing_count, median_rent,
+                    median_rent_psf, scraped_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
                 (
-                    project_name, len(listings), summary.get("project_median"),
+                    canonical_project_id, project_name, len(listings),
+                    summary.get("project_median"),
                     summary.get("project_median_rent_psf"), searched_at,
                 ),
             )
             conn.execute(
                 """INSERT OR REPLACE INTO rent_project_searches
-                   (project_name, searched_at, status, page_count, result_count,
-                    matched_count, message)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                   (canonical_project_id, project_name, searched_at, status,
+                    page_count, result_count, matched_count, message)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    project_name, searched_at, str(meta.get("status", "ok")),
-                    int(meta.get("page_count", 0)), int(meta.get("result_count", 0)),
-                    len(listings), str(meta.get("message", "")),
+                    canonical_project_id, project_name, searched_at,
+                    str(meta.get("status", "ok")), int(meta.get("page_count", 0)),
+                    int(meta.get("result_count", 0)), len(listings),
+                    str(meta.get("message", "")),
                 ),
             )
     finally:
@@ -477,13 +1105,19 @@ def replace_project_rents(
     return summary
 
 
-def get_project_search(db_path: str, project_name: str) -> dict | None:
+def get_project_search(
+    db_path: str, project_name: str, *,
+    canonical_project_id: str | None = None,
+) -> dict | None:
+    project_id = _resolve_project_id(db_path, project_name, canonical_project_id)
+    if not project_id:
+        return None
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     try:
         row = conn.execute(
-            "SELECT * FROM rent_project_searches WHERE project_name = ?",
-            (project_name,),
+            "SELECT * FROM rent_project_searches WHERE canonical_project_id = ?",
+            (project_id,),
         ).fetchone()
         return dict(row) if row else None
     finally:
@@ -496,13 +1130,11 @@ def is_project_rent_fresh(
     ttl_days: int = 31,
     *,
     now: datetime | None = None,
+    canonical_project_id: str | None = None,
 ) -> bool:
-    """True when this project was successfully searched within the TTL.
-
-    A zero-match result counts as fresh too; otherwise every run would hammer
-    projects that genuinely have no rental listings.
-    """
-    search = get_project_search(db_path, project_name)
+    search = get_project_search(
+        db_path, project_name, canonical_project_id=canonical_project_id,
+    )
     if not search or search.get("status") != "ok":
         return False
     searched_at = _parse_iso(search.get("searched_at"))
@@ -513,120 +1145,606 @@ def is_project_rent_fresh(
 
 
 # ---------------------------------------------------------------------------
-# Lookup used by scoring
+# Subject-aware compatible lookup
 # ---------------------------------------------------------------------------
 
+def _subject_spec(
+    subject: Mapping[str, Any] | None,
+    *, bedrooms: Any = None, area_sqft: Any = None,
+    property_type: Any = None, layout_type: Any = None,
+    canonical_project_id: Any = None,
+) -> dict[str, Any]:
+    source = dict(subject or {})
+    if bedrooms is not None:
+        source["bedrooms"] = bedrooms
+    if area_sqft is not None:
+        source["area_sqft"] = area_sqft
+    if property_type is not None:
+        source["property_type"] = property_type
+    if layout_type is not None:
+        source["layout_type"] = layout_type
+    if canonical_project_id is not None:
+        source["canonical_project_id"] = canonical_project_id
+    bed = _to_float(source.get("bedrooms"))
+    area = _to_float(source.get("area_sqft"))
+    return {
+        "canonical_project_id": str(source.get("canonical_project_id") or ""),
+        "bedrooms": None if bed is None else int(bed),
+        "area_sqft": area,
+        "property_class": segments.property_class(source),
+        "layout_type": segments.layout_type(source),
+    }
+
+
+def _coefficient_of_variation(values: list[float]) -> float | None:
+    if len(values) < 2:
+        return 0.0
+    mean = statistics.fmean(values)
+    if mean == 0:
+        return None
+    return round(statistics.pstdev(values) / mean, 4)
+
+
 class RentLookup:
-    """Preloaded, indexed lookup of rent estimates for scoring."""
+    """Preloaded, subject-aware lookup of compatible rental estimates."""
 
     def __init__(
         self,
         db_path: str,
         min_psf_comparables: int = 3,
         max_psf_fallback_bedrooms: int = 3,
+        *,
+        config: Mapping[str, Any] | None = None,
+        now: datetime | None = None,
     ):
+        # Legacy constructor arguments are retained for callers; project-wide
+        # PSF fallback is not a qualified estimate in v3.1.
         self.min_psf_comparables = int(min_psf_comparables)
         self.max_psf_fallback_bedrooms = int(max_psf_fallback_bedrooms)
-        self.exact: dict[tuple[str, int], dict] = {}
-        self.stats: dict[str, dict] = {}
+        self.config = dict(config or {})
+        self.now = now
+        self.observations: list[dict[str, Any]] = []
+        self.by_project: dict[str, list[dict[str, Any]]] = {}
+        self.name_to_projects: dict[str, set[str]] = {}
+        self.ambiguous_listings: set[str] = set()
+        self.stats: dict[str, dict[str, Any]] = {}
+        self.legacy_by_name: dict[tuple[str, int], dict[str, Any]] = {}
 
         conn = sqlite3.connect(db_path)
         conn.row_factory = sqlite3.Row
         try:
+            assoc = conn.execute(
+                "SELECT listing_id, canonical_project_id, project_name, match_status "
+                "FROM rent_listing_projects"
+            ).fetchall()
+            listing_projects: dict[str, set[str]] = {}
+            listing_names: dict[str, str] = {}
+            for row in assoc:
+                listing_id = str(row["listing_id"])
+                project_id = str(row["canonical_project_id"])
+                if row["match_status"] != "MATCHED":
+                    self.ambiguous_listings.add(listing_id)
+                listing_projects.setdefault(listing_id, set()).add(project_id)
+                listing_names[listing_id] = str(row["project_name"] or "")
+                self.name_to_projects.setdefault(
+                    str(row["project_name"] or ""), set()
+                ).add(project_id)
+            for row in conn.execute("SELECT * FROM rent_observations"):
+                data = dict(row)
+                listing_id = str(data.get("listing_id"))
+                projects = listing_projects.get(listing_id, set())
+                if data.get("identity_ambiguous") or listing_id in self.ambiguous_listings:
+                    self.ambiguous_listings.add(listing_id)
+                    continue
+                if len(projects) != 1:
+                    # A listing associated with multiple incompatible projects
+                    # cannot be assigned safely.
+                    if len(projects) > 1:
+                        self.ambiguous_listings.add(listing_id)
+                    continue
+                project_id = next(iter(projects))
+                data["canonical_project_id"] = project_id
+                data["project_name"] = listing_names.get(listing_id, "")
+                self.observations.append(data)
+                self.by_project.setdefault(project_id, []).append(data)
             for row in conn.execute(
-                "SELECT project_name, bedrooms, median_rent, listing_count, "
-                "median_rent_psf, scraped_at FROM rent_cache WHERE bedrooms >= 0"
+                "SELECT * FROM rent_project_stats"
             ):
-                self.exact[(row["project_name"], row["bedrooms"])] = dict(row)
+                self.stats[str(row["canonical_project_id"])] = dict(row)
             for row in conn.execute(
-                "SELECT project_name, listing_count, median_rent, median_rent_psf, "
-                "scraped_at FROM rent_project_stats"
+                "SELECT canonical_project_id, project_name, bedrooms, median_rent, "
+                "listing_count, median_rent_psf, scraped_at FROM rent_cache "
+                "WHERE bedrooms >= 0"
             ):
-                self.stats[row["project_name"]] = dict(row)
+                self.legacy_by_name[
+                    (str(row["project_name"] or ""), int(row["bedrooms"]))
+                ] = dict(row)
         except sqlite3.OperationalError:
             pass
         finally:
             conn.close()
 
-    def lookup(self, project_name: str, bedrooms: int | None, area_sqft: float | None) -> dict:
-        """Return a rental estimate with confidence metadata.
+    # -- identity resolution -------------------------------------------------
+    def resolve_project_id(
+        self, project_name: str | None, canonical_project_id: str | None,
+    ) -> tuple[str | None, str]:
+        if canonical_project_id:
+            return str(canonical_project_id), ""
+        if not project_name:
+            return None, "project_identity_missing"
+        projects = self.name_to_projects.get(project_name, set())
+        if len(projects) == 1:
+            return next(iter(projects)), ""
+        if len(projects) > 1:
+            return None, "project_identity_ambiguous"
+        return None, "project_identity_not_found"
 
-        Lookup order:
-        1. Same project + same bedroom median.
-        2. Same project rent-psf median × this unit's size (if enough rent
-           records have a usable area).
-        3. For unknown bedroom counts only: project-wide median.
+    # -- compatible matching -------------------------------------------------
+    def _config_value(self, config: Mapping[str, Any] | None) -> Mapping[str, Any]:
+        return config if config is not None else self.config
 
-        The old fallback to project-wide median for known bedroom counts is
-        intentionally absent because it systematically understates larger
-        units.
-        """
-        empty = {
+    def lookup_compatible(
+        self,
+        project_name: str | None = None,
+        bedrooms: Any = None,
+        area_sqft: Any = None,
+        *,
+        canonical_project_id: str | None = None,
+        property_type: Any = None,
+        layout_type: Any = None,
+        subject: Mapping[str, Any] | None = None,
+        config: Mapping[str, Any] | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        cfg = self._config_value(config)
+        rcfg = cfg.get("rent_matching", {})
+        dq = cfg.get("data_quality", {})
+        rent_cfg = cfg.get("rent", {})
+        area_tol = float(rcfg.get("area_tolerance_pct", 20.0)) / 100.0
+        indicative_tol = float(
+            rcfg.get("indicative_area_tolerance_pct", 30.0)
+        ) / 100.0
+        min_medium = int(rcfg.get("min_medium_confidence_comps", 3))
+        min_high = int(rcfg.get("min_high_confidence_comps", 5))
+        disagreement_limit = float(rcfg.get("estimator_disagreement_pct", 15.0))
+        require_whole = bool(rcfg.get("require_whole_unit", True))
+        require_monthly = bool(rcfg.get("require_long_term_monthly_rent", True))
+        max_rent_age = float(dq.get("max_rent_age_days", 30))
+        haircut = float(rent_cfg.get("achieved_haircut_percent", 5.0))
+        current = now or self.now or datetime.now(timezone.utc)
+
+        spec = _subject_spec(
+            subject, bedrooms=bedrooms, area_sqft=area_sqft,
+            property_type=property_type, layout_type=layout_type,
+            canonical_project_id=canonical_project_id,
+        )
+        project_id, identity_reason = self.resolve_project_id(
+            project_name, spec.get("canonical_project_id"),
+        )
+        empty = self._empty_result(project_id, identity_reason, haircut)
+        if not project_id:
+            return empty
+        observations = self.by_project.get(project_id, [])
+        if not observations:
+            empty["rent_exclusion_reason"] = "no_rental_observations_for_project"
+            return empty
+
+        exclusion_counts: dict[str, int] = {}
+
+        def _exclude(reason: str) -> None:
+            exclusion_counts[reason] = exclusion_counts.get(reason, 0) + 1
+
+        matched_ads: list[dict[str, Any]] = []
+        for obs in observations:
+            if str(obs.get("identity_ambiguous") or "0") in {"1", "True", "true"}:
+                _exclude("project_identity_ambiguous")
+                continue
+            if require_whole and str(obs.get("whole_unit_status") or "unknown") != "whole":
+                _exclude("not_whole_unit")
+                continue
+            if require_monthly and str(obs.get("rental_frequency") or "unknown") != "monthly":
+                _exclude("not_long_term_monthly_rent")
+                continue
+            if spec["bedrooms"] is None:
+                _exclude("subject_bedrooms_unknown")
+                continue
+            obs_beds = _to_float(obs.get("bedrooms"))
+            if obs_beds is None or int(obs_beds) != int(spec["bedrooms"]):
+                _exclude("bedroom_mismatch")
+                continue
+            if spec["property_class"] != "unknown":
+                obs_class = segments.property_class({
+                    "property_type": obs.get("property_type") or "",
+                })
+                if obs_class not in {"unknown", spec["property_class"]}:
+                    _exclude("property_type_mismatch")
+                    continue
+            subject_layout = spec["layout_type"]
+            obs_layout = str(obs.get("layout_type") or "standard")
+            if (
+                subject_layout in {"duplex", "dual_key", "penthouse"}
+                or spec["bedrooms"] is not None and spec["bedrooms"] >= 4
+            ):
+                if obs_layout != subject_layout:
+                    _exclude("layout_mismatch")
+                    continue
+            elif subject_layout == "standard" and obs_layout in {
+                "duplex", "dual_key", "penthouse",
+            }:
+                _exclude("layout_mismatch")
+                continue
+            subject_area = spec["area_sqft"]
+            obs_area = _to_float(obs.get("area_sqft"))
+            if not subject_area or not obs_area:
+                _exclude("area_unresolved")
+                continue
+            if abs(obs_area - subject_area) > subject_area * area_tol + 1e-9:
+                _exclude("area_outside_band")
+                continue
+            age = _age_days(obs.get("observed_at"), current)
+            if age is None or age > max_rent_age:
+                _exclude("stale_observation")
+                continue
+            matched_ads.append(obs)
+
+        # Independent unit selection: latest advertisement per physical unit.
+        by_unit: dict[str, list[dict[str, Any]]] = {}
+        for obs in matched_ads:
+            unit_key = str(
+                obs.get("canonical_rent_unit_id")
+                or f"listing-{obs.get('listing_id')}"
+            )
+            by_unit.setdefault(unit_key, []).append(obs)
+        independent: list[dict[str, Any]] = []
+        for unit_key in sorted(by_unit):
+            group = sorted(
+                by_unit[unit_key],
+                key=lambda item: (
+                    -(evidence_recency(item)),
+                    str(item.get("listing_id") or ""),
+                ),
+            )
+            independent.append(group[0])
+
+        rents = [float(item["rent"]) for item in independent]
+        psf_values = [
+            float(item["rent"]) / float(item["area_sqft"])
+            for item in independent
+            if _to_float(item.get("area_sqft"))
+        ]
+        direct_median = statistics.median(rents) if rents else None
+        psf_median = statistics.median(psf_values) if psf_values else None
+        area_adjusted = (
+            psf_median * float(spec["area_sqft"])
+            if psf_median and spec["area_sqft"] else None
+        )
+        disagreement = False
+        estimated_asking: float | None = None
+        basis = "none"
+        if direct_median and area_adjusted:
+            spread = abs(direct_median - area_adjusted) / max(
+                direct_median, area_adjusted, 1e-9
+            ) * 100.0
+            disagreement = spread > disagreement_limit
+            estimated_asking = min(direct_median, area_adjusted)
+            basis = (
+                "conservative_compatible" if disagreement
+                else "compatible_direct_median"
+            )
+        elif direct_median:
+            estimated_asking = direct_median
+            basis = "compatible_direct_median"
+        elif area_adjusted:
+            estimated_asking = area_adjusted
+            basis = "compatible_area_psf"
+
+        count = len(independent)
+        if count >= min_high:
+            confidence = "high"
+        elif count >= min_medium:
+            confidence = "medium"
+        elif count == 2:
+            confidence = "low"
+        elif count == 1:
+            confidence = "indicative"
+        else:
+            confidence = "none"
+
+        estimated_contract = (
+            round(estimated_asking * (1.0 - haircut / 100.0), 2)
+            if estimated_asking is not None else None
+        )
+        eligible = bool(
+            confidence in {"medium", "high"}
+            and estimated_contract is not None
+            and count >= min_medium
+        )
+
+        # Indicative expanded-area and cross-bedroom estimates are retained
+        # separately.  They never become qualified financial estimates.
+        expanded = self._indicative_metrics(
+            observations, spec, indicative_tol, max_rent_age, current,
+            require_whole=require_whole, require_monthly=require_monthly,
+            same_bedroom=True,
+        )
+        cross_bedroom = self._indicative_metrics(
+            observations, spec, indicative_tol, max_rent_age, current,
+            require_whole=require_whole, require_monthly=require_monthly,
+            same_bedroom=False,
+        )
+
+        ages = [_age_days(item.get("observed_at"), current) for item in independent]
+        ages = [age for age in ages if age is not None]
+        areas = [
+            _to_float(item.get("area_sqft")) for item in independent
+            if _to_float(item.get("area_sqft"))
+        ]
+        layout_unknown = sum(
+            1 for item in independent
+            if str(item.get("layout_type") or "unknown").lower() in {"", "unknown"}
+        )
+        furnishing_unknown = sum(
+            1 for item in independent
+            if str(item.get("furnishing_status") or "unknown").lower()
+            in {"", "unknown"}
+        )
+        property_type_unknown = sum(
+            1 for item in independent
+            if not str(item.get("property_type") or "").strip()
+        )
+        result = {
+            "canonical_project_id": project_id,
+            "monthly_rent": estimated_contract if eligible else None,
+            "raw_median_asking_rent": round(direct_median, 2) if direct_median else None,
+            "estimated_asking_rent": round(estimated_asking, 2) if estimated_asking else None,
+            "estimated_contract_rent": estimated_contract if eligible else None,
+            "indicative_estimated_contract_rent": (
+                estimated_contract if not eligible and estimated_contract is not None
+                else None
+            ),
+            "rent_haircut_pct": haircut,
+            "rent_source": (
+                f"{spec['canonical_project_id'] or project_name or ''} compatible "
+                f"{spec['bedrooms']}BR {spec['area_sqft'] or '?'} sqft sample "
+                f"(n={count}); basis={basis}"
+            ),
+            "rent_basis": basis,
+            "rent_confidence": confidence,
+            "rent_sample_count": count,
+            "compatible_rent_count": len(matched_ads),
+            "independent_rent_count": count,
+            "rent_psf": round(psf_median, 4) if psf_median else None,
+            "area_adjusted_asking_rent": (
+                round(area_adjusted, 2) if area_adjusted else None
+            ),
+            "estimator_disagreement": disagreement,
+            "estimator_disagreement_pct": (
+                round(
+                    abs(direct_median - area_adjusted)
+                    / max(direct_median, area_adjusted, 1e-9) * 100.0, 2,
+                )
+                if direct_median and area_adjusted else None
+            ),
+            "rent_estimate_eligible": eligible,
+            "rent_exclusion_reason": "; ".join(
+                f"{key}:{value}" for key, value in sorted(exclusion_counts.items())
+            ),
+            "matched_rent_listing_ids": sorted(
+                str(item.get("listing_id") or "") for item in independent
+            ),
+            "matched_rent_unit_ids": sorted(
+                str(item.get("canonical_rent_unit_id") or item.get("listing_id"))
+                for item in independent
+            ),
+            "matched_area_min": round(min(areas), 2) if areas else None,
+            "matched_area_max": round(max(areas), 2) if areas else None,
+            "matched_bedrooms": sorted({
+                str(item.get("bedrooms")) for item in independent
+            }),
+            "rent_dispersion": _coefficient_of_variation(rents),
+            "rent_dispersion_basis": "coefficient_of_variation_asking_rent",
+            "rent_observation_age": round(max(ages), 2) if ages else None,
+            "rent_data_as_of": max(
+                (str(item.get("observed_at") or "") for item in independent),
+                default="",
+            ),
+            "matched_rent_observations": [
+                {
+                    "listing_id": item.get("listing_id"),
+                    "canonical_rent_unit_id": item.get("canonical_rent_unit_id"),
+                    "rent": item.get("rent"),
+                    "area_sqft": item.get("area_sqft"),
+                    "bedrooms": item.get("bedrooms"),
+                    "whole_unit_status": item.get("whole_unit_status"),
+                    "rental_frequency": item.get("rental_frequency"),
+                    "layout_type": item.get("layout_type"),
+                    "furnishing_status": item.get("furnishing_status"),
+                    "property_type": item.get("property_type"),
+                    "observed_at": item.get("observed_at"),
+                    "agent_identifier": item.get("agent_identifier"),
+                    "source_evidence": item.get("source_evidence"),
+                }
+                for item in independent
+            ],
+            "layout_unknown_count": layout_unknown,
+            "furnishing_unknown_count": furnishing_unknown,
+            "property_type_unknown_count": property_type_unknown,
+            "layout_assumption_disclosed": bool(
+                layout_unknown or furnishing_unknown or property_type_unknown
+            ),
+            "indicative_area_expanded_asking_rent": expanded.get("asking_rent"),
+            "indicative_area_expanded_count": expanded.get("count", 0),
+            "indicative_area_expanded_confidence": expanded.get("confidence"),
+            "cross_bedroom_indicative_asking_rent": cross_bedroom.get("asking_rent"),
+            "cross_bedroom_indicative_count": cross_bedroom.get("count", 0),
+            "cross_bedroom_indicative_confidence": cross_bedroom.get("confidence"),
+            "cross_bedroom_indicative_rank_eligible": bool(
+                rcfg.get("cross_bedroom_fallback_rank_eligible", False)
+            ),
+        }
+        # The cross-bedroom fallback is disabled by default.  When an operator
+        # explicitly enables it, the estimate is promoted only with the same
+        # confidence count and is still labelled as a cross-bedroom fallback.
+        if (
+            bool(rcfg.get("cross_bedroom_fallback_rank_eligible", False))
+            and not result["rent_estimate_eligible"]
+            and cross_bedroom.get("asking_rent") is not None
+            and int(cross_bedroom.get("count") or 0) >= min_medium
+            and str(cross_bedroom.get("confidence") or "") in {"medium", "high"}
+        ):
+            cross_asking = float(cross_bedroom["asking_rent"])
+            cross_contract = round(cross_asking * (1.0 - haircut / 100.0), 2)
+            result.update({
+                "monthly_rent": cross_contract,
+                "raw_median_asking_rent": round(cross_asking, 2),
+                "estimated_asking_rent": round(cross_asking, 2),
+                "estimated_contract_rent": cross_contract,
+                "indicative_estimated_contract_rent": None,
+                "rent_basis": "cross_bedroom_indicative_fallback",
+                "rent_confidence": cross_bedroom.get("confidence"),
+                "rent_sample_count": int(cross_bedroom.get("count") or 0),
+                "compatible_rent_count": int(cross_bedroom.get("count") or 0),
+                "independent_rent_count": int(cross_bedroom.get("count") or 0),
+                "rent_estimate_eligible": True,
+                "matched_rent_listing_ids": cross_bedroom.get("listing_ids", []),
+                "matched_rent_unit_ids": cross_bedroom.get("unit_ids", []),
+                "rent_exclusion_reason": (
+                    (result.get("rent_exclusion_reason") or "")
+                    + "; cross_bedroom_fallback_explicitly_enabled"
+                ).strip("; "),
+                "rent_source": (
+                    result.get("rent_source", "")
+                    + " CROSS-BEDROOM INDICATIVE FALLBACK (explicitly enabled)"
+                ).strip(),
+            })
+        return result
+
+    def _empty_result(
+        self, project_id: str | None, identity_reason: str, haircut: float,
+    ) -> dict[str, Any]:
+        return {
+            "canonical_project_id": project_id or "",
             "monthly_rent": None,
-            "rent_source": "no rent data",
+            "raw_median_asking_rent": None,
+            "estimated_asking_rent": None,
+            "estimated_contract_rent": None,
+            "indicative_estimated_contract_rent": None,
+            "rent_haircut_pct": haircut,
+            "rent_source": "no compatible rent data",
             "rent_basis": "none",
             "rent_confidence": "none",
             "rent_sample_count": 0,
-            "rent_data_as_of": "",
+            "compatible_rent_count": 0,
+            "independent_rent_count": 0,
             "rent_psf": None,
+            "area_adjusted_asking_rent": None,
+            "estimator_disagreement": False,
+            "estimator_disagreement_pct": None,
+            "rent_estimate_eligible": False,
+            "rent_exclusion_reason": identity_reason or "no_compatible_rental_evidence",
+            "matched_rent_listing_ids": [],
+            "matched_rent_unit_ids": [],
+            "matched_area_min": None,
+            "matched_area_max": None,
+            "matched_bedrooms": [],
+            "rent_dispersion": None,
+            "rent_dispersion_basis": "coefficient_of_variation_asking_rent",
+            "rent_observation_age": None,
+            "rent_data_as_of": "",
+            "matched_rent_observations": [],
+            "layout_unknown_count": 0,
+            "furnishing_unknown_count": 0,
+            "property_type_unknown_count": 0,
+            "layout_assumption_disclosed": False,
+            "indicative_area_expanded_asking_rent": None,
+            "indicative_area_expanded_count": 0,
+            "indicative_area_expanded_confidence": "none",
+            "cross_bedroom_indicative_asking_rent": None,
+            "cross_bedroom_indicative_count": 0,
+            "cross_bedroom_indicative_confidence": "none",
+            "cross_bedroom_indicative_rank_eligible": False,
         }
-        if not project_name:
-            return empty
 
-        if bedrooms is not None:
-            exact = self.exact.get((project_name, int(bedrooms)))
-            if exact and exact.get("median_rent"):
-                count = int(exact.get("listing_count") or 0)
-                confidence = "high" if count >= 5 else ("medium" if count >= 2 else "low")
-                psf = exact.get("median_rent_psf")
-                return {
-                    "monthly_rent": float(exact["median_rent"]),
-                    "rent_source": f"{project_name} {int(bedrooms)}BR median (n={count})",
-                    "rent_basis": "bedroom_median",
-                    "rent_confidence": confidence,
-                    "rent_sample_count": count,
-                    "rent_data_as_of": exact.get("scraped_at") or "",
-                    "rent_psf": float(psf) if psf else None,
-                }
+    def _indicative_metrics(
+        self,
+        observations: list[dict[str, Any]],
+        spec: Mapping[str, Any],
+        tolerance: float,
+        max_age: float,
+        now: datetime,
+        *, require_whole: bool, require_monthly: bool, same_bedroom: bool,
+    ) -> dict[str, Any]:
+        sample: list[dict[str, Any]] = []
+        for obs in observations:
+            if require_whole and str(obs.get("whole_unit_status") or "unknown") != "whole":
+                continue
+            if require_monthly and str(obs.get("rental_frequency") or "unknown") != "monthly":
+                continue
+            obs_beds = _to_float(obs.get("bedrooms"))
+            if same_bedroom:
+                if spec.get("bedrooms") is None or obs_beds is None or int(obs_beds) != int(spec["bedrooms"]):
+                    continue
+            obs_area = _to_float(obs.get("area_sqft"))
+            subject_area = spec.get("area_sqft")
+            if not obs_area or not subject_area:
+                continue
+            if abs(obs_area - subject_area) > subject_area * tolerance + 1e-9:
+                continue
+            age = _age_days(obs.get("observed_at"), now)
+            if age is None or age > max_age:
+                continue
+            sample.append(obs)
+        # independent units
+        units: dict[str, dict[str, Any]] = {}
+        for obs in sample:
+            key = str(obs.get("canonical_rent_unit_id") or f"listing-{obs.get('listing_id')}")
+            units.setdefault(key, obs)
+        values = list(units.values())
+        if not values:
+            return {
+                "asking_rent": None, "count": 0, "confidence": "none",
+                "unit_ids": [], "listing_ids": [],
+            }
+        rents = [float(item["rent"]) for item in values]
+        count = len(rents)
+        confidence = (
+            "high" if count >= int(self.config.get("rent_matching", {}).get(
+                "min_high_confidence_comps", 5
+            ))
+            else "medium" if count >= int(self.config.get("rent_matching", {}).get(
+                "min_medium_confidence_comps", 3
+            ))
+            else "low" if count == 2 else "indicative"
+        )
+        return {
+            "asking_rent": round(statistics.median(rents), 2),
+            "count": count,
+            "confidence": confidence,
+            "unit_ids": sorted(units),
+            "listing_ids": sorted(
+                str(item.get("listing_id") or "") for item in values
+            ),
+        }
 
-            stats = self.stats.get(project_name)
-            if (
-                stats and stats.get("median_rent_psf") and area_sqft
-                and int(bedrooms) <= self.max_psf_fallback_bedrooms
-            ):
-                count = int(stats.get("listing_count") or 0)
-                if count >= self.min_psf_comparables:
-                    estimate = float(stats["median_rent_psf"]) * float(area_sqft)
-                    if MIN_MONTHLY_RENT <= estimate <= MAX_MONTHLY_RENT:
-                        return {
-                            "monthly_rent": round(estimate, 2),
-                            "rent_source": (
-                                f"{project_name} rent PSF median × {float(area_sqft):,.0f} sqft "
-                                f"(n={count})"
-                            ),
-                            "rent_basis": "psf_fallback",
-                            "rent_confidence": "medium" if count >= 10 else "low",
-                            "rent_sample_count": count,
-                            "rent_data_as_of": stats.get("scraped_at") or "",
-                            "rent_psf": float(stats["median_rent_psf"]),
-                        }
-            return empty
+    # -- legacy signature ----------------------------------------------------
+    def lookup(
+        self, project_name: str, bedrooms: int | None, area_sqft: float | None,
+        *, canonical_project_id: str | None = None,
+        property_type: str | None = None, layout_type: str | None = None,
+        config: Mapping[str, Any] | None = None,
+    ) -> dict:
+        """Subject-aware lookup using the historical positional signature."""
+        return self.lookup_compatible(
+            project_name, bedrooms, area_sqft,
+            canonical_project_id=canonical_project_id,
+            property_type=property_type, layout_type=layout_type,
+            config=config,
+        )
 
-        # Unknown bedroom count: project-wide median is the only option.
-        stats = self.stats.get(project_name)
-        if stats and stats.get("median_rent"):
-            count = int(stats.get("listing_count") or 0)
-            if count >= 2:
-                return {
-                    "monthly_rent": float(stats["median_rent"]),
-                    "rent_source": f"{project_name} project median (n={count})",
-                    "rent_basis": "project_median",
-                    "rent_confidence": "low",
-                    "rent_sample_count": count,
-                    "rent_data_as_of": stats.get("scraped_at") or "",
-                    "rent_psf": float(stats["median_rent_psf"]) if stats.get("median_rent_psf") else None,
-                }
-        return empty
+
+def evidence_recency(observation: Mapping[str, Any]) -> float:
+    parsed = _parse_iso(observation.get("observed_at"))
+    return parsed.timestamp() if parsed else 0.0
 
 
 def get_rent_for_sale_listing(
@@ -635,16 +1753,36 @@ def get_rent_for_sale_listing(
     db_path: str,
     config: Mapping[str, Any] | None = None,
     sale_area_sqft: float | None = None,
+    *,
+    canonical_project_id: str | None = None,
+    property_type: str | None = None,
+    layout_type: str | None = None,
 ) -> tuple[float | None, str]:
-    """Backward-compatible wrapper around :class:`RentLookup`."""
-    cfg = (config or {}).get("rent", {})
-    lookup = RentLookup(
-        db_path,
-        min_psf_comparables=int(cfg.get("min_psf_comparables", 3)),
-        max_psf_fallback_bedrooms=int(cfg.get("psf_fallback_max_bedrooms", 3)),
+    """Backward-compatible helper returning the qualified monthly rent."""
+    lookup = RentLookup(db_path, config=config)
+    result = lookup.lookup_compatible(
+        project_name, bedrooms, sale_area_sqft,
+        canonical_project_id=canonical_project_id,
+        property_type=property_type, layout_type=layout_type,
+        config=config,
     )
-    result = lookup.lookup(project_name, bedrooms, sale_area_sqft)
     return result["monthly_rent"], result["rent_source"]
+
+
+__all__ = [
+    "SCHEMA_VERSION",
+    "RentScrapeError",
+    "RentLookup",
+    "create_rent_cache_schema",
+    "build_rent_url",
+    "parse_listing_card",
+    "calculate_median_rent",
+    "scrape_rent_by_project",
+    "replace_project_rents",
+    "get_project_search",
+    "is_project_rent_fresh",
+    "get_rent_for_sale_listing",
+]
 
 
 if __name__ == "__main__":

@@ -4,9 +4,23 @@ A data-driven shortlisting tool for residential property investors in Kuala Lump
 
 This is a **screening tool**, not a valuation or financial-advice tool. Asking rents and asking prices are not the same as signed tenancies and transacted values. Always verify a shortlisted unit against the actual SPA, maintenance statements, tenancy agreement and a site visit.
 
-> **v3.0 data note (16 December 2026).** The checked-in sale snapshot is still from 18–19 May 2026; rents were refreshed directly from PropertyGuru on 16 December 2026. The v3 run scored **17,443** of 19,260 deduplicated sale rows (1,817 unscored), inspected **379** promising/suspicious detail pages (**44 active**, 335 already redirected/removed), and sent **20** ambiguous candidates to DeepSeek. DeepSeek flagged the old #1, Star Residences Two (RM450k), as materially misrepresented; it is now excluded from the default shortlist. **15** live-active, credible, positive-net-worth candidates passed the v3 default filters. Only 47 of 154 state-qualified area entries had sale data in the inherited snapshot, so this is a verified subset of an old universe, not a current market census. The history database has only one completed month; **all project ranks are provisional**. Run a full sale scrape before acting. Full evidence and before/after changes: [docs/V3_RANKING_CHANGES_2026-12.md](docs/V3_RANKING_CHANGES_2026-12.md).
+> **v3.1 data note (16 December 2026).** The checked-in sale snapshot is still from 18–19 May 2026 and only 47 of 154 state-qualified area entries are covered. The v3.1 offline rescore deliberately produced **0 scored listings, 0 default shortlist candidates, 0 project segments and 0 ranked projects**. The legacy rent cache (12,944 observations) was migrated for audit but its whole-unit/frequency semantics were never recorded, so it does not automatically qualify; the legacy sale snapshot also lacks transaction-type and measurement-unit provenance, and the cached detail evidence is 379 rows (44 active, 335 redirected/removed). The v3.1 output is therefore the correct conservative outcome for a stale, incomplete snapshot: **26,511** unresolved opportunity rows and **1,214** suspicious/rejected rows remain visible for investigation, and 1,362 project/segment candidates are shown unranked with deficiency reasons. History database: **no qualifying market-observation months** (the old “completed” snapshots were all rescore calculations). Run a full sale scrape and a fresh user-assisted rent cache before acting. See the remediation report: [docs/V3_1_REMEDIATION_REPORT.md](docs/V3_1_REMEDIATION_REPORT.md).
 
 ## Latest changes (December 2026)
+
+### v3.1 upgrade — evidence-qualified screening
+
+- Added explicit evidence states (`data_integrity_valid`, `semantic_price_status`, `project_identity_status`, `opportunity_eligible`, `price_reference_eligible`, `rent_estimate_eligible`, `investment_data_eligible`, `project_rank_eligible`, `material_review_required`, `verification_status`, `eligibility_reasons`) and one shared qualification function used by individual and project ranking.
+- Added provenance-aware price/area/bedroom parsing: raw primary/display/fallback prices, parser version, payload hash, source observation time, currency/payment frequency, semantic price types and sqm/sqft validation.
+- Split ACQUISITION and MARKET_REFERENCE searches; `include_price=False` now genuinely omits both price parameters and reference observations are stored separately.
+- Rebuilt rent storage around canonical project associations and subject-aware compatible-unit estimation (bedroom, layout, property type, ±20% inclusive area, freshness, independent rental units). MEDIUM/HIGH confidence only by default; the 5% haircut is applied once.
+- Added an independent reference engine with same-project/nearby-project hierarchy, transaction support when supplied, small-sample review, cluster-contamination review and order-invariant processing.
+- Made credibility clause-aware and multilingual; separated hard flags, unresolved semantics, anomalies, ordinary scarcity and material review. Added `data_integrity_audit.csv`, `rental_match_audit.csv`, `market_reference_comparables.csv` and retained rejected raw search cards.
+- Added evidence levels/freshness statuses, offline cache restore/expiry, 50/30/20 detail budget and validated AI price corrections (`verification.ai.auto_apply_corrected_price` default false).
+- Rebuilt project ranking as segment-first with agent concentration before the five-unit minimum, live-active/detail gates, per-unit and median gross-yield caps, positive-wealth requirements, unattractive/unresolved categories and near-median representatives.
+- Added `expected_collected_rent` tax mode, full wealth-creation decomposition, loan schedule reconciliation, capital efficiency, legacy bridges and new financial output fields.
+- Added qualified-history semantics, segment snapshots, collection coverage fields and adaptive extra rent pages within a request budget.
+- Added tests T01–T78 in `backend/tests/test_v31_remediation.py`; the complete suite now has **241 passing tests**.
 
 ### v3.0 upgrade — credibility, selective verification and project history
 
@@ -73,6 +87,10 @@ python scraper.py --skip-sale --refresh-rent
 # Recompute all metrics/CSVs from the existing databases, no network
 python scraper.py --rescore-only
 
+# Also collect separate market-reference asking prices without the RM100k–1m
+# acquisition budget filter (opt-in; bounded pages/budget)
+python scraper.py --scrape-reference
+
 # Recompute, inspect cached/selected detail pages and run selective DeepSeek
 # review when DEEPSEEK_API_KEY is available (no network if everything is cached)
 python scraper.py --rescore-only --verify-shortlist
@@ -112,7 +130,7 @@ Run commands from the project root or from `backend/`; the scripts resolve the p
           │               keyword search)       │
           └───────────────┬──────────────────────┘
                           ▼
-              join project + bedroom
+              canonical project identity + compatible whole-unit rent
                           │
              ┌────────────┴────────────┐
              ▼                         ▼
@@ -126,8 +144,13 @@ Run commands from the project root or from `backend/`; the scripts resolve the p
         unscored_sales_listings.csv (no clean rent / marketing-title cards)
         top_shortlist.csv          (v3 credible, active, positive-NW, top N)
         best_project_ranking.csv   (project medians + provisional history)
+        project_segment_ranking.csv (stable segment-level statistics)
+        opportunity_watchlist.csv  (unresolved but not invalid)
+        market_reference_comparables.csv (independent reference evidence)
+        data_integrity_audit.csv   (full provenance + rejection reasons)
+        rental_match_audit.csv     (compatible-rent trace)
         suspicious_listings.csv    (risk penalties + evidence)
-        project_history.csv        (monthly snapshots)
+        project_history.csv        (qualifying independent monthly observations)
         verification_audit.csv     (deterministic + detail + AI)
         all_rentals_listings.csv   (raw clean rent listings for traceback)
         area_progress.csv          (154 state-qualified areas, codes, counts)
@@ -136,39 +159,24 @@ Run commands from the project root or from `backend/`; the scripts resolve the p
 
 ### Collection details
 
-- **Sale pages:** district code when available, otherwise `freetext=<area>`; property types APT/CONDO/FLAT/SRES; RM100k–1m; built from 2009 onward (year filters roll forward with the current year).
-- **Rent pages:** direct `freetext=<project>` search, then strict project-name matching. We no longer re-scrape an entire district's rent pages once per project.
+- **Sale pages:** ACQUISITION uses district code when available, otherwise `freetext=<area>`; property types APT/CONDO/FLAT/SRES; RM100k–1m; built from 2009 onward. MARKET_REFERENCE omits the investor budget filter and writes to `sale_reference_listings`; it is never mixed into acquisition shortlists.
+- **Rent pages:** direct `freetext=<project>` search, then strict project/location matching. A subject-aware estimator requires whole-unit long-term monthly rentals, matching bedrooms/property/layout type, an inclusive ±20% floor-area band, freshness and independent rental units. Project-wide rent-PSF fallback is not a qualified estimate. Promising projects with insufficient high-confidence rent evidence may fetch additional pages within `scraper.adaptive_rent_request_budget`.
 - **Freshness:** sale state is resumed with `--resume`; completed areas are skipped. Rent projects are refreshed after `scraper.rent_cache_ttl_days` (default 31).
-- **De-duplication:** listing ID → URL → project+price+bedrooms+floor-area fingerprint. Checks happen before project statistics and scoring, so duplicates do not inflate competition counts or medians.
-- **Quality filters:** price/area/rent/region bounds, sale-vs-rent type codes, bedroom-group rent outlier removal, marketing-title detection. Unscored listings are retained in a separate CSV for audit.
+- **De-duplication:** confirmed duplicates are identical listing IDs, URLs or reliable physical-unit identifiers (explicit unit token/photo hash). Equal price/bedrooms/area is no longer a duplicate. Possible duplicates are reported, and conflicting equally credible prices are flagged rather than resolved by the cheapest ad or a score.
+- **Quality filters:** price semantics (whole-unit / starting / auction / deposit / instalment / rent / room-partial / unknown), currency and payment frequency, area-unit validation, bedroom-text preservation, sale-vs-rent type codes, canonical project identity, reference eligibility and freshness. Unscored/rejected observations remain in audit outputs; nothing is silently discarded.
 
 ## Current snapshot (16 December 2026)
 
-- 26,900 sale rows in the database → 19,260 after deduplication → **17,443 scored**, 1,817 unscored. Most unscored rows are "no comparable project rent" (1,593), marketing-title cards (216) or missing price/area (8).
-- **12,944 clean rent listings across 958 projects**; 15,201 listings passed the legacy confidence/gross-yield filters.
-- Deterministic credibility: 18,910 listings have no hard fraud/auction/room/invalid flag; 16,736 are `LOW`, 1,411 `MEDIUM`, 722 `HIGH`, 391 `CRITICAL`.
-- Stage-2 detail verification: **379** promising/suspicious pages inspected → **44 active**, **335 redirected/removed**, 0 fetch failures. Stage-3 reviewed 20 ambiguous candidates (cached after the first paid pass); **1 was AI-flagged** as `MISREPRESENTED`.
-- The AI-flagged listing was the old #1, **Star Residences Two at RM450,000** (ROI/guaranteed-occupancy/cashback claims and a 40%+ comparable-price gap). It remains in `all_sales_listings.csv` and `verification_audit.csv` for audit but is excluded from the default shortlist.
-- **15** live-active, credible, positive-net-worth listings passed all v3 default filters. The 20-slot cap is intentionally not filled with failed candidates.
-- Sale snapshot: 210 days old and only 47/154 state-qualified area entries covered. Project history has only one completed month, so all 637 project ranks are **provisional**.
-- The score compares listings mostly within the old 47-area sale universe; it cannot see current listings in the other 107 area entries or new launches. Verify agent reputation, tenancy, maintenance, valuation and transaction evidence before acting.
+- 26,900 sale rows in the database → 26,900 unique listing IDs retained by the corrected deduplication (no price/bedroom/area fingerprint collapse). **0 scored**, 26,900 unscored: the legacy rent observations have no recorded whole-unit/frequency semantics and the legacy sale rows lack many transaction/unit provenance fields, so v3.1 does not auto-qualify them.
+- **12,944 rent observations across 958 projects** were migrated and preserved for audit as `legacy_v2_unverified`. The migration is idempotent and creates `.v2-backup-*.db` / `.v3-backup-*.db` snapshots before changing the schema; legacy observations retain unknown whole-unit/frequency semantics and never auto-qualify.
+- Evidence states: **26,511** opportunity-eligible (unresolved, retained for investigation), **0** data-integrity-valid under the strict legacy snapshot, **0** rent-estimate-eligible, **0** investment-data-eligible, **0** project-rank-eligible, **877** material-review rows.
+- Deterministic credibility flags: 1,214 suspicious/rejected rows, comprising 25,688 `LOW`, 691 `MEDIUM`, 132 `HIGH` and 389 `CRITICAL` risk rows; these are ordering signals, not probabilities.
+- Cached Stage-2 detail evidence: **379** records restored with original timestamps → **44 active**, **335 inactive/redirected**; no new detail or AI calls were made by `--rescore-only`.
+- **0** default shortlist candidates, **0** ranked projects/segments, **0** qualifying historical months. All 1,362 project/segment candidates are exported unranked with exact qualification reasons.
+- The old v3.0 shortlist of 15 rows is historical only and is **not** a current v3.1 recommendation. The old Sunway/TRX-style anomalies are now excluded by mechanism: no compatible rent, no qualified reference, no active matched detail and no qualified history.
+- Sale snapshot: 210 days old; only 47/154 state-qualified area entries covered. The empty ranking is the correct outcome for this stale, incomplete snapshot. Obtain fresh sale and rent observations before ranking; never relax the gates merely to populate a top-20 table.
 
-Top 10 of 15 v3 default candidates (asking prices, current asking-rent medians, 5% rent haircut, estimated five-year monthly net worth):
-
-| # | Project | Price | Est. rent | Net cash flow | Net yield | 5-yr net worth / mo | Cred. | Adj. |
-|---:|---|---:|---:|---:|---:|---:|---:|---:|
-| 1 | Picasso Residence | RM775,000 | RM6,650 | +RM2,129 | 8.14% | +RM873 | 95 | 94.1 |
-| 2 | The Tropika | RM500,000 | RM5,699 | +RM2,490 | 10.82% | +RM1,360 | 95 | 94.1 |
-| 3 | Pavilion Ceylon Hill | RM800,000 | RM6,888 | +RM2,188 | 8.13% | +RM913 | 95 | 93.3 |
-| 4 | Megah Rise | RM600,000 | RM7,125 | +RM3,122 | 11.09% | +RM1,526 | 95 | 93.2 |
-| 5 | Isola | RM810,000 | RM7,600 | +RM2,756 | 8.93% | +RM1,311 | 95 | 92.7 |
-| 6 | Nadayu28 | RM900,000 | RM10,047 | +RM4,576 | 10.95% | +RM2,636 | 95 | 91.8 |
-| 7 | One Cochrane Residence | RM450,000 | RM3,800 | +RM1,091 | 7.76% | +RM371 | 95 | 86.5 |
-| 8 | The Tropika | RM630,000 | RM5,699 | +RM1,718 | 8.12% | +RM436 | 90 | 85.7 |
-| 9 | Sunway Geo Residence | RM350,000 | RM3,219 | +RM987 | 8.23% | +RM344 | 95 | 83.2 |
-| 10 | Idaman Residence | RM860,000 | RM6,175 | +RM1,352 | 6.73% | +RM258 | 95 | 79.3 |
-
-The Best Projects sheet currently ranks 637 projects with at least 5 credible sale units and 5 rental comparables; every project also lacks the required three months of history. The top-ranked Sunway Geo Residence has a 50% suspicious-listing rate and Project Credibility 70, and TRX Residences shows an implausible 85.5% median gross yield. Treat the current project ranking as a diagnostic/provisional preview, not a proven list. The individual default shortlist is the more defensible output. The complete transition analysis is in [docs/V3_RANKING_CHANGES_2026-12.md](docs/V3_RANKING_CHANGES_2026-12.md).
+See [docs/V3_1_REMEDIATION_REPORT.md](docs/V3_1_REMEDIATION_REPORT.md) for the full before/after counts, test results, migration evidence and remaining hypotheses.
 
 ## Financial definitions
 
@@ -177,45 +185,49 @@ All loan rates and cost percentages are annual unless noted.
 ```
 Gross yield      = annual estimated rent / purchase price
 Net yield        = net operating income / purchase price
-Cash-on-cash     = annual net cash flow after debt service / cash invested
-Net cash flow    = monthly rent - operating costs - monthly loan instalment
+Cash-on-cash     = annual after-tax cash flow after debt service / invested capital
+                   (invested capital includes acquisition costs and, for the
+                   v3.1 recurring metric, renovation/furnishing)
+Legacy net cash flow = monthly rent - operating costs (excluding sinking fund)
+                       - monthly loan instalment  [pre-tax, preserved]
+Recurring after-tax cash flow =
+                   expected collected rent - all recurring operating costs
+                   (including sinking fund) - mortgage - rental income tax
 Net operating income (NOI)
                  = monthly rent - maintenance - repairs - vacancy -
                    property tax/insurance - management/agent fee
 Cash invested    = down payment + transfer duty + loan stamp duty +
-                   SPA/loan legal fees + valuation
+                   SPA/loan legal fees + valuation (+ renovation where applicable)
 DSCR             = monthly NOI / monthly loan instalment
 ```
 
 Acquisition costs use standard Malaysian tiers: MOT 1% on the first RM100k, 2% on the next RM400k, 3% on the next RM500k, 4% above RM1m; loan stamp duty 0.5%; SRO-scale legal fees of 1.25% on the first RM500k and 1% thereafter (minimum RM500 per instrument), plus 8% SST; RM1,000 valuation estimate. First-home stamp-duty exemptions are **not** assumed.
 
-The core yield/cash-flow columns deliberately exclude investor-specific rental income tax, RPGT/capital-gains tax, renovation, furnishing and tenant-default costs. Rental income tax and an assumed renovation allowance are modelled only in the separate five-year net-worth column described below. Taxable rental income depends on residency and total income; set the owner marginal rate in `config.yaml` for your circumstances.
+The legacy pre-tax cash-flow columns deliberately exclude investor-specific rental income tax and renovation. The v3.1 recurring after-tax cash flow and five-year wealth-creation fields model rental income tax and an assumed renovation allowance separately. Taxable rental income depends on residency and total income; set the owner marginal rate in `config.yaml` for your circumstances. This is a modelling assumption, not personal tax advice.
 
-## Five-year net-worth column
+## Five-year wealth-creation column
 
-The second analysis column is the **average monthly net-worth improvement over months 1–60**, in ringgit:
+The second analysis column is the **average monthly modelled wealth creation over months 1–60**, in ringgit:
 
 ```
-Monthly net worth = rent
-                  - reducing-balance loan interest
-                  - operating costs (maintenance + sinking fund + vacancy +
-                    repairs + assessment tax + quit rent + insurance +
-                    management/tenant placement)
-                  - rental income tax
-                  - (acquisition costs + assumed renovation) / 60
+MortgagePayment_t = Interest_t + Principal_t
+PreTaxCF_t = CollectedRent_t - RecurringOperatingCosts_t - MortgagePayment_t
+AfterTaxCF_t = PreTaxCF_t - RentalIncomeTax_t
+WealthCreation_t = AfterTaxCF_t + Principal_t
+                   - (acquisition + renovation) / 60
 ```
 
-It deliberately does **not** subtract loan principal or the down payment: those convert cash into equity. Zero capital appreciation is assumed. The result allows negative values.
+It does **not** expense loan principal or the down payment: principal converts cash into equity, while the down payment is an asset swap. The wealth metric is a modelled wealth-creation measure, not IRR or CAGR, and not a claim about actual returns. Zero capital appreciation and no separately recognised renovation residual value are assumed. Negative values are allowed.
 
 Assumptions in `config.yaml` (`net_worth_5y`):
 
-- owner marginal rental-income tax: **25%** on positive taxable rental income after loan interest and eligible operating deductions. Vacancy is an economic buffer and is not tax-deductible; rental losses are ring-fenced at zero tax. Non-resident owners can switch to 30%;
+- owner marginal rental-income tax: **25%** on positive taxable rental income after loan interest and eligible operating deductions. The default `tax_model: expected_collected_rent` reduces expected receipts by the vacancy buffer once and does not double-count it as an expense. `full_contract_rent_conservative` reproduces legacy full-contract-rent taxation. Rental losses are ring-fenced at zero tax. Non-resident owners can switch to 30%;
 - sinking fund: **10%** of maintenance;
 - renovation/furnishing allowance: **RM30 psf**, spread with all acquisition costs over 60 months;
 - assessment tax, quit rent and insurance: the existing RM150/month combined cost in `costs.tax_insurance_monthly`;
 - loan: existing reducing-balance rate, tenure and LTV; 0% appreciation.
 
-`all_sales_listings.csv` has **17,421 numeric values** and **22 `MISSING — ...` flags** for implausible area/psf inputs; `unscored_sales_listings.csv` flags all **1,817** unscored rows rather than inventing rent or net worth. Top 20 rows are numeric.
+In the stale v3.1 snapshot, all 26,900 rows are unscored and therefore carry explicit `MISSING — ...` flags rather than invented rent, tax or wealth values.
 
 ## ChatGPT verification prompt column
 
@@ -269,52 +281,59 @@ The legacy `total_score` above is preserved for comparison. The v3 ranking uses:
 | Component | Weight |
 |---|---:|
 | Five-year average monthly net-worth improvement | 30% |
-| Net monthly cash flow | 20% |
+| Recurring after-tax cash flow | 20% |
 | Net rental yield | 15% |
 | Cash-on-cash return | 10% |
 | Rental market evidence (depth + confidence) | 10% |
 | Interest-rate stress resilience | 10% |
 | Connectivity + building-age proxy | 5% |
 
-`adjusted_score = revised_investment_score × credibility_score / 100`. The old below-market price reward is gone. Default `top_shortlist.csv` eligibility requires no hard credibility flag, rent confidence at least medium, positive five-year net worth, an active listing after detail verification, no AI rejection and gross yield at or below the 15% plausibility cap. Negative-NW rows and low-confidence/high-yield outliers stay in `all_sales_listings.csv` for audit. Project ranking uses the explicitly required five-sale-unit/five-rental thresholds and reports positive-rate, 25th-percentile and suspicious-rate columns rather than hiding negative-median projects.
+`adjusted_score = revised_investment_score × credibility_score / 100`. The old below-market price reward is gone. Default `top_shortlist.csv` eligibility requires shared `investment_data_eligible` (semantic whole-unit price, supported identity, active matched detail, MEDIUM/HIGH compatible rent, freshness, yield cap and no material review), positive five-year wealth creation and at least 60% positive wealth creation at project level. Negative-NW/unattractive data-qualified rows and unresolved opportunities remain in their own audit/watchlist outputs. Project ranking is segment-first and requires five independent units and five independent compatible rentals after agent/source concentration (40% cap; three known agents), live-active detail evidence, per-unit and median gross-yield caps, and a positive median wealth-creation requirement.
 
 ## Outputs
 
 | File | Description |
 |---|---|
-| `output/all_sales_listings.csv` | Scored sale listings with conservative rent, full cost/yield/cash-flow/stress metrics, scoring components, data-confidence notes, the ChatGPT verification prompt and five-year net-worth column |
-| `output/unscored_sales_listings.csv` | Listings without a clean comparable rent and marketing-title cards, with the reason, a verification prompt and an explicit `MISSING` net-worth flag |
-| `output/top_shortlist.csv` | Top credible, live-active, positive-net-worth listings sorted by v3 adjusted score (15 qualified in the current snapshot) |
-| `output/best_project_ranking.csv` | Project medians and historical-consistency ranking; current run is provisional |
+| `output/all_sales_listings.csv` | Scored sale listings with conservative compatible rent, full cost/yield/cash-flow/stress metrics, scoring components, evidence states, the ChatGPT verification prompt and five-year wealth-creation column |
+| `output/unscored_sales_listings.csv` | Listings without qualified rent or other required evidence; reason, prompt and explicit `MISSING` net-worth flag |
+| `output/top_shortlist.csv` | Top evidence-qualified, live-active, positive-wealth candidates (empty in the stale v3.1 snapshot) |
+| `output/best_project_ranking.csv` | Best project = strongest qualifying segment; all projects, including unranked candidates with exact reasons, remain visible |
+| `output/project_segment_ranking.csv` | Full stable segment table (project + bedrooms + layout + property class + fixed size band), ranked only when qualified |
+| `output/opportunity_watchlist.csv` | Unresolved but not invalid individual opportunities retained for investigation, never ranked |
+| `output/market_reference_comparables.csv` | Subject-level independent reference evidence: basis, counts, excluded IDs, reference PSF/price and anomaly |
+| `output/data_integrity_audit.csv` | Full provenance, parser decisions, identity, semantic classification, reference membership, eligibility and rejection reasons; retained rejected raw cards are appended |
+| `output/rental_match_audit.csv` | Compatible-rent subject match audit: sample counts, areas, estimators, confidence, matched IDs and exclusion reasons |
 | `output/suspicious_listings.csv` | Suspicious rows, risk penalties and supporting evidence |
-| `output/project_history.csv` | Monthly project performance (one latest completed run per month) |
-| `output/verification_audit.csv` | Deterministic, detail-page and AI verification results |
-| `output/rental_yield_v3.xlsx` | Optional workbook with a **Best Projects** sheet plus shortlist/suspicious/history/audit sheets |
-| `output/all_rentals_listings.csv` | Clean rent-listing trace, including project, rent, bedrooms, area, district, URL and scrape date |
-| `output/area_progress.csv` | All 154 state-qualified city entries with district code, listing count, page progress and completion |
-| `output/run_metadata.json` | Generation time, data-age ranges/warnings, config assumptions and market-data links |
+| `output/project_history.csv` | Qualifying independent monthly project/segment observations only |
+| `output/verification_audit.csv` | Deterministic, detail-page and AI verification results, including evidence level and freshness status |
+| `output/rental_yield_v3.xlsx` | Optional workbook with Best Projects (concise), Project Segments, Top Shortlist, Opportunity Watchlist, Project History, Data Quality, Suspicious Listings and Verification Audit sheets |
+| `output/all_rentals_listings.csv` | Raw rent observation trace with canonical project association, whole-unit/frequency semantics, source URL, agent and observation time |
+| `output/area_progress.csv` | State-qualified area coverage: district code, counts, coverage status, pages, rejected counts, search-parameter hash and observation time |
+| `output/run_metadata.json` | Generation time, data-age ranges/warnings, evidence-state counts, coverage, configuration hash and assumptions |
 
-Key CSV columns include `monthly_rent` (after the haircut), `rent_asking`, `rent_basis`, `rent_confidence`, `rent_sample_count`, `gross_yield_pct`, `net_yield_pct`, `cash_on_cash_return_pct`, `dscr`, `stress_net_monthly_cash_flow`, `total_acquisition_costs`, `cash_invested`, date stamps, `data_notes`, `credibility_score`, `risk_level`, `risk_reasons`, `risk_evidence`, `comparable_price`, `price_anomaly_pct`, `verification_status`, canonical project/unit IDs, `revised_investment_score`, `adjusted_score` and both legacy and v3 component scores.
+Key CSV columns include `monthly_rent` (qualified contract rent after the haircut applied exactly once), `raw_median_asking_rent`, `estimated_contract_rent`, `compatible_rent_count`, `independent_rent_count`, `rent_basis`, `rent_confidence`, `rent_estimate_eligible`, `rent_exclusion_reason`, `gross_yield_pct`, `net_yield_pct`, `cash_on_cash_return_pct`, `dscr`, `stress_net_monthly_cash_flow`, `recurring_after_tax_cash_flow`, `average_monthly_wealth_creation_5y`, `total_initial_cash_invested_including_renovation`, all acquisition-cost components, evidence states, `credibility_score`, `risk_level`, `risk_reasons`, `risk_evidence`, independent reference fields, verification evidence level/freshness, canonical project/unit IDs, legacy and v3 scores and `eligibility_reasons`. Project/segment rows additionally expose included and excluded sale listing IDs with reasons, compatible rental listing IDs, price-reference evidence IDs, tax model, rent haircut, model version and configuration hash for traceback.
 
-Stage-2 detail checks set `listing_status` (`active`/`inactive`), `live_price`, `listing_verified_at` and retain title/description/badges/details/agent fields; price/bedroom/area/project mismatches also lower credibility or become material-misrepresentation flags. A blank status means the row was not in the budgeted detail candidate set. The top shortlist is not padded to 20 if too few listings pass.
+Stage-2 detail checks set `listing_status` (`active`/`inactive`/`price_changed`) and `verification_freshness_status` (`ACTIVE`/`INACTIVE`/`PRICE_CHANGED`/`CHECK_FAILED`/`NOT_CHECKED`), retain the original detail timestamp and evidence, and distinguish `SEARCH_CARD_ONLY`, `LIVE_PAGE_ONLY`, `DETAIL_FIELDS_MATCHED`, `AGENT_CONFIRMED` and `DOCUMENT_CONFIRMED`. A URL being accessible is not proof of availability, achievability, seller authority or a signed tenancy. The top shortlist is not padded to 20 if too few listings pass.
 
 ## Configuration
 
 `backend/config.yaml` controls:
 
-- sale price/year filters, request delays and retry limits, keyword page cap;
-- rent cache TTL, direct-search page cap, rent sample thresholds;
+- sale price/year filters, request delays, retry limits, keyword page cap and adaptive rent-page budget;
+- rent cache TTL, direct-search page cap, adaptive page budget, compatible-area tolerances, confidence thresholds and estimator-disagreement threshold;
 - loan rate, stress rate, down payment, tenure;
 - maintenance fee tiers, repairs, vacancy, tax/insurance, management and tenant-placement costs;
 - acquisition-cost assumptions and SST;
-- five-year net-worth owner tax rate, sinking-fund share, renovation allowance and analysis window;
+- five-year net-worth owner tax rate, sinking-fund share, renovation allowance, analysis window, `tax_model` and the enforced zero-appreciation assumption;
 - rent haircut and shortlist confidence/size;
 - gross-yield plausibility cap and detail/AI verification budgets, cache TTL and candidate limits;
-- v3 investment weights, credibility penalty bands/groups, project-ranking weights/thresholds and optional stricter project guards;
+- v3 investment weights, credibility penalty bands/groups, project-ranking segment size bands, weights/thresholds, agent concentration and live-active/positive-wealth gates;
+- independent reference hierarchy counts/ages, small-sample discount, cluster ratios and cross-segment diagnostic ratio;
+- data-quality freshness/disagreement thresholds and verification detail/AI budgets (including `auto_apply_corrected_price: false`);
 - scoring weights, thresholds and area connectivity proxies;
 - market reference values and source links shown in `run_metadata.json`.
 
-Invalid weights fail fast. `config.yaml` is the single source of truth; no code changes are needed to tune assumptions.
+Invalid types, percentages, threshold ordering, contradictory settings and weights fail fast in `config_validation.py`. `config.yaml` is the single source of truth; the top-level `shortlist` section is authoritative and the overlapping legacy `ranking.shortlist` block is rejected.
 
 ## Configuration red flags to avoid
 

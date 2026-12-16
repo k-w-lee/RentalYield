@@ -115,7 +115,10 @@ class CacheTests(unittest.TestCase):
         return [
             {"id": i, "rent": rent, "bedrooms": 3, "area_sqft": area,
              "project_title": "Ken Bangsar", "district": "Bangsar",
-             "region": "Kuala Lumpur", "url": f"u{i}", "source_query": "Ken Bangsar"}
+             "region": "Kuala Lumpur", "url": f"u{i}", "source_query": "Ken Bangsar",
+             "whole_unit_status": "whole", "rental_frequency": "monthly",
+             "layout_type": "standard", "property_type": "Condominium",
+             "observed_at": "2026-12-16T00:00:00Z"}
             for i, (rent, area) in enumerate(
                 [(2800, 1000), (3000, 1000), (3200, 1000), (3100, 1000), (2900, 1000)]
             )
@@ -125,17 +128,26 @@ class CacheTests(unittest.TestCase):
         rp.replace_project_rents(self.db, "Ken Bangsar", self._listings())
         lookup = rp.RentLookup(self.db)
         result = lookup.lookup("Ken Bangsar", 3, 1000)
-        self.assertEqual(result["monthly_rent"], 3000.0)
-        self.assertEqual(result["rent_basis"], "bedroom_median")
+        # v3.1: monthly_rent is the qualified contract estimate after the
+        # configured 5% haircut; the raw asking median is exported separately.
+        self.assertEqual(result["raw_median_asking_rent"], 3000.0)
+        self.assertEqual(result["monthly_rent"], 2850.0)
+        self.assertEqual(result["rent_haircut_pct"], 5.0)
+        self.assertEqual(result["rent_basis"], "compatible_direct_median")
         self.assertEqual(result["rent_confidence"], "high")
-        self.assertEqual(result["rent_sample_count"], 5)
+        self.assertEqual(result["compatible_rent_count"], 5)
+        self.assertEqual(result["independent_rent_count"], 5)
 
     def test_missing_bedroom_uses_psf_not_project_all_bedroom_median(self):
+        # Previous contract used a project rent-PSF fallback for a missing
+        # bedroom group.  v3.1 T28: cross-bedroom fallback is indicative only
+        # and never a qualified estimate.
         rp.replace_project_rents(self.db, "Ken Bangsar", self._listings())
         lookup = rp.RentLookup(self.db, min_psf_comparables=3)
         result = lookup.lookup("Ken Bangsar", 2, 800)
-        self.assertEqual(result["rent_basis"], "psf_fallback")
-        self.assertEqual(result["monthly_rent"], 2400.0)  # median psf 3.0 * 800
+        self.assertIsNone(result["monthly_rent"])
+        self.assertEqual(result["rent_confidence"], "none")
+        self.assertIn("bedroom_mismatch", result["rent_exclusion_reason"])
 
     def test_no_psf_data_means_no_rent_for_known_bedroom(self):
         listings = self._listings()
@@ -146,7 +158,7 @@ class CacheTests(unittest.TestCase):
         no_area = lookup.lookup("Ken Bangsar", 2, 800)
         self.assertIsNone(no_area["monthly_rent"])
         unknown_bed = lookup.lookup("Ken Bangsar", None, 800)
-        self.assertEqual(unknown_bed["monthly_rent"], 3000.0)
+        self.assertIsNone(unknown_bed["monthly_rent"])
 
     def test_large_unknown_bedroom_needs_exact_comp(self):
         rp.replace_project_rents(self.db, "Ken Bangsar", self._listings())
@@ -156,12 +168,17 @@ class CacheTests(unittest.TestCase):
 
     def test_single_comparable_is_low_confidence(self):
         one = [{"id": 1, "rent": 2800, "bedrooms": 3, "area_sqft": 1000,
-                "project_title": "Single", "url": "u", "source_query": "Single"}]
+                "project_title": "Single", "url": "u", "source_query": "Single",
+                "whole_unit_status": "whole", "rental_frequency": "monthly",
+                "layout_type": "standard", "observed_at": "2026-12-16T00:00:00Z"}]
         rp.replace_project_rents(self.db, "Single", one)
         lookup = rp.RentLookup(self.db)
         result = lookup.lookup("Single", 3, 1000)
-        self.assertEqual(result["rent_confidence"], "low")
-        self.assertEqual(result["rent_sample_count"], 1)
+        # v3.1 confidence: one independent compatible unit is INDICATIVE and
+        # cannot produce a qualified financial estimate.
+        self.assertEqual(result["rent_confidence"], "indicative")
+        self.assertEqual(result["independent_rent_count"], 1)
+        self.assertIsNone(result["monthly_rent"])
 
     def test_ttl_freshness(self):
         rp.replace_project_rents(self.db, "Ken Bangsar", self._listings())
@@ -205,7 +222,10 @@ class MigrationTests(unittest.TestCase):
 
             conn = sqlite3.connect(db)
             try:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+                self.assertEqual(
+                    conn.execute("PRAGMA user_version").fetchone()[0],
+                    rp.SCHEMA_VERSION,
+                )
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM rent_cache").fetchone()[0], 0)
                 tables = {row[0] for row in conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table'"
