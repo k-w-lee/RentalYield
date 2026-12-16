@@ -38,10 +38,14 @@ from tqdm import tqdm
 
 import analysis_columns as analysis
 import discover_districts as dd
+import env_utils
+import history as history_mod
 import loan as loan_mod
 import pg_common as pgb
+import project_ranking
 import rent_proxy as rp
 import score as score_mod
+import v3_pipeline
 
 log = logging.getLogger(__name__)
 
@@ -57,6 +61,10 @@ ALL_SALES_CSV = OUTPUT_DIR / "all_sales_listings.csv"
 UNSCORED_SALES_CSV = OUTPUT_DIR / "unscored_sales_listings.csv"
 ALL_RENTALS_CSV = OUTPUT_DIR / "all_rentals_listings.csv"
 SHORTLIST_CSV = OUTPUT_DIR / "top_shortlist.csv"
+BEST_PROJECTS_CSV = OUTPUT_DIR / "best_project_ranking.csv"
+SUSPICIOUS_CSV = OUTPUT_DIR / "suspicious_listings.csv"
+PROJECT_HISTORY_CSV = OUTPUT_DIR / "project_history.csv"
+VERIFICATION_AUDIT_CSV = OUTPUT_DIR / "verification_audit.csv"
 AREA_PROGRESS_CSV = OUTPUT_DIR / "area_progress.csv"
 RUN_METADATA_JSON = OUTPUT_DIR / "run_metadata.json"
 
@@ -91,6 +99,9 @@ def load_config() -> dict:
         config = yaml.safe_load(handle) or {}
     weights = config.get("scoring", {}).get("weights", {})
     score_mod.validate_weights(weights)
+    score_mod.validate_investment_weights(
+        config.get("ranking", {}).get("weights", {}),
+    )
     for section in ("scraper", "loan", "costs", "scoring"):
         if not isinstance(config.get(section), dict):
             raise ValueError(f"config.yaml missing section: {section}")
@@ -160,12 +171,14 @@ def create_state_schema(db_path: str) -> None:
                 listing_agent TEXT,
                 listing_region TEXT,
                 listing_district TEXT,
+                listing_meta_json TEXT,
                 scraped_at TEXT
             );
         """)
 
         for column, definition in (
             ("listing_region", "TEXT"), ("listing_district", "TEXT"),
+            ("listing_meta_json", "TEXT"),
         ):
             if column not in _table_columns(conn, "sale_listings"):
                 conn.execute(f"ALTER TABLE sale_listings ADD COLUMN {column} {definition}")
@@ -287,6 +300,7 @@ def upsert_sale_listings(
             item.get("build_year"), item.get("property_type", ""),
             item.get("tenure", ""), item.get("listing_agent", ""),
             item.get("listing_region", ""), item.get("listing_district", ""),
+            item.get("listing_meta_json", ""),
             when,
         )
         for item in listings
@@ -297,10 +311,10 @@ def upsert_sale_listings(
             conn.executemany(
                 """INSERT INTO sale_listings
                    (listing_id, listing_url, project_name, price, area_sqft,
-                    bedrooms, bathrooms, address, state, area_name, district_code,
-                    build_year, property_type, tenure, listing_agent,
-                    listing_region, listing_district, scraped_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   bedrooms, bathrooms, address, state, area_name, district_code,
+                   build_year, property_type, tenure, listing_agent,
+                    listing_region, listing_district, listing_meta_json, scraped_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(listing_id) DO UPDATE SET
                     listing_url=excluded.listing_url,
                     project_name=excluded.project_name,
@@ -318,6 +332,7 @@ def upsert_sale_listings(
                     listing_agent=excluded.listing_agent,
                     listing_region=excluded.listing_region,
                     listing_district=excluded.listing_district,
+                    listing_meta_json=excluded.listing_meta_json,
                     scraped_at=excluded.scraped_at""",
                 rows,
             )
@@ -438,6 +453,17 @@ def parse_sale_listing(
 
         agent_info = listing_data.get("agent", {}) or {}
         agent_name = agent_info.get("name", "") if isinstance(agent_info, dict) else ""
+        listing_meta = {
+            "listing_title": str(listing_data.get("localizedTitle") or "").strip(),
+            "badges": listing_data.get("badges") or [],
+            "features": listing_data.get("listingFeatures") or [],
+            "price_pretty": listing_data.get("pricePretty"),
+            "price_type": (standard.get("priceType") or ""),
+            "agent": agent_info,
+            "agent_agency": agent_info.get("agencyName") if isinstance(agent_info, dict) else "",
+            "agent_license": agent_info.get("license") if isinstance(agent_info, dict) else "",
+            "agent_verified": agent_info.get("isVerified") if isinstance(agent_info, dict) else None,
+        }
 
         return {
             "listing_id": listing_id,
@@ -457,6 +483,9 @@ def parse_sale_listing(
             "listing_agent": agent_name,
             "listing_region": region,
             "listing_district": (standard.get("districtText") or ""),
+            "listing_meta_json": json.dumps(
+                listing_meta, ensure_ascii=False, separators=(",", ":"),
+            ),
         }
     except Exception as exc:
         log.warning("Failed to parse sale listing: %s", exc)
@@ -837,10 +866,33 @@ def _confidence_rank(confidence: str) -> int:
     return {"none": 0, "low": 1, "medium": 2, "high": 3}.get(confidence, 0)
 
 
+def _listing_meta_fields(item: Mapping[str, Any]) -> dict[str, Any]:
+    """Search-card metadata retained for v3 credibility checks."""
+    meta: dict[str, Any] = {}
+    raw = item.get("listing_meta_json")
+    if raw:
+        try:
+            meta = json.loads(raw) if isinstance(raw, str) else raw
+        except (TypeError, ValueError):
+            meta = {}
+    agent = meta.get("agent") if isinstance(meta.get("agent"), dict) else {}
+    return {
+        "listing_title": meta.get("listing_title") or item.get("project_name", ""),
+        "listing_badges": meta.get("badges") or [],
+        "listing_features": meta.get("features") or [],
+        "listing_meta_json": raw or "",
+        "price_pretty": meta.get("price_pretty") or "",
+        "price_type": meta.get("price_type") or "",
+        "agent_agency": meta.get("agent_agency") or agent.get("agencyName") or "",
+        "agent_license": meta.get("agent_license") or agent.get("license") or "",
+        "agent_verified": meta.get("agent_verified", agent.get("isVerified")),
+    }
+
+
 def _base_unscored(item: dict, reason: str) -> dict:
     price = _num(item.get("price"))
     area = _num(item.get("area_sqft"))
-    return {
+    row = {
         "unscored_reason": reason,
         "project_name": item.get("project_name", ""),
         "address": item.get("address", ""),
@@ -860,7 +912,25 @@ def _base_unscored(item: dict, reason: str) -> dict:
         "url": item.get("listing_url", ""),
         "listing_agent": item.get("listing_agent", ""),
         "sale_scraped_at": item.get("scraped_at", ""),
+        "canonical_project_id": "",
+        "canonical_unit_id": "",
+        "credibility_score": None,
+        "risk_level": "",
+        "risk_reasons": "",
+        "risk_evidence": "",
+        "comparable_price": None,
+        "comparable_psf": None,
+        "comparable_count": 0,
+        "price_anomaly_pct": None,
+        "credibility_eligible": "",
+        "requires_manual_verification": "",
+        "verification_status": "",
+        "verification_source": "",
+        "verification_checked_at": "",
+        "default_shortlist_eligible": "no",
     }
+    row.update(_listing_meta_fields(item))
+    return row
 
 
 def calculate_all_metrics(
@@ -1117,6 +1187,36 @@ def calculate_all_metrics(
             "sale_scraped_at": item.get("scraped_at", ""),
             "rent_scraped_at": rent.get("rent_data_as_of", ""),
         }
+        result.update(_listing_meta_fields(item))
+        result.update({
+            "canonical_project_id": "",
+            "canonical_unit_id": "",
+            "credibility_score": None,
+            "risk_level": "",
+            "risk_reasons": "",
+            "risk_evidence": "",
+            "comparable_price": None,
+            "comparable_psf": None,
+            "comparable_count": 0,
+            "price_anomaly_pct": None,
+            "credibility_eligible": "",
+            "requires_manual_verification": "",
+            "verification_status": "",
+            "verification_source": "",
+            "verification_checked_at": "",
+            "revised_investment_score": None,
+            "adjusted_score": None,
+            "net_worth_5y_score": None,
+            "cash_flow_v3_score": None,
+            "net_yield_v3_score": None,
+            "cash_on_cash_score": None,
+            "rental_evidence_score": None,
+            "stress_resilience_score": None,
+            "connectivity_age_score": None,
+            "default_shortlist_eligible": "no",
+            "price_original": price,
+            "price_corrected_by_ai": "no",
+        })
         analysis.add_analysis_columns(result, config)
         results.append(result)
 
@@ -1159,6 +1259,17 @@ SCORED_FIELDS = [
     "listing_id", "url", "listing_agent", "listing_status", "live_price",
     "listing_verified_at", "sale_scraped_at", "rent_scraped_at",
     analysis.PROMPT_COLUMN, analysis.NET_WORTH_COLUMN,
+    "canonical_project_id", "canonical_unit_id", "listing_title",
+    "agent_agency", "agent_license", "agent_verified",
+    "credibility_score", "risk_level", "risk_reasons", "risk_evidence",
+    "comparable_price", "comparable_psf", "comparable_count", "price_anomaly_pct",
+    "credibility_eligible", "requires_manual_verification",
+    "verification_status", "verification_source", "verification_checked_at",
+    "net_worth_monthly", "revised_investment_score", "adjusted_score",
+    "net_worth_5y_score", "cash_flow_v3_score", "net_yield_v3_score",
+    "cash_on_cash_score", "rental_evidence_score", "stress_resilience_score",
+    "connectivity_age_score", "default_shortlist_eligible",
+    "price_original", "price_corrected_by_ai",
 ]
 
 UNSCORED_FIELDS = [
@@ -1167,6 +1278,12 @@ UNSCORED_FIELDS = [
     "bedrooms", "bathrooms", "build_year", "property_type", "tenure",
     "listing_id", "url", "listing_agent", "sale_scraped_at",
     analysis.PROMPT_COLUMN, analysis.NET_WORTH_COLUMN,
+    "canonical_project_id", "canonical_unit_id", "listing_title",
+    "credibility_score", "risk_level", "risk_reasons", "risk_evidence",
+    "comparable_price", "comparable_psf", "comparable_count", "price_anomaly_pct",
+    "credibility_eligible", "requires_manual_verification",
+    "verification_status", "verification_source", "verification_checked_at",
+    "default_shortlist_eligible",
 ]
 
 
@@ -1281,6 +1398,7 @@ def write_area_progress_csv(
 def write_run_metadata(
     config: dict, scored: list[dict], unscored: list[dict],
     shortlist: list[dict] | None = None,
+    v3_result: dict | None = None,
 ) -> None:
     def _range(values: list[str]) -> dict:
         clean = sorted(value for value in values if value)
@@ -1317,11 +1435,15 @@ def write_run_metadata(
         if status:
             status_counts[status] = status_counts.get(status, 0) + 1
     shortlist = shortlist or []
+    v3_result = v3_result or {}
     metadata = {
         "generated_at": utc_now_iso(),
         "scored_listings": len(scored),
         "unscored_listings": len(unscored),
         "shortlist_eligible": sum(1 for row in scored if row.get("shortlist_eligible") == "yes"),
+        "default_shortlist_eligible": sum(
+            1 for row in scored if row.get("default_shortlist_eligible") == "yes"
+        ),
         "sale_scraped_at": sale_range,
         "rent_scraped_at": rent_range,
         "sale_data_age_days": _age_days(sale_range["max"]),
@@ -1332,6 +1454,27 @@ def write_run_metadata(
         "rent_listings_in_cache": rent_rows,
         "rent_projects_with_data": rent_projects_with_data,
         "live_verification": status_counts,
+        "v3": {
+            "run_id": v3_result.get("run_id"),
+            "snapshot_date": v3_result.get("snapshot_date"),
+            "credibility_eligible": sum(
+                1 for row in scored + unscored if row.get("credibility_eligible") == "yes"
+            ),
+            "risk_levels": {
+                level: sum(
+                    1 for row in scored + unscored if row.get("risk_level") == level
+                )
+                for level in ("LOW", "MEDIUM", "HIGH", "CRITICAL")
+            },
+            "detail_counts": v3_result.get("detail_counts", {}),
+            "suspicious_rows": len(v3_result.get("suspicious_rows") or []),
+            "project_rows": len(v3_result.get("project_rows") or []),
+            "project_ranked": v3_result.get("project_ranked", 0),
+            "project_provisional": v3_result.get("project_provisional", 0),
+            "history_database": str(PROJECT_ROOT / config.get("history", {}).get(
+                "database", "market_history.db",
+            )),
+        },
         "analysis_columns": {
             "prompt": analysis.PROMPT_COLUMN,
             "net_worth": analysis.NET_WORTH_COLUMN,
@@ -1354,6 +1497,10 @@ def write_run_metadata(
             "rent": config.get("rent", {}),
             "shortlist": config.get("shortlist", {}),
             "scoring": config.get("scoring", {}),
+            "ranking": config.get("ranking", {}),
+            "credibility": config.get("credibility", {}),
+            "project_ranking": config.get("project_ranking", {}),
+            "verification": config.get("verification", {}),
         },
     }
     if (metadata["sale_data_age_days"] or 0) > 30:
@@ -1374,6 +1521,20 @@ def write_run_metadata(
             "Top shortlist has not been live-verified; use --verify-shortlist "
             "before contacting agents."
         )
+    if not shortlist:
+        metadata["warnings"].append(
+            "No live-active, credible, positive-net-worth default shortlist candidates "
+            "were found. Review suspicious/audit outputs and consider deeper verification."
+        )
+    if v3_result and not v3_result.get("project_ranked"):
+        metadata["warnings"].append(
+            "No project met the current five-sale-unit/five-rental evidence threshold."
+        )
+    elif v3_result:
+        metadata["warnings"].append(
+            "Project ranking is provisional: historical consistency needs at least "
+            "3 independent completed monthly snapshots (6+ for stronger confidence)."
+        )
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     with open(RUN_METADATA_JSON, "w", encoding="utf-8") as handle:
         json.dump(metadata, handle, indent=2, default=str)
@@ -1389,6 +1550,7 @@ def print_summary(scored: list[dict], shortlist: list[dict], unscored: list[dict
     print(f"  Scored listings:         {len(scored):,}")
     print(f"  Unscored (no clean rent):{len(unscored):,}")
     print(f"  Shortlist eligible:      {sum(1 for r in scored if r['shortlist_eligible'] == 'yes'):,}")
+    print(f"  v3 default eligible:     {sum(1 for r in scored if r.get('default_shortlist_eligible') == 'yes'):,}")
     print(f"  Positive cash flow:      {sum(1 for r in scored if r['net_monthly_cash_flow'] > 0):,}")
     sale_dates = sorted(str(row.get("sale_scraped_at") or "") for row in scored if row.get("sale_scraped_at"))
     rent_dates = sorted(str(row.get("rent_scraped_at") or "") for row in scored if row.get("rent_scraped_at"))
@@ -1399,12 +1561,13 @@ def print_summary(scored: list[dict], shortlist: list[dict], unscored: list[dict
     print(f"\n{'─' * 78}")
     print("  TOP SHORTLIST")
     print(f"{'─' * 78}")
-    print(f"  {'#':>3}  {'Score':>6}  {'Project':<28}  {'Price':>9}  {'Rent':>7}  "
+    print(f"  {'#':>3}  {'Adj':>5}  {'Cred':>4}  {'Project':<28}  {'Price':>9}  {'Rent':>7}  "
           f"{'Cash Flow':>9}  {'Net Yield':>8}  {'Conf':<6}")
     for idx, row in enumerate(shortlist, 1):
         cf = row.get("net_monthly_cash_flow") or 0
         print(
-            f"  {idx:>3}  {row['total_score']:>6.2f}  {row['project_name'][:28]:<28}  "
+            f"  {idx:>3}  {row.get('adjusted_score', 0):>5.1f}  "
+            f"{row.get('credibility_score', 0):>4.0f}  {row['project_name'][:28]:<28}  "
             f"RM{row['price']:>7,.0f}  RM{row['monthly_rent']:>5,.0f}  "
             f"{'+' if cf >= 0 else '-'}RM{abs(cf):>4,.0f}  "
             f"{row['net_yield_pct']:>7.2f}%  {row['rent_confidence'][:6]:<6}"
@@ -1499,27 +1662,43 @@ def run_scraper(
 
     log.info("Phase D/E: scoring, ranking and writing outputs...")
     scored, unscored = calculate_all_metrics(str(STATE_DB), config)
-    scored.sort(key=lambda row: row.get("total_score", 0), reverse=True)
+    history_db = str(PROJECT_ROOT / config.get("history", {}).get(
+        "database", "market_history.db",
+    ))
+    run_started_at = utc_now_iso()
+    v3_result = v3_pipeline.process_v3(
+        scored, unscored, config,
+        state_db=str(STATE_DB), rent_db=str(RENT_CACHE_DB),
+        history_db=history_db, scraper=scraper,
+        verify_shortlist=verify_shortlist, rescore_only=rescore_only,
+        run_id=history_mod.new_run_id(),
+        snapshot_date=history_mod.snapshot_date_today(),
+        started_at=run_started_at,
+        mode="rescore" if rescore_only else "full",
+    )
+    shortlist = v3_result["shortlist"]
+    scored.sort(key=lambda row: (
+        float(row.get("_adjusted_score_raw") or 0.0),
+        float(row.get("_revised_investment_score_raw") or 0.0),
+        1 if row.get("default_shortlist_eligible") == "yes" else 0,
+    ), reverse=True)
     unscored.sort(key=lambda row: (row.get("state") or "", row.get("area_name") or "",
                                   row.get("project_name") or ""))
-
-    shortlist_size = int(config.get("shortlist", {}).get("size", 20))
-    eligible = [row for row in scored if row.get("shortlist_eligible") == "yes"]
-    if verify_shortlist:
-        shortlist_cfg = config.get("shortlist", {})
-        log.info("Verifying top shortlist candidates against live listing pages...")
-        shortlist, verification_counts = select_verified_shortlist(
-            eligible, scraper, shortlist_size,
-            max_checks=int(shortlist_cfg.get("max_verification_checks", 300)),
-            delay=float(shortlist_cfg.get("verification_delay_seconds", 0.5)),
-        )
-        log.info("Live verification summary: %s", verification_counts)
-    else:
-        shortlist = eligible[:shortlist_size]
 
     write_csv(scored, ALL_SALES_CSV, SCORED_FIELDS)
     write_csv(unscored, UNSCORED_SALES_CSV, UNSCORED_FIELDS)
     write_csv(shortlist, SHORTLIST_CSV, SCORED_FIELDS)
+    write_csv(v3_result["project_rows"], BEST_PROJECTS_CSV, project_ranking.PROJECT_COLUMNS)
+    write_csv(
+        v3_result["suspicious_rows"], SUSPICIOUS_CSV,
+        v3_pipeline.SUSPICIOUS_FIELDS,
+    )
+    write_csv(
+        v3_result["project_history_rows"], PROJECT_HISTORY_CSV,
+        ["Snapshot Month"] + project_ranking.PROJECT_COLUMNS,
+    )
+    audit_fields = list(v3_result["verification_audit_rows"][0].keys()) if v3_result["verification_audit_rows"] else []
+    write_csv(v3_result["verification_audit_rows"], VERIFICATION_AUDIT_CSV, audit_fields)
     write_rent_listings_csv(str(RENT_CACHE_DB), ALL_RENTALS_CSV)
 
     # On rescore-only runs, recover codes already stored on sale listings.
@@ -1538,7 +1717,7 @@ def run_scraper(
     write_area_progress_csv(
         str(STATE_DB), str(RENT_CACHE_DB), str(CITIES_FILE), city_codes,
     )
-    write_run_metadata(config, scored, unscored, shortlist)
+    write_run_metadata(config, scored, unscored, shortlist, v3_result)
     print_summary(scored, shortlist, unscored)
     log.info("Scraper run complete.")
 
@@ -1564,12 +1743,14 @@ def main() -> None:
     parser.add_argument("--rescore-only", action="store_true",
                         help="No network: recalculate all metrics and outputs from existing DB")
     parser.add_argument("--verify-shortlist", action="store_true",
-                        help="Fetch candidate listing pages and keep only live, "
-                             "unchanged-price listings in top_shortlist.csv")
+                        help="Fetch budgeted candidate detail pages even during "
+                             "--rescore-only, then run selective DeepSeek review "
+                             "when a key is configured")
     parser.add_argument("--verbose", "-v", action="store_true",
                         help="Verbose debug logging")
     args = parser.parse_args()
 
+    env_utils.load_dotenv(PROJECT_ROOT / ".env")
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",

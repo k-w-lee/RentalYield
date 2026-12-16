@@ -20,6 +20,16 @@ WEIGHT_KEYS = (
     "building_quality",
 )
 
+INVESTMENT_WEIGHT_KEYS = (
+    "net_worth_5y",
+    "net_monthly_cash_flow",
+    "net_rental_yield",
+    "cash_on_cash",
+    "rental_evidence",
+    "stress_resilience",
+    "connectivity_age",
+)
+
 
 def validate_weights(weights: Mapping[str, float]) -> None:
     """Ensure all seven weights exist, are non-negative and sum to 1."""
@@ -35,6 +45,22 @@ def validate_weights(weights: Mapping[str, float]) -> None:
     total = sum(float(weights[key]) for key in WEIGHT_KEYS)
     if abs(total - 1.0) > 1e-6:
         raise ValueError(f"Scoring weights must sum to 1.0, got {total:.6f}")
+
+
+def validate_investment_weights(weights: Mapping[str, float]) -> None:
+    """Validate the v3 credibility-adjusted investment weights."""
+    missing = [key for key in INVESTMENT_WEIGHT_KEYS if key not in weights]
+    if missing:
+        raise ValueError(f"Missing investment weights: {', '.join(missing)}")
+    extra = sorted(set(weights) - set(INVESTMENT_WEIGHT_KEYS))
+    if extra:
+        raise ValueError(f"Unknown investment weights: {', '.join(extra)}")
+    for key in INVESTMENT_WEIGHT_KEYS:
+        if float(weights[key]) < 0:
+            raise ValueError(f"Investment weight {key!r} cannot be negative")
+    total = sum(float(weights[key]) for key in INVESTMENT_WEIGHT_KEYS)
+    if abs(total - 1.0) > 1e-6:
+        raise ValueError(f"Investment weights must sum to 1.0, got {total:.6f}")
 
 
 def _linear_score(value: float, perfect: float, zero: float) -> float:
@@ -57,6 +83,77 @@ def score_net_yield(net_yield_pct: float, perfect: float = 3.0) -> float:
     high-rise net-yield range (roughly 1.5%-3%) rather than the old 6% target.
     """
     return _linear_score(net_yield_pct, perfect, 0.0)
+
+
+def score_net_worth(monthly_net_worth: float | None, perfect: float = 500.0) -> float:
+    """Five-year average monthly net-worth improvement: 0 -> 0, perfect -> 10."""
+    if monthly_net_worth is None:
+        return 0.0
+    return _linear_score(monthly_net_worth, perfect, 0.0)
+
+
+def score_cash_on_cash(cash_on_cash_pct: float | None, perfect: float = 10.0) -> float:
+    if cash_on_cash_pct is None:
+        return 0.0
+    return _linear_score(cash_on_cash_pct, perfect, 0.0)
+
+
+def score_stress_resilience(
+    stress_dscr: float | None,
+    perfect: float = 1.25,
+    zero: float = 0.75,
+) -> float:
+    """Reducing-rate stress debt-service resilience.
+
+    A cash buyer has no debt-service risk and receives full credit. A DSCR at
+    or above ``perfect`` gets 10; at or below ``zero`` gets 0.
+    """
+    if stress_dscr is None:
+        return 10.0
+    return _linear_score(stress_dscr, perfect, zero)
+
+
+def score_rental_evidence(
+    rent_listing_count: int,
+    confidence: str | None,
+    *,
+    full_credit_count: int = 20,
+    confidence_scores: Mapping[str, float] | None = None,
+    depth_weight: float = 0.60,
+    confidence_weight: float = 0.40,
+) -> float:
+    """Combine rental depth with rent-comparable confidence.
+
+    This differs from the v2 demand proxy by explicitly penalising low
+    confidence/psf-fallback rental evidence, not just counting listings.
+    """
+    if full_credit_count <= 0:
+        raise ValueError("full_credit_count must be positive")
+    depth = min(10.0, 10.0 * max(int(rent_listing_count), 0) / full_credit_count)
+    scores = {
+        "high": 10.0, "medium": 7.0, "low": 3.0, "none": 0.0,
+    }
+    if confidence_scores:
+        scores.update({str(k).lower(): float(v) for k, v in confidence_scores.items()})
+    conf = scores.get(str(confidence or "none").lower(), 0.0)
+    total_weight = depth_weight + confidence_weight
+    if total_weight <= 0:
+        return 0.0
+    return (depth * depth_weight + conf * confidence_weight) / total_weight
+
+
+def score_connectivity_age(
+    mrt_score: float,
+    age_score: float,
+    *,
+    mrt_weight: float = 0.60,
+    age_weight: float = 0.40,
+) -> float:
+    total = mrt_weight + age_weight
+    if total <= 0:
+        return 0.0
+    return (max(0.0, min(10.0, mrt_score)) * mrt_weight
+            + max(0.0, min(10.0, age_score)) * age_weight) / total
 
 
 def score_rental_demand(
@@ -146,17 +243,60 @@ def compute_weighted_score(
     return round(total, 2)
 
 
+def compute_investment_score(
+    *,
+    net_worth_score: float,
+    cash_flow_score: float,
+    net_yield_score: float,
+    cash_on_cash_score: float,
+    rental_evidence_score: float,
+    stress_resilience_score: float,
+    connectivity_age_score: float,
+    weights: Mapping[str, float],
+) -> float:
+    """Return unrounded v3 investment score on a 0-100 scale.
+
+    Component scores are 0-10; the result is 10 x the weighted sum so it is
+    directly comparable to a 0-100 credibility score for multiplication.
+    """
+    validate_investment_weights(weights)
+    total = (
+        net_worth_score * float(weights["net_worth_5y"])
+        + cash_flow_score * float(weights["net_monthly_cash_flow"])
+        + net_yield_score * float(weights["net_rental_yield"])
+        + cash_on_cash_score * float(weights["cash_on_cash"])
+        + rental_evidence_score * float(weights["rental_evidence"])
+        + stress_resilience_score * float(weights["stress_resilience"])
+        + connectivity_age_score * float(weights["connectivity_age"])
+    )
+    return total * 10.0
+
+
+def compute_adjusted_score(revised_investment_score: float, credibility_score: float) -> float:
+    """Credibility-adjusted ranking score (0-100)."""
+    return float(revised_investment_score) * max(0.0, min(100.0, float(credibility_score))) / 100.0
+
+
 __all__ = [
     "WEIGHT_KEYS",
+    "INVESTMENT_WEIGHT_KEYS",
     "validate_weights",
+    "validate_investment_weights",
     "score_cash_flow",
     "score_net_yield",
+    "score_net_worth",
+    "score_cash_on_cash",
+    "score_stress_resilience",
+    "score_rental_evidence",
+    "score_connectivity_age",
     "score_rental_demand",
     "score_price_vs_similar",
     "score_mrt_access",
     "score_competition",
     "score_building_quality",
     "compute_weighted_score",
+    "compute_investment_score",
+    "compute_adjusted_score",
 ]
 
 

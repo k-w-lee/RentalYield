@@ -266,6 +266,25 @@ def _prompt_for_scored(
         f"{_money(nw_result['total_capex'])} acquisition+renovation, "
         f"= {_money(nw_result['rounded_monthly_net_worth_improvement'])}/month average"
     )
+    v3_clause = ""
+    if row.get("credibility_score") is not None:
+        evidence = _clean(row.get("risk_evidence"))
+        v3_clause = (
+            f"Marketplace credibility engine: score "
+            f"{_clean(row.get('credibility_score'))}/100, risk "
+            f"{_clean(row.get('risk_level'))}; reasons "
+            f"{_clean(row.get('risk_reasons')) or 'none'}; time-adjusted "
+            f"comparable price {_money(row.get('comparable_price'))} "
+            f"(n={_clean(row.get('comparable_count'))}), price anomaly "
+            f"{_clean(row.get('price_anomaly_pct')) or 'n/a'}% below/above "
+            f"comparable; v3 revised investment score "
+            f"{_clean(row.get('revised_investment_score'))}/100, "
+            f"credibility-adjusted score {_clean(row.get('adjusted_score'))}/100; "
+            f"verification status {_clean(row.get('verification_status'))}. "
+            f"Risk evidence: {evidence[:1600]}. "
+            f"Default shortlist eligible: "
+            f"{_clean(row.get('default_shortlist_eligible')) or 'no'}. "
+        )
 
     return (
         "You are a skeptical Malaysian property due-diligence analyst with live "
@@ -315,6 +334,7 @@ def _prompt_for_scored(
         f"are spread over {months} months; loan principal and down payment are "
         f"not treated as expenses. "
         f"Shortlist eligible: {_clean(row.get('shortlist_eligible')) or 'no'}. "
+        f"{v3_clause}"
         f"System notes: {_clean(row.get('data_notes')) or 'none'}. "
         "Use current property portals plus Brickz/JPPH transaction evidence, "
         "project pages, agent records and bank-auction/lelong notices where "
@@ -349,16 +369,19 @@ def add_analysis_columns(
     if missing_reason:
         row[PROMPT_COLUMN] = _prompt_for_missing(row, missing_reason, config)
         row[NET_WORTH_COLUMN] = _missing_net_worth(missing_reason)
+        row["net_worth_monthly"] = None
         return row
 
     nw_result, missing = _net_worth_for_row(row, config)
     if missing:
         row[PROMPT_COLUMN] = _prompt_for_missing(row, missing, config)
         row[NET_WORTH_COLUMN] = _missing_net_worth(missing)
+        row["net_worth_monthly"] = None
         return row
 
     assert nw_result is not None
     row[NET_WORTH_COLUMN] = int(nw_result["rounded_monthly_net_worth_improvement"])
+    row["net_worth_monthly"] = int(nw_result["rounded_monthly_net_worth_improvement"])
     row[PROMPT_COLUMN] = _prompt_for_scored(row, config, nw_result)
     return row
 
