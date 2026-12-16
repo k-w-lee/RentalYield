@@ -1,13 +1,17 @@
+# PropertyGuru Rental Yield — configuration
+# Market calibration reviewed 2026-12-16 (see docs/MARKET_DATA_2026-12.md).
+
 scraper:
   min_price: 100000
   max_price: 1000000
   min_top_year_sale: 2009
-  max_top_year_sale: 2026
   min_top_year_rent: 2008
-  max_top_year_rent: 2026
-  request_delay_seconds: 2
+  request_delay_seconds: 2       # polite delay between sale search pages
   max_retries: 3
-  max_keyword_pages: 5          # cap for areas without district codes (keyword search)
+  max_keyword_pages: 5           # cap for areas without a PG district code
+  max_rent_pages: 1              # direct project search; top 20 relevance results
+  rent_request_delay_seconds: 0.5
+  rent_cache_ttl_days: 31        # monthly runs refresh stale project rents
 
 # User agents rotated per request
 user_agents:
@@ -20,14 +24,51 @@ user_agents:
 loan:
   down_payment_percent: 10
   tenure_years: 35
-  interest_rate_percent: 4.0
+  # OPR was 2.75% at BNM's final 2026 MPC; 3M KLIBOR was 3.75% on 11 Dec 2026.
+  # A common SBR-linked effective home-loan rate is around SBR + 1.35% (~4.10%).
+  interest_rate_percent: 4.10
+  stress_interest_rate_percent: 5.10   # +100 bps affordability stress test
 
 costs:
-  maintenance_fee_default_psf: 0.30
-  repairs_buffer_percent: 5           # of monthly rent
-  vacancy_buffer_percent: 8.33        # ~1 month/year
-  tax_insurance_monthly: 150          # RM
-  agent_fee_percent: 0                # 0 if self-manage
+  maintenance_fee_default_psf: 0.35
+  # Fallback fee tiers, not scraped. Actual JMB/MC rates vary widely and
+  # should be checked in the SPA/management statement. Luxury examples quoted
+  # recently are as high as RM0.75 psf.
+  maintenance_fee_psf_by_type:
+    Service Residence: 0.40
+    Condominium: 0.35
+    Apartment: 0.25
+    Flat: 0.15
+  repairs_buffer_percent: 5               # of monthly rent
+  vacancy_buffer_percent: 8.33            # ~1 month/year
+  tax_insurance_monthly: 150              # quit rent, assessment and insurance
+  agent_fee_percent: 0                    # monthly property-management fee; 0 if self-manage
+  tenant_placement_months_per_year: 0.0   # add e.g. 0.5 for half a month/year
+  # Rental income tax is investor-specific (resident individuals: progressive
+  # 0-30% on net rental income, interest generally deductible; non-resident:
+  # 30%). It is deliberately NOT in the recurring cash-flow model. Set your
+  # own tax in your spreadsheet after shortlisting.
+
+acquisition:
+  loan_stamp_duty_percent: 0.5
+  legal_fee_sst_percent: 8.0
+  valuation_fee: 1000
+  misc_fees: 0
+  # Standard MOT tiers are built in (1% first 100k, 2% next 400k,
+  # 3% next 500k, 4% above 1m). First-home exemptions, where eligible, are
+  # not assumed. Foreign buyers: 8% flat transfer duty from 1 Jan 2026.
+
+rent:
+  achieved_haircut_percent: 5.0      # asking rent -> conservative achieved rent
+  min_psf_comparables: 3             # minimum rent samples for a size-adjusted fallback
+  psf_fallback_max_bedrooms: 3       # larger units need an actual same-bedroom rent
+
+shortlist:
+  size: 20
+  min_rent_confidence: medium        # exclude single-comp/low-confidence rents
+  max_gross_yield_pct: 15.0          # above this, flag as likely data/tenant anomaly
+  max_verification_checks: 300       # live URL checks when --verify-shortlist
+  verification_delay_seconds: 0.5
 
 scoring:
   weights:
@@ -40,15 +81,172 @@ scoring:
     building_quality: 0.05
   thresholds:
     cash_flow_perfect: 500            # RM/month → score 10
-    net_yield_perfect: 6.0            # % → score 10
+    # The Edge/Savills (Feb 2026): Klang Valley high-rise gross yields ~3-5%,
+    # net yields often compress to ~1.5-3% after costs. 3% is the top of the
+    # net-yield range, replacing the old unrealistic 6% target.
+    net_yield_perfect: 3.0
+    # Direct project searches retrieve at most 20 clean rent listings by
+    # default (scraper.max_rent_pages: 1). Full credit at 20 keeps this
+    # component achievable while treating 20+ as "deep rental pool".
+    rental_demand_full_count: 20
     building_quality_min_year: 2008
     building_quality_max_year: 2026
+  # Area-level connectivity proxies (0-10), NOT door-to-door distances.
+  # Reviewed for the rail network operating in December 2026. The LRT3 Shah
+  # Alam line opened on 29 June 2026. State-qualified keys override area keys
+  # for the seven names that exist in both KL and Selangor.
   mrt_manual_scores:
-    # Phase 1: manual MRT scores per area (0–10)
-    # Phase 2: auto-calculated from GIS
     default: 5
-    # Populate as needed:
-    # Desa Parkcity: 7
-    # Mont Kiara: 6
-    # Bangsar: 8
-    # KL City Centre: 9
+    # Klang Valley core / multiple lines
+    "KL City Centre": 10
+    "Kl Sentral": 10
+    "Brickfields": 9
+    "Bandar Tasik Selatan": 9
+    "Titiwangsa": 9
+    "Kuala Lumpur": 9
+    "Tun Razak Exchange": 10
+    "Mid Valley City": 8
+    "KL Eco City": 8
+    "Bangsar": 8
+    "Kampung Kerinchi (Bangsar South)": 8
+    "Damansara Heights": 8
+    "Taman Tun Dr Ismail": 8
+    "Bukit Jalil": 8
+    "Sri Petaling": 8
+    "Sungai Besi": 9
+    "Salak Selatan": 8
+    "Kuchai Lama": 7
+    "Cheras": 7
+    "Ampang": 7
+    "Sentul": 8
+    "Kepong": 8
+    "Jinjang": 7
+    "Jalan Ipoh": 7
+    "Setapak": 7
+    "Wangsa Maju": 8
+    "Setiawangsa": 8
+    "Keramat": 8
+    "Gombak": 7
+    "Batu Caves": 7
+    "Mont Kiara": 6
+    "Sri Hartamas": 5
+    "Desa Parkcity": 5
+    "Desa Petaling": 5
+    "Dutamas": 5
+    "Jalan Kuching": 5
+    "Bandar Menjalara": 5
+    "Bukit Kiara": 5
+    "Bukit Tunku (Kenny Hills)": 4
+    "Hulu Kelang": 5
+    "Ulu Kelang": 5
+    "Pantai": 5
+    "Salak South": 7
+    "Seputeh": 6
+    "Segambut": 6
+    "Taman Desa": 5
+    "Jalan Klang Lama (Old Klang Road)": 6
+    "Sungai Penchala": 5
+    "Sunway Spk": 5
+    "Batu": 5
+    # Selangor / rail-served suburbs
+    "Bandar Utama": 9
+    "Ara Damansara": 8
+    "Glenmarie": 8
+    "Damansara Damai": 8
+    "Kota Damansara": 8
+    "Mutiara Damansara": 8
+    "Bandar Sri Damansara": 7
+    "Kayu Ara": 7
+    "Tropicana": 7
+    "Damansara Perdana": 6
+    "Petaling Jaya": 7
+    "Subang Jaya": 8
+    "Subang": 6
+    "Sunway": 7
+    "Shah Alam": 7
+    "Klang": 7
+    "Port Klang (Pelabuhan Klang)": 5
+    "Pelabuhan Klang": 5
+    "Setia Alam": 4
+    "Puncak Alam": 3
+    "Puchong": 7
+    "Puchong Perdana": 6
+    "Bandar Kinrara": 7
+    "Kajang": 8
+    "Bangi": 7
+    "Bandar Baru Bangi": 7
+    "Seri Kembangan": 7
+    "Cyberjaya": 8
+    "Sungai Buloh": 8
+    "Rawang": 5
+    "Kuang": 4
+    "Selayang": 5
+    "Pandan Indah": 7
+    "Melawati": 6
+    # State-qualified overrides for duplicate area names
+    "Selangor::Ampang": 6
+    "Selangor::Cheras": 6
+    "Selangor::Gombak": 6
+    "Selangor::Kepong": 7
+    "Selangor::Sentul": 7
+    "Selangor::Batu Caves": 7
+    "Selangor::Ulu Kelang": 5
+    # Lower-connectivity / rural areas
+    "Balakong": 4
+    "Bandar Sungai Long": 4
+    "Banting": 3
+    "Batang Kali": 3
+    "Batu Arang": 2
+    "Beranang": 2
+    "Bestari Jaya": 2
+    "Bukit Beruntung": 3
+    "Dengkil": 3
+    "Dusun Tua Ulu Langat": 2
+    "Hulu Langat": 3
+    "Hulu Semenyih": 2
+    "Ijok": 2
+    "Jenjarom": 3
+    "Jeram": 2
+    "Jugra": 2
+    "Kalumpang": 2
+    "Kapar": 2
+    "Kuala Selangor": 3
+    "Merbau Sempak": 2
+    "Morib": 2
+    "Rasa": 3
+    "Sabak Bernam": 2
+    "Saujana Utama": 3
+    "Sekinchan": 2
+    "Semenyih": 3
+    "Sepang": 3
+    "Ulu Langat": 3
+    "Ulu Semenyih": 2
+    "Ulu Tinggi": 3
+    "Ulu Yam": 2
+
+# Market reference data captured for the report and run_metadata.json.
+# These values document the calibration; the live values used in formulas
+# are in loan / costs / scoring above.
+market:
+  as_of: "2026-12-16"
+  opr_percent: 2.75
+  three_month_klibor_percent: 3.75
+  typical_effective_home_loan_rate_range_pct: [3.8, 5.6]
+  klang_valley_high_rise_gross_yield_range_pct: [3.0, 5.0]
+  klang_valley_high_rise_net_yield_range_pct: [1.5, 3.0]
+  lrt3_opened: "2026-06-29"
+  notes:
+    - "OPR unchanged at 2.75% at BNM's final 2026 MPC; 3M KLIBOR 3.75% (11 Dec 2026)."
+    - "StarProperty/Savills 2Q2026: KLCC rents +7.1%, Bangsar +6.3%, Mont Kiara +8.4% y-o-y; Selangor high-rise gross yields ~4.1-5.0%."
+    - "The Edge (Feb 2026): Klang Valley high-rise net yields typically compress to 1.5-3%."
+    - "MOT duty 1/2/3/4%; loan stamp duty 0.5%; SRO legal-fee scale 1.25% first RM500k + 1% after, plus 8% SST; foreign buyers 8% flat from 1 Jan 2026."
+    - "Residential rental income is taxed at progressive individual rates (non-resident 30%); tax is not included in cash flow."
+  sources:
+    - "BNM interest rates: https://data.bnm.gov.my/nsdp/interest-rates"
+    - "BNM holds OPR at 2.75% (Nov 2026): https://www.thestar.com.my/business/business-news/2026/11/06/bnm-keeps-interest-rates-unchanged"
+    - "Savills 2Q2026 Klang Valley monitor: https://dev.theedgemalaysia.com/node/816791"
+    - "StarProperty 2Q2026 secondary market wrap (20 Nov 2026): https://www.starproperty.my/news/property-news/selective-buyers-drive-resilience-in-klang-valley-s-secondary-market/137585"
+    - "The Edge, Know Your Stuff: Buy-to-let (Feb 2026): https://dev.theedgemalaysia.com/node/792631"
+    - "BSN effective rate example: https://www.bsn.com.my/page/interest-rates"
+    - "Stamp duty and legal costs: https://www.housingwatch.my/property/cost-buying-property-malaysia/"
+    - "Rental income tax overview: https://iqiglobal.com/blog/posts/market-insights/rental-income-tax-guide-malaysia/"

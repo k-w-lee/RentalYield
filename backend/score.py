@@ -1,12 +1,44 @@
 #!/usr/bin/env python3
-"""Scoring engine for PropertyGuru rental yield shortlist.
+"""Scoring engine for the PropertyGuru rental yield shortlist.
 
-7-component weighted model, 0-10 per component, linear interpolation.
+Seven components, each normalised to 0-10, then combined with configurable
+weights. The model is a shortlisting aid, not a valuation or investment
+recommendation.
 """
 
+from __future__ import annotations
 
-def _linear_score(value, perfect, zero):
-    """Linear interpolation: value between zero and perfect → 0-10 score."""
+from typing import Mapping
+
+WEIGHT_KEYS = (
+    "net_cash_flow",
+    "net_rental_yield",
+    "rental_demand",
+    "price_vs_similar",
+    "mrt_access",
+    "competition_risk",
+    "building_quality",
+)
+
+
+def validate_weights(weights: Mapping[str, float]) -> None:
+    """Ensure all seven weights exist, are non-negative and sum to 1."""
+    missing = [key for key in WEIGHT_KEYS if key not in weights]
+    if missing:
+        raise ValueError(f"Missing scoring weights: {', '.join(missing)}")
+    extra = sorted(set(weights) - set(WEIGHT_KEYS))
+    if extra:
+        raise ValueError(f"Unknown scoring weights: {', '.join(extra)}")
+    for key in WEIGHT_KEYS:
+        if float(weights[key]) < 0:
+            raise ValueError(f"Scoring weight {key!r} cannot be negative")
+    total = sum(float(weights[key]) for key in WEIGHT_KEYS)
+    if abs(total - 1.0) > 1e-6:
+        raise ValueError(f"Scoring weights must sum to 1.0, got {total:.6f}")
+
+
+def _linear_score(value: float, perfect: float, zero: float) -> float:
+    """Linear interpolation where value == perfect scores 10, zero scores 0."""
     if perfect == zero:
         return 5.0
     clamped = max(min(value, perfect), zero)
@@ -14,75 +46,79 @@ def _linear_score(value, perfect, zero):
 
 
 def score_cash_flow(net_monthly_cf: float, perfect: float = 500.0) -> float:
-    """Net cash flow ≥ perfect → 10. ≤ 0 → 0. Linear between."""
+    """Net cash flow >= perfect -> 10, <= 0 -> 0."""
     return _linear_score(net_monthly_cf, perfect, 0.0)
 
 
-def score_net_yield(net_yield_pct: float, perfect: float = 6.0) -> float:
-    """Net yield ≥ perfect → 10. ≤ 0 → 0. Linear between."""
+def score_net_yield(net_yield_pct: float, perfect: float = 3.0) -> float:
+    """Net yield >= perfect -> 10, <= 0 -> 0.
+
+    The default 3% reflects the upper end of the current Klang Valley
+    high-rise net-yield range (roughly 1.5%-3%) rather than the old 6% target.
+    """
     return _linear_score(net_yield_pct, perfect, 0.0)
 
 
 def score_rental_demand(
     rent_listing_count: int,
-    max_count: int,
-    min_count: int = 0,
+    full_credit_count: int = 20,
 ) -> float:
-    """More rent listings in same project = higher demand.
-    Uses distribution percentile: top → 10, no listings → 0.
+    """Rental market depth proxy: 0 listings -> 0, 20+ -> 10.
 
-    To keep it simple without pre-scanning all data:
-    - 0 listings → 0
-    - 1-5 → low (2)
-    - 6-15 → medium (5)
-    - 16-30 → good (7)
-    - 30+ → excellent (10)
+    A larger active rental pool is a *liquidity/demand proxy* only. It can
+    also indicate oversupply, so it should not be read as occupancy. Scores
+    linearly from 0 to ``full_credit_count``; counts above the threshold cap
+    at 10. The scraper's default one-page project search retrieves at most 20
+    clean rent listings, so 20 is the practical saturation point.
     """
     if rent_listing_count <= 0:
         return 0.0
-    # Use linear scale up to a cap
-    effective_max = max(max_count, 30)
-    return min(10.0, 10.0 * rent_listing_count / effective_max)
+    if full_credit_count <= 0:
+        raise ValueError("full_credit_count must be positive")
+    return min(10.0, 10.0 * rent_listing_count / full_credit_count)
 
 
 def score_price_vs_similar(
     listing_psf: float,
-    project_median_psf: float,
+    comparable_median_psf: float,
 ) -> float:
-    """Sale psf vs median psf of same project.
-    - 20% below median psf → 10
-    - Equal to median → 5
-    - 20% above median psf → 0
-    """
-    if project_median_psf <= 0:
-        return 5.0  # neutral when no comparison
+    """Sale psf vs comparable median.
 
-    ratio = listing_psf / project_median_psf
-    # ratio=0.8 → 10, ratio=1.0 → 5, ratio=1.2 → 0
-    raw = 10 - ((ratio - 0.8) / 0.4) * 10
+    20% below median -> 10, equal -> 5, 20% above -> 0. No comparison -> 5.
+    """
+    if comparable_median_psf <= 0 or listing_psf <= 0:
+        return 5.0
+
+    ratio = listing_psf / comparable_median_psf
+    raw = 10.0 - ((ratio - 0.8) / 0.4) * 10.0
     return max(0.0, min(10.0, raw))
 
 
 def score_mrt_access(manual_score: float) -> float:
-    """MRT/LRT access: manual score from config (0-10)."""
+    """MRT/LRT/job-hub access, passed in as a 0-10 area-level proxy."""
     return max(0.0, min(10.0, manual_score))
 
 
 def score_competition(sale_listing_count: int) -> float:
-    """More similar sale listings in same project = higher competition risk.
-    ≤ 5 → 10 (low risk), ≥ 30 → 0 (high risk).
+    """Similar active sale listings in the same project.
+
+    <= 5 -> 10 (low resale competition), >= 30 -> 0 (high competition).
     """
     return _linear_score(-sale_listing_count, -5, -30)
 
 
 def score_building_quality(
-    build_year: int,
+    build_year: int | None,
     min_year: int = 2008,
     max_year: int = 2026,
 ) -> float:
-    """Newer building → higher score.
-    max_year → 10, min_year → 0.
+    """Age proxy: newest -> 10, oldest -> 0.
+
+    Missing build year returns a neutral 5 rather than silently treating the
+    property as the oldest possible building (the previous behaviour).
     """
+    if build_year is None or build_year <= 0:
+        return 5.0
     return _linear_score(build_year, max_year, min_year)
 
 
@@ -94,28 +130,25 @@ def compute_weighted_score(
     mrt_score: float,
     competition_score: float,
     quality_score: float,
-    weights: dict,
+    weights: Mapping[str, float],
 ) -> float:
-    """Compute final weighted score (0-10).
-
-    Args:
-        weights: dict with keys matching exactly:
-            net_cash_flow, net_rental_yield, rental_demand,
-            price_vs_similar, mrt_access, competition_risk, building_quality
-    """
+    """Compute the weighted score after validating the weights."""
+    validate_weights(weights)
     total = (
-        cash_flow_score * weights.get("net_cash_flow", 0.25)
-        + net_yield_score * weights.get("net_rental_yield", 0.20)
-        + rental_demand_score * weights.get("rental_demand", 0.15)
-        + price_vs_similar_score * weights.get("price_vs_similar", 0.15)
-        + mrt_score * weights.get("mrt_access", 0.10)
-        + competition_score * weights.get("competition_risk", 0.10)
-        + quality_score * weights.get("building_quality", 0.05)
+        cash_flow_score * float(weights["net_cash_flow"])
+        + net_yield_score * float(weights["net_rental_yield"])
+        + rental_demand_score * float(weights["rental_demand"])
+        + price_vs_similar_score * float(weights["price_vs_similar"])
+        + mrt_score * float(weights["mrt_access"])
+        + competition_score * float(weights["competition_risk"])
+        + quality_score * float(weights["building_quality"])
     )
     return round(total, 2)
 
 
 __all__ = [
+    "WEIGHT_KEYS",
+    "validate_weights",
     "score_cash_flow",
     "score_net_yield",
     "score_rental_demand",
@@ -127,7 +160,6 @@ __all__ = [
 ]
 
 
-# Quick smoke test
 if __name__ == "__main__":
     sample_weights = {
         "net_cash_flow": 0.25,
@@ -138,10 +170,11 @@ if __name__ == "__main__":
         "competition_risk": 0.10,
         "building_quality": 0.05,
     }
+    validate_weights(sample_weights)
     total = compute_weighted_score(
         cash_flow_score=score_cash_flow(200.0),
-        net_yield_score=score_net_yield(4.5),
-        rental_demand_score=score_rental_demand(15, 50),
+        net_yield_score=score_net_yield(2.5),
+        rental_demand_score=score_rental_demand(15),
         price_vs_similar_score=score_price_vs_similar(500, 550),
         mrt_score=score_mrt_access(7),
         competition_score=score_competition(8),

@@ -1,361 +1,661 @@
 #!/usr/bin/env python3
-"""Rent scraper: collects rent listings, groups by project+bedroom, calculates median rent.
+"""Rent scraping and rent-cache lookup.
 
-This runs AFTER sale scrape. It uses known project names from sale data
-to search rent listings and builds a rent cache keyed by (project_name, bedrooms).
-
-Data source: __NEXT_DATA__ embedded JSON (same as sale scraper).
+What changed from the first version
+-----------------------------------
+* Rent is searched with ``freetext=<project>``, not by re-scraping entire
+  districts or with ``_freetextDisplay``. Only a small number of pages are
+  needed, and the project is searched directly.
+* Project matching is deliberately conservative. Two shared words no longer
+  merge unrelated buildings (which previously attached the same rental to
+  several projects and produced RM 200,000 "monthly rents").
+* Prices are read from ``listingData.price.value``. The old code relied on
+  ``gaProduct.price`` and could pick up a sale price from a promoted card.
+* A listing must have a plausible monthly rent and rent-per-sqft. Outliers
+  are removed within each bedroom group.
+* The old project-wide median fallback for a missing bedroom count is gone.
+  When there is no same-bedroom comp we either use a rent-psf × sale-area
+  estimate (low confidence) or return no estimate. Averaging 1BR and 3BR rents
+  was a material source of error.
+* Rent data is timestamped and has a TTL, so monthly runs actually refresh it.
 """
 
-import json
+from __future__ import annotations
+
 import logging
+import shutil
 import sqlite3
 import statistics
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any, Mapping
 
 import cloudscraper
-from bs4 import BeautifulSoup
+
+import pg_common as pgb
 
 log = logging.getLogger(__name__)
 
-
-def create_rent_cache_schema(db_path: str):
-    """Ensure rent_cache.db has the right schema."""
-    conn = sqlite3.connect(db_path)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS rent_cache (
-            project_name TEXT NOT NULL,
-            bedrooms INTEGER NOT NULL,
-            median_rent REAL,
-            listing_count INTEGER,
-            scraped_at TEXT,
-            PRIMARY KEY (project_name, bedrooms)
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS rent_project_listings (
-            project_name TEXT NOT NULL,
-            listing_id INTEGER NOT NULL,
-            rent REAL,
-            bedrooms INTEGER,
-            area_sqft REAL,
-            address TEXT,
-            url TEXT,
-            scraped_at TEXT,
-            PRIMARY KEY (project_name, listing_id)
-        )
-    """)
-    conn.commit()
-    conn.close()
+SCHEMA_VERSION = 2
+MIN_MONTHLY_RENT = 300.0
+MAX_MONTHLY_RENT = 50_000.0
+MIN_AREA_SQFT = 100.0
+MAX_AREA_SQFT = 10_000.0
+MIN_RENT_PSF = 0.20
+MAX_RENT_PSF = 50.0
 
 
-def get_cached_rent(db_path: str, project_name: str, bedrooms: int) -> float | None:
-    """Get cached median rent for a project+bedroom combo. Returns None if missing."""
-    conn = sqlite3.connect(db_path)
-    cur = conn.execute(
-        "SELECT median_rent FROM rent_cache WHERE project_name = ? AND bedrooms = ?",
-        (project_name, bedrooms),
-    )
-    row = cur.fetchone()
-    conn.close()
-    return row[0] if row else None
+class RentScrapeError(RuntimeError):
+    """Raised when a rent search cannot be completed."""
 
 
-def cache_rent(db_path: str, project_name: str, bedrooms: int, median_rent: float, count: int):
-    """Upsert median rent into cache."""
-    conn = sqlite3.connect(db_path)
-    conn.execute(
-        """INSERT OR REPLACE INTO rent_cache
-           (project_name, bedrooms, median_rent, listing_count, scraped_at)
-           VALUES (?, ?, ?, ?, datetime('now'))""",
-        (project_name, bedrooms, median_rent, count),
-    )
-    conn.commit()
-    conn.close()
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def save_listing(db_path: str, project_name: str, listing: dict):
-    """Save individual rent listing detail."""
-    conn = sqlite3.connect(db_path)
-    conn.execute(
-        """INSERT OR REPLACE INTO rent_project_listings
-           (project_name, listing_id, rent, bedrooms, area_sqft, address, url, scraped_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))""",
-        (
-            project_name,
-            listing.get("id"),
-            listing.get("rent"),
-            listing.get("bedrooms"),
-            listing.get("area_sqft"),
-            listing.get("address"),
-            listing.get("url"),
-        ),
-    )
-    conn.commit()
-    conn.close()
-
-
-def build_rent_url(district_code: str, page: int = 1) -> str:
-    """Build PropertyGuru rent search URL."""
-    base = "https://www.propertyguru.com.my/property-for-rent"
-    params = (
-        f"?listingType=rent&page={page}&districtCode={district_code}"
-        f"&propertyTypeGroup=N"
-        f"&propertyTypeCode=APT&propertyTypeCode=CONDO&propertyTypeCode=FLAT&propertyTypeCode=SRES"
-        f"&isCommercial=false"
-        f"&minTopYear=2008&maxTopYear=2026"
-    )
-    return base + params
-
-
-def parse_listing_card(listing_entry: dict) -> dict | None:
-    """Extract fields from a single listingsData entry.
-
-    Returns dict with: id, rent, bedrooms, bathrooms, area_sqft,
-    project_title, address, build_year, url, property_type.
-    """
+def _parse_iso(value: str | None) -> datetime | None:
+    if not value:
+        return None
     try:
-        ld = listing_entry.get("listingData", {})
-        ga = listing_entry.get("gaProduct", {})
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
 
-        # Price
-        price_str = ga.get("price", "0")
-        rent = int(price_str) if price_str else 0
 
-        # Features
-        features = ld.get("listingFeatures", [])
-        bedrooms = None
-        bathrooms = None
-        area_sqft = None
-        build_year = None
-        property_type = None
+# ---------------------------------------------------------------------------
+# Schema and migration
+# ---------------------------------------------------------------------------
 
-        for f in features:
-            if isinstance(f, list):
-                for sub in f:
-                    aid = sub.get("dataAutomationId", "")
-                    text = sub.get("text", "")
-                    if "bedrooms" in aid:
-                        bedrooms = int(text) if text.isdigit() else None
-                    elif "bathrooms" in aid:
-                        bathrooms = int(text) if text.isdigit() else None
-            elif isinstance(f, dict):
-                aid = f.get("dataAutomationId", "")
-                text = f.get("text", "")
-                if "area" in aid:
-                    # e.g. "1,077 sqft"
-                    area_str = text.replace(" sqft", "").replace(",", "")
-                    area_sqft = float(area_str) if area_str.replace(".", "").isdigit() else None
-                elif "unit-type" in aid:
-                    property_type = text
-                elif "build-year" in aid or "build year" in aid:
-                    # e.g. "Built: 2019"
-                    year_part = text.replace("Built: ", "").replace("Built:", "").strip()
-                    build_year = int(year_part) if year_part.isdigit() else None
+def _existing_tables(conn: sqlite3.Connection) -> set[str]:
+    return {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    ).fetchall()}
 
-        listing_id = ld.get("id")
-        if not listing_id:
-            return None
 
-        return {
-            "id": listing_id,
-            "rent": rent,
-            "bedrooms": bedrooms,
-            "bathrooms": bathrooms,
-            "area_sqft": area_sqft,
-            "project_title": ld.get("localizedTitle", ""),
-            "address": ld.get("fullAddress", ""),
-            "build_year": build_year,
-            "property_type": property_type,
-            "url": f"https://www.propertyguru.com.my/property-for-rent/listing-{listing_id}",
-        }
-    except Exception as e:
-        log.warning(f"Failed to parse rent listing: {e}")
+def _backup_legacy_db(db_path: str, stamp: str) -> str:
+    src = Path(db_path)
+    backup = src.with_name(f"{src.stem}.v1-backup-{stamp}{src.suffix}")
+    shutil.copy2(src, backup)
+    return str(backup)
+
+
+def create_rent_cache_schema(db_path: str) -> None:
+    """Create the v2 rent tables.
+
+    v1 caches contained unvalidated, cross-project rents. They are backed up
+    (never silently discarded) and replaced with an empty v2 schema. The next
+    Phase C run repopulates them using direct project searches.
+    """
+    conn = sqlite3.connect(db_path)
+    try:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        tables = _existing_tables(conn)
+        if version < SCHEMA_VERSION and tables:
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            backup = _backup_legacy_db(db_path, stamp)
+            log.warning(
+                "Old rent cache schema (v%s) backed up to %s and reset; "
+                "rent data will be refreshed by Phase C.",
+                version, backup,
+            )
+            for table in (
+                "rent_cache", "rent_project_listings", "rent_project_stats",
+                "rent_project_searches",
+            ):
+                conn.execute(f"DROP TABLE IF EXISTS {table}")
+
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS rent_project_listings (
+                listing_id INTEGER PRIMARY KEY,
+                project_name TEXT NOT NULL,
+                project_title TEXT,
+                rent REAL NOT NULL,
+                bedrooms INTEGER,
+                bathrooms INTEGER,
+                area_sqft REAL,
+                address TEXT,
+                district TEXT,
+                region TEXT,
+                url TEXT,
+                source_query TEXT,
+                scraped_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_rent_listing_project
+                ON rent_project_listings (project_name);
+
+            CREATE TABLE IF NOT EXISTS rent_cache (
+                project_name TEXT NOT NULL,
+                bedrooms INTEGER NOT NULL,
+                median_rent REAL NOT NULL,
+                listing_count INTEGER NOT NULL,
+                median_rent_psf REAL,
+                scraped_at TEXT,
+                PRIMARY KEY (project_name, bedrooms)
+            );
+
+            CREATE TABLE IF NOT EXISTS rent_project_stats (
+                project_name TEXT PRIMARY KEY,
+                listing_count INTEGER NOT NULL,
+                median_rent REAL,
+                median_rent_psf REAL,
+                scraped_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS rent_project_searches (
+                project_name TEXT PRIMARY KEY,
+                searched_at TEXT NOT NULL,
+                status TEXT NOT NULL,
+                page_count INTEGER NOT NULL DEFAULT 0,
+                result_count INTEGER NOT NULL DEFAULT 0,
+                matched_count INTEGER NOT NULL DEFAULT 0,
+                message TEXT
+            );
+        """)
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Parsing and validation
+# ---------------------------------------------------------------------------
+
+def _to_float(value: Any) -> float | None:
+    if value in (None, ""):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
         return None
 
 
-def scrape_rent_page(url: str, scraper: cloudscraper.CloudScraper, delay: float = 2.0) -> tuple[list[dict], int, int]:
-    """Scrape a single rent page. Returns (listings, total_pages, current_page)."""
-    pg = url.split("page=")[1].split("&")[0] if "page=" in url else "?"
-    dc = url.split("districtCode=")[1].split("&")[0] if "districtCode=" in url else ""
-    log.debug(f"  rent pg {pg} [{dc or '*'}]: {url[:60]}")
-    r = scraper.get(url, timeout=30)
-    time.sleep(delay)
-
-    soup = BeautifulSoup(r.text, "lxml")
-    next_data = soup.find("script", id="__NEXT_DATA__")
-    if not next_data or not next_data.string:
-        log.warning("  No __NEXT_DATA__ on rent page")
-        return [], 0, 0
-
-    data = json.loads(next_data.string)
-    page_data = data.get("props", {}).get("pageProps", {}).get("pageData", {}).get("data", {})
-    listings_raw = page_data.get("listingsData", [])
-    pagination = page_data.get("paginationData", {})
-
-    total_pages = pagination.get("totalPages", 0)
-    current_page = pagination.get("currentPage", 0)
-
-    parsed = []
-    for entry in listings_raw:
-        listing = parse_listing_card(entry)
-        if listing:
-            parsed.append(listing)
-
-    return parsed, total_pages, current_page
+def _to_int(value: Any) -> int | None:
+    if value in (None, ""):
+        return None
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
 
 
-def scrape_rent_by_project(
-    project_name: str,
-    district_code: str,
-    db_path: str,
-    scraper: cloudscraper.CloudScraper,
-    delay: float = 2.0,
-    max_pages: int = 5,
-) -> list[dict]:
-    """Scrape rent listings for a specific project+area.
+def build_rent_url(project_name: str, page: int = 1, config: Mapping[str, Any] | None = None) -> str:
+    """Build a project-keyword rent search URL.
 
-    The best match happens by scraping all pages and filtering by project name.
-
-    Returns list of {bedrooms, rent, area_sqft, ...}
+    The old signature took a district code and scraped every rental page in
+    the district for each project. That was both slow and vulnerable to
+    unrelated-project contamination.
     """
-    all_listings = []
-    url = build_rent_url(district_code, page=1)
-    listings, total_pages, _ = scrape_rent_page(url, scraper, delay)
-    all_listings.extend(listings)
-
-    if total_pages > 1:
-        for page in range(2, min(total_pages + 1, max_pages + 1)):
-            url = build_rent_url(district_code, page=page)
-            try:
-                listings, _, _ = scrape_rent_page(url, scraper, delay)
-                all_listings.extend(listings)
-            except Exception as e:
-                log.warning(f"Error on rent page {page} for {district_code}: {e}")
-                break
-
-    # Filter to this project (fuzzy match on localizedTitle)
-    project_listings = [
-        l for l in all_listings
-        if _project_matches(l.get("project_title", ""), project_name)
-    ]
-
-    # Save all matching listings to DB
-    for l in project_listings:
-        save_listing(db_path, project_name, l)
-
-    return project_listings
+    if not project_name.strip():
+        raise ValueError("project_name is required")
+    return pgb.build_search_url("rent", page, freetext=project_name, config=config)
 
 
-def _project_matches(title_a: str, title_b: str) -> bool:
-    """Simple fuzzy project name match (case-insensitive)."""
-    a = title_a.lower().strip()
-    b = title_b.lower().strip()
-    if a == b:
-        return True
-    if a in b or b in a:
-        return True
-    # Handle common abbreviations/shortenings
-    words_a = set(a.split())
-    words_b = set(b.split())
-    intersection = words_a & words_b
-    # At least 2 words match or >50% overlap
-    if len(intersection) >= 2:
-        return True
-    if len(words_a) > 0 and len(words_b) > 0:
-        overlap_ratio = len(intersection) / max(len(words_a), len(words_b))
-        if overlap_ratio >= 0.5:
-            return True
-    return False
+def parse_listing_card(listing_entry: dict, *, source_query: str = "") -> dict | None:
+    """Extract a validated rent listing from one ``listingsData`` entry."""
+    try:
+        listing_data = listing_entry.get("listingData", {}) or {}
+        listing_id = listing_data.get("id")
+        if not listing_id:
+            return None
+
+        type_code = pgb.listing_type_code(listing_entry)
+        if type_code and str(type_code).upper() != "RENT":
+            return None
+
+        rent = pgb.parse_price(listing_entry)
+        if not (MIN_MONTHLY_RENT <= rent <= MAX_MONTHLY_RENT):
+            return None
+
+        features = pgb.parse_listing_features(listing_data.get("listingFeatures"))
+        bedrooms = listing_data.get("bedrooms")
+        if bedrooms is None:
+            bedrooms = features.get("bedrooms")
+        bathrooms = listing_data.get("bathrooms")
+        if bathrooms is None:
+            bathrooms = features.get("bathrooms")
+        area_sqft = _to_float(listing_data.get("floorArea"))
+        if area_sqft is None:
+            area_sqft = features.get("area_sqft")
+
+        bedrooms = _to_int(bedrooms)
+        bathrooms = _to_int(bathrooms)
+        if bedrooms is not None and not (0 <= bedrooms <= 12):
+            return None
+        if area_sqft is not None and not (MIN_AREA_SQFT <= area_sqft <= MAX_AREA_SQFT):
+            area_sqft = None
+        if area_sqft and area_sqft > 0:
+            rent_psf = rent / area_sqft
+            if not (MIN_RENT_PSF <= rent_psf <= MAX_RENT_PSF):
+                return None
+
+        additional = listing_data.get("additionalData", {}) or {}
+        project_title = str(listing_data.get("localizedTitle") or "").strip()
+        address = listing_data.get("fullAddress", "") or ""
+        url = listing_data.get("url", "") or ""
+        property_data = listing_data.get("property", {}) or {}
+
+        return {
+            "id": listing_id,
+            "rent": float(rent),
+            "bedrooms": bedrooms,
+            "bathrooms": bathrooms,
+            "area_sqft": area_sqft,
+            "project_title": project_title,
+            "property_type": (
+                features.get("property_type")
+                or property_data.get("subTypeText")
+                or ""
+            ),
+            "address": address,
+            "district": additional.get("districtText", "") or "",
+            "region": additional.get("regionText", "") or "",
+            "url": url,
+            "source_query": source_query,
+        }
+    except Exception as exc:  # parsing failure must not kill the whole page
+        log.warning("Failed to parse rent listing: %s", exc)
+        return None
+
+
+def _filter_rent_outliers(listings: list[dict]) -> list[dict]:
+    """Remove extreme rents within each bedroom group for one project."""
+    groups: dict[int | None, list[dict]] = {}
+    for listing in listings:
+        groups.setdefault(listing.get("bedrooms"), []).append(listing)
+
+    kept: list[dict] = []
+    for _, group in groups.items():
+        if len(group) < 3:
+            kept.extend(group)
+            continue
+        rents = [float(item["rent"]) for item in group]
+        median_rent = statistics.median(rents)
+        if median_rent <= 0:
+            continue
+        for item in group:
+            rent = float(item["rent"])
+            # Tight enough to remove promoted sale prices / agent typos, loose
+            # enough to retain unusually cheap or upgraded units.
+            if 0.30 * median_rent <= rent <= 3.0 * median_rent:
+                kept.append(item)
+    return kept
 
 
 def calculate_median_rent(project_listings: list[dict]) -> dict:
-    """Group rent listings by bedroom count, calculate median.
+    """Calculate per-bedroom and project-level medians for clean listings."""
+    listings = _filter_rent_outliers([
+        item for item in project_listings
+        if item.get("rent") and float(item["rent"]) > 0
+    ])
 
-    Returns dict:
-      {bedrooms: {"median_rent": float, "count": int}}
-    plus special keys:
-      "project_median": overall median across all bedrooms
-      "project_count": total listings
-    """
-    by_bedroom: dict[int, list[float]] = {}
-    for l in project_listings:
-        bd = l.get("bedrooms")
-        rent = l.get("rent", 0)
-        if bd is not None and rent > 0:
-            by_bedroom.setdefault(bd, []).append(rent)
+    by_bedroom: dict[int | None, list[dict]] = {}
+    for listing in listings:
+        by_bedroom.setdefault(listing.get("bedrooms"), []).append(listing)
 
-    result = {}
-    all_rents = []
-    for bd, rents in by_bedroom.items():
-        med = statistics.median(rents)
-        result[str(bd)] = {
-            "median_rent": round(med, 2),
-            "count": len(rents),
-        }
+    result: dict[Any, Any] = {}
+    all_rents: list[float] = []
+    all_psf: list[float] = []
+    for bedrooms, group in by_bedroom.items():
+        rents = [float(item["rent"]) for item in group]
+        psfs = [
+            float(item["rent"]) / float(item["area_sqft"])
+            for item in group if item.get("area_sqft") and float(item["area_sqft"]) > 0
+        ]
         all_rents.extend(rents)
+        all_psf.extend(psfs)
+        if bedrooms is not None:
+            result[str(bedrooms)] = {
+                "median_rent": round(statistics.median(rents), 2),
+                "count": len(rents),
+                "median_rent_psf": round(statistics.median(psfs), 3) if psfs else None,
+            }
 
-    if all_rents:
-        result["project_median"] = round(statistics.median(all_rents), 2)
-    else:
-        result["project_median"] = None
-
-    result["project_count"] = len(project_listings)
+    result["project_median"] = round(statistics.median(all_rents), 2) if all_rents else None
+    result["project_median_rent_psf"] = round(statistics.median(all_psf), 3) if all_psf else None
+    result["project_count"] = len(listings)
     return result
+
+
+# ---------------------------------------------------------------------------
+# Live scraping
+# ---------------------------------------------------------------------------
+
+def scrape_rent_by_project(
+    project_name: str,
+    scraper: cloudscraper.CloudScraper,
+    *,
+    delay: float = 0.5,
+    max_pages: int = 2,
+    config: Mapping[str, Any] | None = None,
+) -> tuple[list[dict], dict]:
+    """Search rent listings directly by project keyword.
+
+    Returns ``(matched_listings, metadata)``. Raises RentScrapeError on a page
+    error so the caller can preserve the previous cache instead of replacing
+    it with an empty result.
+    """
+    matched: list[dict] = []
+    seen_ids: set[int] = set()
+    page_count = 0
+    result_count = 0
+    total_pages = 1
+
+    page = 1
+    while page <= max_pages:
+        url = build_rent_url(project_name, page=page, config=config)
+        try:
+            response = scraper.get(url, timeout=30)
+        except Exception as exc:
+            raise RentScrapeError(f"rent request failed for {project_name}: {exc}") from exc
+        finally:
+            if delay:
+                time.sleep(delay)
+
+        if response.status_code != 200:
+            raise RentScrapeError(
+                f"HTTP {response.status_code} on rent search for {project_name}"
+            )
+
+        page_data, _ = pgb.extract_page_payload(response.text)
+        if not page_data:
+            raise RentScrapeError(f"no __NEXT_DATA__ on rent search for {project_name}")
+
+        page_count += 1
+        result_count = max(result_count, pgb.page_result_count(page_data))
+        raw_listings = pgb.page_listings(page_data)
+        for entry in raw_listings:
+            parsed = parse_listing_card(entry, source_query=project_name)
+            if not parsed or parsed["id"] in seen_ids:
+                continue
+            if not pgb.project_matches(parsed.get("project_title", ""), project_name):
+                continue
+            seen_ids.add(parsed["id"])
+            matched.append(parsed)
+
+        pagination = page_data.get("data", {}).get("paginationData", {}) or {}
+        total_pages = _to_int(pagination.get("totalPages")) or 1
+        if not raw_listings or page >= total_pages:
+            break
+        page += 1
+
+    matched = _filter_rent_outliers(matched)
+    meta = {
+        "page_count": page_count,
+        "result_count": result_count,
+        "matched_count": len(matched),
+        "status": "ok",
+        "message": "",
+    }
+    return matched, meta
+
+
+def replace_project_rents(
+    db_path: str,
+    project_name: str,
+    listings: list[dict],
+    *,
+    searched_at: str | None = None,
+    meta: Mapping[str, Any] | None = None,
+) -> dict:
+    """Replace all cached rent records for one project atomically."""
+    searched_at = searched_at or utc_now()
+    meta = dict(meta or {})
+    listings = _filter_rent_outliers(listings)
+    summary = calculate_median_rent(listings)
+
+    for listing in listings:
+        listing["project_name"] = project_name
+
+    conn = sqlite3.connect(db_path)
+    try:
+        with conn:
+            conn.execute("DELETE FROM rent_project_listings WHERE project_name = ?", (project_name,))
+            conn.execute("DELETE FROM rent_cache WHERE project_name = ?", (project_name,))
+            conn.execute("DELETE FROM rent_project_stats WHERE project_name = ?", (project_name,))
+
+            conn.executemany(
+                """INSERT OR REPLACE INTO rent_project_listings
+                   (listing_id, project_name, project_title, rent, bedrooms,
+                    bathrooms, area_sqft, address, district, region, url,
+                    source_query, scraped_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        item.get("id"), project_name, item.get("project_title", ""),
+                        item.get("rent"), item.get("bedrooms"), item.get("bathrooms"),
+                        item.get("area_sqft"), item.get("address", ""),
+                        item.get("district", ""), item.get("region", ""),
+                        item.get("url", ""), item.get("source_query", project_name),
+                        searched_at,
+                    )
+                    for item in listings
+                ],
+            )
+
+            for key, value in summary.items():
+                if key in {"project_median", "project_median_rent_psf", "project_count"}:
+                    continue
+                conn.execute(
+                    """INSERT OR REPLACE INTO rent_cache
+                       (project_name, bedrooms, median_rent, listing_count,
+                        median_rent_psf, scraped_at)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (
+                        project_name, int(key), value["median_rent"],
+                        value["count"], value.get("median_rent_psf"), searched_at,
+                    ),
+                )
+
+            conn.execute(
+                """INSERT OR REPLACE INTO rent_project_stats
+                   (project_name, listing_count, median_rent, median_rent_psf, scraped_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (
+                    project_name, len(listings), summary.get("project_median"),
+                    summary.get("project_median_rent_psf"), searched_at,
+                ),
+            )
+            conn.execute(
+                """INSERT OR REPLACE INTO rent_project_searches
+                   (project_name, searched_at, status, page_count, result_count,
+                    matched_count, message)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    project_name, searched_at, str(meta.get("status", "ok")),
+                    int(meta.get("page_count", 0)), int(meta.get("result_count", 0)),
+                    len(listings), str(meta.get("message", "")),
+                ),
+            )
+    finally:
+        conn.close()
+    return summary
+
+
+def get_project_search(db_path: str, project_name: str) -> dict | None:
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute(
+            "SELECT * FROM rent_project_searches WHERE project_name = ?",
+            (project_name,),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def is_project_rent_fresh(
+    db_path: str,
+    project_name: str,
+    ttl_days: int = 31,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """True when this project was successfully searched within the TTL.
+
+    A zero-match result counts as fresh too; otherwise every run would hammer
+    projects that genuinely have no rental listings.
+    """
+    search = get_project_search(db_path, project_name)
+    if not search or search.get("status") != "ok":
+        return False
+    searched_at = _parse_iso(search.get("searched_at"))
+    if not searched_at:
+        return False
+    now = now or datetime.now(timezone.utc)
+    return now - searched_at <= timedelta(days=ttl_days)
+
+
+# ---------------------------------------------------------------------------
+# Lookup used by scoring
+# ---------------------------------------------------------------------------
+
+class RentLookup:
+    """Preloaded, indexed lookup of rent estimates for scoring."""
+
+    def __init__(
+        self,
+        db_path: str,
+        min_psf_comparables: int = 3,
+        max_psf_fallback_bedrooms: int = 3,
+    ):
+        self.min_psf_comparables = int(min_psf_comparables)
+        self.max_psf_fallback_bedrooms = int(max_psf_fallback_bedrooms)
+        self.exact: dict[tuple[str, int], dict] = {}
+        self.stats: dict[str, dict] = {}
+
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            for row in conn.execute(
+                "SELECT project_name, bedrooms, median_rent, listing_count, "
+                "median_rent_psf, scraped_at FROM rent_cache WHERE bedrooms >= 0"
+            ):
+                self.exact[(row["project_name"], row["bedrooms"])] = dict(row)
+            for row in conn.execute(
+                "SELECT project_name, listing_count, median_rent, median_rent_psf, "
+                "scraped_at FROM rent_project_stats"
+            ):
+                self.stats[row["project_name"]] = dict(row)
+        except sqlite3.OperationalError:
+            pass
+        finally:
+            conn.close()
+
+    def lookup(self, project_name: str, bedrooms: int | None, area_sqft: float | None) -> dict:
+        """Return a rental estimate with confidence metadata.
+
+        Lookup order:
+        1. Same project + same bedroom median.
+        2. Same project rent-psf median × this unit's size (if enough rent
+           records have a usable area).
+        3. For unknown bedroom counts only: project-wide median.
+
+        The old fallback to project-wide median for known bedroom counts is
+        intentionally absent because it systematically understates larger
+        units.
+        """
+        empty = {
+            "monthly_rent": None,
+            "rent_source": "no rent data",
+            "rent_basis": "none",
+            "rent_confidence": "none",
+            "rent_sample_count": 0,
+            "rent_data_as_of": "",
+            "rent_psf": None,
+        }
+        if not project_name:
+            return empty
+
+        if bedrooms is not None:
+            exact = self.exact.get((project_name, int(bedrooms)))
+            if exact and exact.get("median_rent"):
+                count = int(exact.get("listing_count") or 0)
+                confidence = "high" if count >= 5 else ("medium" if count >= 2 else "low")
+                psf = exact.get("median_rent_psf")
+                return {
+                    "monthly_rent": float(exact["median_rent"]),
+                    "rent_source": f"{project_name} {int(bedrooms)}BR median (n={count})",
+                    "rent_basis": "bedroom_median",
+                    "rent_confidence": confidence,
+                    "rent_sample_count": count,
+                    "rent_data_as_of": exact.get("scraped_at") or "",
+                    "rent_psf": float(psf) if psf else None,
+                }
+
+            stats = self.stats.get(project_name)
+            if (
+                stats and stats.get("median_rent_psf") and area_sqft
+                and int(bedrooms) <= self.max_psf_fallback_bedrooms
+            ):
+                count = int(stats.get("listing_count") or 0)
+                if count >= self.min_psf_comparables:
+                    estimate = float(stats["median_rent_psf"]) * float(area_sqft)
+                    if MIN_MONTHLY_RENT <= estimate <= MAX_MONTHLY_RENT:
+                        return {
+                            "monthly_rent": round(estimate, 2),
+                            "rent_source": (
+                                f"{project_name} rent PSF median × {float(area_sqft):,.0f} sqft "
+                                f"(n={count})"
+                            ),
+                            "rent_basis": "psf_fallback",
+                            "rent_confidence": "medium" if count >= 10 else "low",
+                            "rent_sample_count": count,
+                            "rent_data_as_of": stats.get("scraped_at") or "",
+                            "rent_psf": float(stats["median_rent_psf"]),
+                        }
+            return empty
+
+        # Unknown bedroom count: project-wide median is the only option.
+        stats = self.stats.get(project_name)
+        if stats and stats.get("median_rent"):
+            count = int(stats.get("listing_count") or 0)
+            if count >= 2:
+                return {
+                    "monthly_rent": float(stats["median_rent"]),
+                    "rent_source": f"{project_name} project median (n={count})",
+                    "rent_basis": "project_median",
+                    "rent_confidence": "low",
+                    "rent_sample_count": count,
+                    "rent_data_as_of": stats.get("scraped_at") or "",
+                    "rent_psf": float(stats["median_rent_psf"]) if stats.get("median_rent_psf") else None,
+                }
+        return empty
 
 
 def get_rent_for_sale_listing(
     project_name: str,
     bedrooms: int | None,
     db_path: str,
-    config: dict,
+    config: Mapping[str, Any] | None = None,
+    sale_area_sqft: float | None = None,
 ) -> tuple[float | None, str]:
-    """Get best available rent estimate for a sale listing.
-
-    Lookup order:
-    1. Project + exact bedroom count (from cache)
-    2. Project-wide median (any bedroom)
-    3. None (caller handles area-level fallback)
-
-    Returns (median_rent, source_description)
-    """
-    conn = sqlite3.connect(db_path)
-
-    # Try exact match
-    if bedrooms is not None:
-        cur = conn.execute(
-            "SELECT median_rent, listing_count FROM rent_cache WHERE project_name = ? AND bedrooms = ?",
-            (project_name, bedrooms),
-        )
-        row = cur.fetchone()
-        if row and row[0] and row[0] > 0:
-            conn.close()
-            return row[0], f"{project_name} {bedrooms}BR (n={row[1]})"
-
-    # Try project-wide median
-    cur = conn.execute(
-        "SELECT median_rent, listing_count FROM rent_cache WHERE project_name = ? AND bedrooms = -1",
-        (project_name,),
+    """Backward-compatible wrapper around :class:`RentLookup`."""
+    cfg = (config or {}).get("rent", {})
+    lookup = RentLookup(
+        db_path,
+        min_psf_comparables=int(cfg.get("min_psf_comparables", 3)),
+        max_psf_fallback_bedrooms=int(cfg.get("psf_fallback_max_bedrooms", 3)),
     )
-    row = cur.fetchone()
-    if row and row[0] and row[0] > 0:
-        conn.close()
-        return row[0], f"{project_name} all BR (n={row[1]})"
-
-    conn.close()
-    return None, f"{project_name} no rent data"
+    result = lookup.lookup(project_name, bedrooms, sale_area_sqft)
+    return result["monthly_rent"], result["rent_source"]
 
 
 if __name__ == "__main__":
-    # Smoke test: scrape rent for Desa Parkcity
     logging.basicConfig(level=logging.INFO)
     db = "/tmp/test_rent_cache.db"
     create_rent_cache_schema(db)
-
     scraper = cloudscraper.create_scraper()
-    listings = scrape_rent_by_project("Westside Three", "eqs5n", db, scraper, delay=0.5, max_pages=2)
-    print(f"Found {len(listings)} matching rent listings")
-    medians = calculate_median_rent(listings)
-    for k, v in medians.items():
-        print(f"  {k}: {v}")
+    listings, meta = scrape_rent_by_project(
+        "Westside Three", scraper, delay=0.5, max_pages=1,
+    )
+    print(f"Matched {len(listings)} listings: {meta}")
+    summary = calculate_median_rent(listings)
+    for key, value in summary.items():
+        print(f"  {key}: {value}")

@@ -1,565 +1,324 @@
-# PRD: PropertyGuru Rental Yield Scraper & Scoring System
+# PRD: PropertyGuru Rental Yield Scraper & Shortlist Engine
 
-**Version:** 1.5
-**Date:** 2026-05-20 — Updated for live district discovery pipeline.
-**Author:** [Your Name]
-
----
+**Version:** 2.0
+**Date:** 2026-12-16
+**Scope:** Kuala Lumpur and Selangor residential apartments, condominiums, flats and service residences priced RM100,000–RM1,000,000 (configurable)
 
 ## 1. Purpose
 
-Build a scraper that collects property listings from **PropertyGuru Malaysia** for KL & Selangor residential properties, derives average rental income (by scraping rent listings for the same project), calculates rental yield and cash flow estimates, scores each listing using the shortlist logic weights, and ranks the top opportunities.
+Build a repeatable screening system that:
 
-The system is a **data-driven shortlisting tool** — it narrows hundreds of listings to a manageable top 10–20 for manual validation.
+1. Collects sale and rent listings from PropertyGuru Malaysia for KL and Selangor.
+2. Estimates rental income from **comparable same-project** rent listings.
+3. Calculates operating cash flow, net yield, cash-on-cash return, acquisition costs, DSCR and a +100 bps stress case.
+4. Scores and ranks listings with configurable weights.
+5. Produces a shortlist for human verification.
 
----
+The system narrows hundreds or thousands of listings to a manageable shortlist. It does **not** replace transacted-price checks, site visits, tenancy verification, legal due diligence or tax advice.
 
-## 2. Dual-Source Design: Sale + Rent
+## 2. Data sources
 
-The scraper collects data from **two related listing types** and joins them by project:
-
-### 2.1. Sale URL Pattern
+### 2.1 Sale search
 
 ```
 https://www.propertyguru.com.my/property-for-sale
   ?listingType=sale
   &page=<N>
-  &districtCode=<code>
+  &districtCode=<code>            # when a live code exists
   &propertyTypeGroup=N
   &propertyTypeCode=APT&propertyTypeCode=CONDO&propertyTypeCode=FLAT&propertyTypeCode=SRES
   &isCommercial=false
   &minPrice=100000&maxPrice=1000000
-  &minTopYear=2009&maxTopYear=2026
+  &minTopYear=2009&maxTopYear=<current year>
 ```
 
-When no `districtCode` is available (keyword fallback), the URL uses `_freetextDisplay` instead:
+When no district code exists, replace `districtCode` with `freetext=<area name>`.
 
-```
-  &_freetextDisplay=<area_name>
-```
+**Critical:** `_freetextDisplay` is not a filter. It is only a display label. Using it without `freetext=...` returns nationwide results (measured in December 2026: 237,554 sale results for "Sentul" instead of 1,733; 146,883 rent results instead of 1,802). Do not pass a district code and a project keyword together when a project-specific result is required.
 
-Keyword search returns fuzzy results across many areas. These are capped to `max_keyword_pages` (default: 5) in config.
-
-### 2.2. Rent URL Pattern
+### 2.2 Rent search
 
 ```
 https://www.propertyguru.com.my/property-for-rent
   ?listingType=rent
   &page=<N>
-  &districtCode=<code>
+  &freetext=<project name>
   &propertyTypeGroup=N
   &propertyTypeCode=APT&propertyTypeCode=CONDO&propertyTypeCode=FLAT&propertyTypeCode=SRES
   &isCommercial=false
-  &minTopYear=2008&maxTopYear=2026
+  &minTopYear=2008&maxTopYear=<current year>
 ```
 
-No price range on rent (area-level filtering is sufficient).
+The current implementation searches each unique sale project directly. A rent listing is accepted only if its normalised project name matches the project conservatively.
 
-### 2.3. Rental Data → Sale Data Join Strategy
+### 2.3 Extract shape
 
-For each **unique project** discovered in sale listings:
-
-1. Scrape rent listings scoped to that project name
-2. Group rent listings by **bedroom count** (same bedrooms as the sale unit)
-3. Calculate **median asking rent** per bedroom count
-4. If insufficient data for that bedroom count → fall back to project-wide median
-5. If no rent data for the project → fall back to area-level median
-6. Assign the matched median rent to each sale listing
-
-This produces the best rental income proxy: a 3BR unit uses median rent of other 3BR units in the same project.
-
----
-
-## 3. Project Scope
-
-### In Scope
-
-- **Source:** PropertyGuru Malaysia (propertyguru.com.my)
-- **Listing types:** Sale + Rent
-- **Geography:** Kuala Lumpur & Selangor (as defined in `cities.json`)
-- **Property types:** Apartment, Condominium, Flat, Service Residence (`isCommercial=false`)
-- **Sale price range:** RM 100,000 – RM 1,000,000
-- **Build year:** 2008+
-  - Sale: `minTopYear=2009`, `maxTopYear=2026`
-  - Rent: `minTopYear=2008`, `maxTopYear=2026`
-- **Extracted data (sale):** Asking price, built-up size (sqft), bedrooms, bathrooms, furnishing, location, project name, listing URL, maintenance fee (when available), listing agent
-- **Extracted data (rent):** Monthly asking rent, bedrooms, project name, location, listing URL
-- **Calculated metrics:** Price psf, gross rental yield, net rental yield, net monthly cash flow, each scoring component, final weighted score
-- **Scoring model:** 7-component weighted table (Section 7)
-- **Output:** Full CSV + ranked shortlist CSV (top 10–20; final manual review should narrow to top 3–5)
-- **Area progress CSV:** `output/area_progress.csv` tracking per-area scrape status
-
-### Deduplication
-
-Listings duplicated across overlapping KL/Selangor areas will be deduplicated by:
-- Primary key: `listing_url` (PropertyGuru unique listing ID)
-- Secondary pass: match on project name + unit size + bedrooms + price (catches agent-reposted same units)
-
-### Tenant Profile Inference
-
-Where possible, infer target tenant type from location context (e.g., university proximity → students, MRT → working adults, expat areas → expats). This informs the rental demand score (Phase 1: simple tags; Phase 2: richer inference).
-
-### Out of Scope (Phase 1)
-
-- iProperty scraping
-- Transaction / actual sale price data (Brickz / EdgeProp / JPPH)
-- Actual rental achieved (vs. asking rent)
-- Building management quality assessment (site visit needed)
-- Property management effort / tenant screening
-- Legal / title checks
-- Airbnb / short-stay permission check
-- Capital appreciation prediction
-
----
-
-## 4. Decisions & Clarifications (Resolved)
-
-| # | Question | Decision |
-|---|---|---|
-| 1 | Rental data source? | Scrape PropertyGuru **rent** listings. Join by project + bedroom count. |
-| 2 | Missing maintenance fee? | Configurable default (admin-changeable, e.g. RM 0.30/sqft). |
-| 3 | Loan assumptions? | Malaysia averages: 10% down, 35 yrs, 4.0% interest. All configurable. |
-| 4 | District codes? | **Live-discovered** — scraped from generic search pages every run. PG rotates codes; no cache file. Keyword fallback for unmatched areas. |
-| 5 | Overlapping areas (KL vs Selangor)? | Keep both — district codes likely differ. Tag by state. |
-| 6 | Rural areas? | Scrape all; if 0 results, skip. No manual filter. |
-| 7 | iProperty? | Phase 2. |
-| 8 | Frequency? | One-time initial batch + monthly runs with resume support. |
-| 9 | Build year filter? | URL param `minTopYear`/`maxTopYear` works on both sale and rent URLs. Rent uses `minTopYear=2008`. |
-
----
-
-## 5. Technical Approach
-
-### 5.1. Stack
-
-- **Language:** Python 3
-- **Scraping:** `cloudscraper` (bypasses Cloudflare) + `BeautifulSoup` for parse + built-in Next.js `__NEXT_DATA__` JSON extraction
-- **Data storage:** CSV (output); SQLite (dedup, rent cache, resume state)
-- **Loan calculator:** Standard amortisation formula
-- **Scoring:** Python module with configurable weights from `config.yaml`
-
-### 5.2. Pipeline
+The page's `__NEXT_DATA__` script contains:
 
 ```
-PHASE A — DISCOVERY
-1.  Read cities.json
-2.  Build a LIVE district code map by scraping generic search pages
-    (property-for-sale with no district filter, up to 20 pages)
-3.  For each area in KUALA_LUMPUR + SELANGOR:
-    a. Match area name to district name (exact → parenthetical → fuzzy substring)
-    b. If matched → use district code for tight filtering
-    c. If unmatched → keyword fallback (keyword search returns all listings,
-       no district filter)
+props.pageProps.pageData.data.listingsData[*].listingData
+```
+
+Important fields:
+
+- `id`, `localizedTitle`, `fullAddress`, `url`, `price.value`, `bedrooms`, `bathrooms`, `floorArea`
+- `listingFeatures`: nested arrays and objects. Current card-v2 IDs include `listing-card-v2-bedrooms`, `-bathrooms`, `-area`, `-unit-type`, `-tenure`, `-build-year`.
+- `badges`, `additionalData.districtText`, `additionalData.regionText`, `additionalData.districtCode`
+- `typeCode`: `SALE`/`RENT` (used to reject promoted cards of the wrong transaction type)
+- `gaProduct.price` is only a fallback; the primary source is `listingData.price.value`.
+
+The old parser skipped array feature entries, so build year, property type and tenure were silently empty after PropertyGuru's card change.
+
+## 3. Functional scope
+
+### In scope
+
+- KL and Selangor areas from `cities.json` (154 state-qualified entries; 147 unique area names).
+- Sale and rent listing collection with polite delays and retry/resume.
+- Live district-code discovery from generic search pages; no hardcoded cache file.
+- Project + bedroom rent estimates with sample-size confidence.
+- Financial calculations and configurability.
+- Audit outputs: scored, unscored, rent trace, area progress, run metadata.
+- Unit tests.
+
+### Out of scope
+
+- Transaction/actual sold prices (Brickz/EdgeProp/JPPH), actual signed rents or occupancy.
+- Building management quality, site inspection, title/legal searches.
+- Mortgage eligibility, DSR, income tax, RPGT and exit costs.
+- Short-stay/Airbnb compliance.
+- iProperty or other portals.
+
+### Geography keys
+
+Seven names exist in both states: Ampang, Batu Caves, Cheras, Gombak, Kepong, Sentul, Ulu Kelang. Resume state and discovery codes are keyed as `state::area`; using area name alone incorrectly merged these entries.
+
+## 4. Pipeline
+
+```
+PHASE A — DISCOVER
+  Read cities.json; scrape generic sale search pages to extract current district names/codes.
+  Match area names: exact → parenthetical → comma part → guarded fuzzy substring.
+  Store results by state::area. No district cache file.
 
 PHASE B — SALE SCRAPE
-4.  For each area:
-    a. Build search URL (districtCode if available, else _freetextDisplay)
-    b. Validate: if district code returns 0 listings, auto-fallback to keyword
-    c. Paginate sale listings (2s delay between pages)
-    d. Extract `__NEXT_DATA__` JSON from page HTML → `pageData.data.listingsData[*]`
-    e. Parse each listing:
-       - Price: primary from `listingData.price.value` (int),
-         fallback to `gaProduct.price` (string)
-       - sqft, bedrooms, bathrooms: direct int fields on `listingData`
-       - build_year, property_type, tenure: from `listingFeatures` array
-         (dataAutomationId matching on "unit-type", "tenure", "build-year")
-       - build_year fallback: badges text match ("Completion: YYYY")
-       - Project name (`localizedTitle`), address, listing URL, listing ID
-    f. Collect unique project names → feed Phase C
-    g. Save resume state (area, page) to scrape_state.db
-    h. Use `paginationData.totalPages` to stop when exceeded
-    i. Keyword search areas: limited to max_keyword_pages (default: 5)
+  For each state/area:
+    - Use district code if available; validate that page 1 has results.
+    - If the code returns zero results, fall back to freetext.
+    - Use freetext only for areas without a code.
+    - Parse current card schema; validate price/area/type/region.
+    - Upsert sale listings and page-completion state.
+    - On a completed full (non-resume) refresh, purge listings for that area
+      that were not seen after the run start.
 
-PHASE C — RENT SCRAPE
-5.  For each unique project from Phase B:
-    a. Search rent listings for that project's area (district_code)
-    b. Parse: monthly rent, bedrooms, URL
-    c. Fuzzy-match project name against listing titles
-    d. Save raw listings to rent_project_listings table
-    e. Group by bedroom count
-    f. Calculate median rent per bedroom count
-    g. Cache to rent_cache.db (project + bedrooms → median_rent)
+PHASE C — RENT REFRESH
+  Create v2 rent schema (legacy v1 cache backed up and reset).
+  Unique non-marketing sale projects are searched directly by project keyword.
+  Skip projects searched within rent_cache_ttl_days unless --refresh-rent.
+  Accept only type RENT, plausible rent/area, conservative title matches.
+  Remove bedroom-group outliers; store raw records plus per-bedroom/project caches.
 
-PHASE D — JOIN & CALCULATE
-6.  For each sale listing:
-    a. Lookup: rent_cache[project][bedrooms] → median monthly rent
-       Fallback: rent_cache[project][-1] → project-wide median
-       Fallback: None (no area-level fallback in Phase 1)
-    b. Calculate monthly loan repayment via loan.py
-    c. Calculate gross yield, net yield, net monthly cash flow
-    d. Calculate each scoring component (Section 7)
-    e. Compute weighted total score
+PHASE D — JOIN & SCORE
+  Deduplicate sale listings before statistics.
+  For each sale listing, look up rent:
+    1. same project + same bedroom median;
+    2. otherwise same-project median rent psf × subject floor area (≥3 samples,
+       only for 3 bedrooms or fewer);
+    3. unknown bedrooms only: project-wide median (n≥2).
+  Apply 5% rent haircut; calculate costs, financing, acquisition costs, stress case.
+  Calculate comparable price/supply statistics excluding the subject listing.
+  Score 7 components and total.
 
 PHASE E — OUTPUT
-7.  Deduplicate across areas (same listing URL → keep first; secondary
-    fingerprint on project_name + price + bedrooms + area_sqft)
-8.  Sort descending by score
-9.  Write all_sales_listings.csv + all_rentals_listings.csv + top_shortlist.csv
-10. Write area_progress.csv (per-area scrape status, listing counts, rent data)
-11. Print summary: areas scraped, listings found, top 10 with score + cash flow + yield
+  Write scored, unscored, shortlist, rent trace, area progress and run metadata.
+  Optional --verify-shortlist walks ranked eligible candidates, fetches their
+  listing pages and publishes only listings still live at the same asking price.
 ```
 
-### 5.3. Resume & Monthly Run Logic
+### Resume and freshness
 
-- **State file:** `scrape_state.db` (SQLite)
-  - Table `scrape_state`: `area_name`, `listing_type`, `last_page`, `total_pages`, `completed`, `scraped_at`
-  - Table `sale_listings`: all parsed sale listings keyed by listing_id
-- **Monthly run:**
-  - If full scrape completed < 30 days → skip
-  - If incomplete (`last_page < total_pages`) → resume from last page
-  - If > 30 days → full re-scrape (clear state)
-- **Idempotency:** Sale listings keyed by PropertyGuru listing_id → upsert
-- **Resume mode** (`--resume`): skips completed areas, continues from last page for incomplete areas
+- `scrape_state` primary key: `(state, area_name, listing_type)`.
+- `--resume` skips completed areas and continues incomplete areas from `last_page`.
+- Without `--resume`, completed sale areas are re-scraped. Listings not seen in the refreshed area are purged after completion (only when the area run finishes, so an interrupted run does not delete evidence).
+- Rent freshness is controlled by `rent_cache_ttl_days` (default 31). Search status, including "no matching rent listings", is stored to prevent repeated requests every run.
+- Monthly expectations: full sale refresh and stale/forced rent refresh, then scoring. Current checked-in sale data is a May 2026 snapshot; see `output/run_metadata.json` for actual ages.
 
-### 5.4. District Code Discovery
+## 5. Financial model
+
+### 5.1 Formulas
 
 ```
-Phase 1: Build live district map
-  - Scrape generic property-for-sale pages (no district filter, up to 20 pages)
-  - Extract EVERY listing's additionalData: {districtCode, districtText}
-  - Returns a fresh {district_name → code} map
-
-Phase 2: Match areas to districts
-  - 1. Exact case-insensitive match
-  - 2. Parenthetical breakdown (e.g. "Port Klang (Pelabuhan Klang)")
-  - 3. Comma-separated part matching
-  - 4. Substring match with >0.6 SequenceMatcher ratio
-
-Phase 3: Keyword fallback for unmatched areas
-  - Areas that don't match any PG district name get no district code
-  - They use _freetextDisplay keyword search instead
-  - Capped to max_keyword_pages (default: 5) since results span areas
-  - Code validates district_code usability: if resultCount == 0, falls back
-
-No district_cache.yaml — codes are always discovered fresh. PG rotates them.
+Gross yield (%)          = annual estimated rent / purchase price × 100
+Net yield (%)            = annual NOI / purchase price × 100
+Cash-on-cash (%)         = annual net cash flow after debt service / cash invested × 100
+Net monthly cash flow    = monthly rent - operating costs - monthly loan instalment
+NOI                      = rent - maintenance - repairs - vacancy - property tax/insurance - agent/management - tenant placement
+Cash invested            = down payment + transfer duty + loan stamp duty + SPA/loan legal fees + valuation
+DSCR                     = monthly NOI / monthly loan instalment
 ```
 
-### 5.5. Page Data Extraction (Next.js)
+The old formula divided post-debt-service cash flow by the down payment and called it "net yield". That could report 63%+ net yields and was replaced.
 
-PropertyGuru is built on Next.js. Listing data is serialised into the page HTML via:
+### 5.2 Loan and stress
 
-```
-<script id="__NEXT_DATA__" type="application/json">
-  { "props": { "pageProps": { "pageData": { "data": { ... } } } } }
-</script>
-```
+- Standard amortisation: `M = P × [r(1+r)^n] / [(1+r)^n − 1]`.
+- Base case: 10% down payment, 35-year tenure, 4.10% effective rate (current SBR-linked example rate).
+- Stress case: +100 bps (5.10%); same principal/tenure.
+- 0% financing is supported (straight-line principal); negative rates are rejected.
 
-**Listing data location:** `.__NEXT_DATA__.props.pageProps.pageData.data.listingsData[*]`
-- `listingData.id` — unique listing ID
-- `listingData.localizedTitle` — project name
-- `listingData.fullAddress` — address string
-- `listingData.price.value` — price as integer (primary source)
-- `listingData.bedrooms` — int (direct field)
-- `listingData.bathrooms` — int (direct field)
-- `listingData.floorArea` — int sqft (direct field)
-- `listingData.listingFeatures` — array of feature objects (unit-type, tenure, build-year)
-- `listingData.badges` — fallback build year from "Completion: YYYY"
-- `listingData.additionalData.districtCode` — district code
-- `listingData.additionalData.districtText` — district name
-- `gaProduct.price` — price as string integer (fallback)
-- `gaProduct.brand` — developer name
-- `paginationData` — currentPage, totalPages
-- `resultCount` — (used to validate non-empty district code)
+### 5.3 Operating costs
 
-**No HTML parsing needed** — all structured data is in the embedded JSON.
+- Maintenance by property type: Service Residence RM0.40 psf; Condominium RM0.35; Apartment RM0.25; Flat RM0.15; fallback RM0.35. Configurable; JMB fees vary widely.
+- Repairs: 5% of rent. Vacancy: 8.33% (~1 month/year).
+- Property tax, assessment/quit rent and insurance: RM150/month default.
+- Management/agent fee: 0% default (self-manage).
+- Tenant placement: 0 months/year default.
+- Rent haircut: 5% from asking median to conservative achieved estimate.
+- Income tax, RPGT and exit taxes are intentionally outside recurring cash flow.
 
----
+### 5.4 Acquisition costs
 
-## 6. Metrics Calculation
+Estimates at purchase:
 
-### 6.1. Gross Rental Yield
+- MOT: 1% first RM100k, 2% next RM400k, 3% next RM500k, 4% above RM1m.
+- Loan stamp duty: 0.5% of loan.
+- SPA legal fee and loan legal fee: SRO 2023 scale (1.25% first RM500k + 1% after), minimum RM500 each, plus 8% SST. No discount assumed.
+- Valuation: RM1,000 default.
+- First-home stamp-duty exemptions are not assumed. Foreign-buyer 8% transfer duty from 1 Jan 2026 is not modeled separately.
 
-```
-Gross Yield (%) = (Median Annual Asking Rent / Purchase Price) × 100
-```
+## 6. Scoring model
 
-Example: RM 500k purchase, RM 2,000/month median rent → (24,000 / 500,000) × 100 = **4.8%**
+| Component | Weight | Score = 10 | Score = 0 |
+|---|---:|---|---|
+| Net monthly cash flow | 25% | ≥ RM500 | ≤ RM0 |
+| Net rental yield | 20% | ≥ 3.0% (2026 market-calibrated) | ≤ 0% |
+| Rental market depth | 15% | ≥ 20 retrieved project rent listings (one search page) | 0 |
+| Price vs comparables | 15% | ≥20% below same-project/bedroom median psf | ≥20% above |
+| MRT/LRT/job-hub access | 10% | Curated area proxy, max 10 | 0 |
+| Competition / comparable supply | 10% | ≤5 similar sale listings | ≥30 |
+| Building quality proxy | 5% | Build year 2026 | Build year 2008 |
 
-### 6.2. Net Rental Yield
+Linear interpolation between endpoints. Missing build year is neutral (5). Weights are validated; they must be present, non-negative and sum to 1.0.
 
-```
-Net Annual Cash Flow = Annual Rent − Annual Loan Repayment − Annual Costs
-Net Yield (%) = (Net Annual Cash Flow / Down Payment) × 100
-```
+Comparable definition: same project and same bedroom count where at least 3 comparables exist; otherwise same project all bedrooms where at least 3 exist; otherwise price score is neutral. The subject listing is excluded from its own median and from the competition count.
 
-### 6.3. Net Monthly Cash Flow
+`rental demand` is explicitly a liquidity proxy, not occupancy. A large rental pool can also mean oversupply. The default project search fetches one page (20 results), so counts above 20 are truncated and 20 is used as the full-credit point. "Building quality" is an age proxy, not an inspection.
 
-```
-Net Monthly Cash Flow = Monthly Rental Income
-                      − Monthly Loan Repayment
-                      − Monthly Maintenance Fee
-                      − Monthly Repairs Buffer (5% of rent)
-                      − Monthly Vacancy Buffer (8.33% = 1 month/year)
-                      − Monthly Tax/Insurance (configurable, e.g. RM 150)
-                      − Monthly Agent Fee (0% if self-manage)
-```
+### Confidence and eligibility
 
-### 6.4. Loan Repayment (Standard Amortisation)
+- Exact bedroom median: `low` at n=1, `medium` at n=2–4, `high` at n≥5.
+- PSF fallback: `low` if project rent sample <10, `medium` if ≥10.
+- Unknown-bedroom project median: `low`.
+- `shortlist_eligible=yes` only when confidence meets `shortlist.min_rent_confidence` (default medium) and gross yield is below the 15% plausibility cap. Low-confidence rows and high-yield outliers remain in `all_sales_listings.csv` for audit but are excluded from `top_shortlist.csv`.
+- Optional live verification marks checked candidates as `active`, `inactive`, `price_changed` or `check_failed`; only active, unchanged-price listings enter the verified shortlist.
 
-```
-M = P × [r(1+r)^n] / [(1+r)^n − 1]
+## 7. Data quality rules
 
-  P = Loan amount   = Purchase Price − (Purchase Price × down_payment_pct)
-  r = Monthly rate  = Annual interest rate / 12
-  n = Total months  = Tenure years × 12
-```
+- Reject listing type mismatches (sale card in rent search and vice versa).
+- Rent bounds: RM300–RM50,000; area 100–10,000 sqft; rent psf 0.20–50.00.
+- Rent-psf fallback is limited to 3 bedrooms or fewer; larger units need a same-bedroom comp.
+- Sale bounds: configured price band, area 100–20,000 sqft, allowed property types, KL/Selangor region only.
+- Remove bedroom-group outliers outside 0.30×–3.00× the group median.
+- Assertive project-name normalisation: strip common property words, ignore "@" location suffixes and non-numeric parentheticals, collapse repeated words; require an exact normalised match or a multi-word prefix covering at least half the longer name whose extra suffix has no number/phase/variant token. Two shared words or a phase-name prefix are not enough.
+- Marketing-copy "project titles" are dismissed from rent search and scoring; those listings are reported as unscored with a reason.
+- Duplicate listing IDs, URLs and unit fingerprints are removed before project medians and competition counts.
+- Gross yields above 15% are flagged as likely data errors/tenant anomalies and excluded from the default shortlist.
 
-Default: 10% down → 90% loan. Rate 4.0% p.a. → 0.333% monthly. 35 years → 420 months.
+## 8. Configuration
 
-### 6.5. Price Per Sqft (psf)
+`backend/config.yaml` contains sale filters, crawl delays, rent TTL/sample settings, loan/stress rates, operating costs, acquisition costs, rent haircut, shortlist confidence, scoring weights/thresholds, connectivity proxies, market reference data and source URLs.
 
-```
-psf = Purchase Price / Built-Up Size (sqft)
-```
+See [docs/MARKET_DATA_2026-12.md](docs/MARKET_DATA_2026-12.md) for the December 2026 calibration and citations. `config.yaml` is the single source of truth for formula inputs.
 
----
+## 9. CLI
 
-## 7. Shortlist Scoring Model
-
-Exact mapping from `resources/context.md` recommended shortlist logic:
-
-| # | Score Component | Weight | Calculation Source |
-|---|---|---|---|
-| 1 | **Net cash flow estimate** | **25%** | From Section 6.3 — higher positive cash flow = better |
-| 2 | **Net rental yield** | **20%** | From Section 6.2 — higher yield = better |
-| 3 | **Rental demand score** | **15%** | Count of rent listings in same project (more = higher demand) |
-| 4 | **Price vs similar listings** | **15%** | Sale psf vs median psf of same project — below median = good value |
-| 5 | **MRT/LRT/job hub access** | **10%** | Phase 1: manual tag per area in config; Phase 2: GIS auto-calc |
-| 6 | **Competition / future supply risk** | **10%** | Inverse: count of similar sale listings in same project — more = riskier |
-| 7 | **Building quality proxy** | **5%** | Based on build year recency — newer = higher score |
-
-**Total: 100%**
-
-### 7.1. Normalisation (Each Component → 0–10 Score)
-
-| Component | Score = 10 when | Score = 0 when |
-|---|---|---|
-| Net cash flow | ≥ RM 500/month positive | ≤ RM 0 |
-| Net rental yield | ≥ 6.0% | ≤ 0% |
-| Rental demand | Top percentile of listing counts | No rent listings found |
-| Price vs similar | psf ≥20% below project median | psf ≥20% above project median |
-| MRT/LRT access | Manual config (Phase 1: 10 = prime, 5 = good, 0 = poor) | — |
-| Competition risk | ≤ 5 similar sale listings in project | ≥ 30 similar sale listings |
-| Building quality | Build year = 2026 | Build year = 2008 |
-
-Linear interpolation between floor and ceiling.
-
-### 7.2. Final Score
-
-```
-Final Score (0–10) = (Cash Flow × 0.25)
-                   + (Net Yield × 0.20)
-                   + (Rental Demand × 0.15)
-                   + (Price vs Similar × 0.15)
-                   + (MRT Access × 0.10)
-                   + (Competition Risk × 0.10)
-                   + (Building Quality × 0.05)
+```bash
+python scraper.py                         # full scrape + rent refresh + score
+python scraper.py --resume                # skip completed sale areas
+python scraper.py --dry-run               # discovery preview only
+python scraper.py --max-areas 5           # limit sale areas (testing)
+python scraper.py --area "Bangsar"        # sale-area substring filter
+python scraper.py --skip-sale --refresh-rent
+python scraper.py --rescore-only          # no network; recompute outputs
+python scraper.py --rescore-only --verify-shortlist
+python scraper.py --proxy http://...
+python scraper.py --verbose
 ```
 
-Shortlist = top **10–20 listings** by final score.
+Rent-only operations still use every project found in the existing sale database; `--area` only filters the sale phase.
 
----
+## 10. Outputs
 
-## 8. Configuration (`config.yaml`)
-
-```yaml
-scraper:
-  min_price: 100000
-  max_price: 1000000
-  min_top_year_sale: 2009
-  max_top_year_sale: 2026
-  min_top_year_rent: 2008
-  max_top_year_rent: 2026
-  request_delay_seconds: 2
-  max_retries: 3
-  max_keyword_pages: 5    # cap for areas without district codes (keyword search)
-
-loan:
-  down_payment_percent: 10
-  tenure_years: 35
-  interest_rate_percent: 4.0
-
-costs:
-  maintenance_fee_default_psf: 0.30
-  repairs_buffer_percent: 5           # of monthly rent
-  vacancy_buffer_percent: 8.33        # ~1 month/year
-  tax_insurance_monthly: 150          # RM
-  agent_fee_percent: 0                # 0 if self-manage
-
-scoring:
-  weights:
-    net_cash_flow: 0.25
-    net_rental_yield: 0.20
-    rental_demand: 0.15
-    price_vs_similar: 0.15
-    mrt_access: 0.10
-    competition_risk: 0.10
-    building_quality: 0.05
-  thresholds:
-    cash_flow_perfect: 500            # RM/month → score 10
-    net_yield_perfect: 6.0            # % → score 10
-    building_quality_min_year: 2008
-    building_quality_max_year: 2026
-  mrt_manual_scores:
-    default: 5
-```
-
-All values admin-changeable — no code changes needed.
-
----
-
-## 9. Deliverables
-
-| # | File | Purpose |
-|---|---|---|
-| # | Location | File | Purpose |
-|---|---|---|---|
-| 1 | `backend/` | `discover_districts.py` | Live district code discovery from generic search pages |
-| 2 | `backend/` | `scraper.py` | Main entry point — orchestrates sale + rent scraping |
-| 3 | `backend/` | `rent_proxy.py` | Scrapes rent listings, groups by project+bedroom, calculates median |
-| 4 | `backend/` | `loan.py` | Amortisation formula → monthly repayment |
-| 5 | `backend/` | `score.py` | Scoring engine (7 components, normalisation, weighted sum) |
-| 6 | `backend/` | `config.yaml` | All tunable parameters |
-| 7 | `backend/` | `cities.json` | Area definitions (KL + Selangor) |
-| 8 | root | `rent_cache.db` | Auto-created SQLite — cached rent data per project |
-| 9 | root | `scrape_state.db` | Auto-created SQLite — resume state |
-| 10 | root | `output/all_sales_listings.csv` | Full scraped dataset with all sale metrics + rent estimates |
-| 11 | root | `output/all_rentals_listings.csv` | Raw rent listing data for traceback |
-| 12 | root | `output/top_shortlist.csv` | Ranked shortlist (top 20) |
-| 13 | root | `output/area_progress.csv` | Per-area scrape status, listing counts |
-| 14 | root | `README.md` | Setup & usage instructions |
-
----
-
-## 10. Constraints & Risks
-
-| Risk | Mitigation |
+| File | Purpose |
 |---|---|
-| Cloudflare bot protection | Use `cloudscraper` (TLS fingerprint + cookie reverse-engineer) — confirmed working on 2026-05-18 |
-| Rate limiting / IP blocking | 2s between pages; rotating user-agents from config |
-| Next.js client-side rendering bypass | Extract listing data from `__NEXT_DATA__` script tag (server-serialised JSON) — no Playwright needed |
-| Missing maintenance fee | Configurable default in `config.yaml` |
-| Missing rental data for some projects | Project-wide median fallback (no area-level fallback in Phase 1) |
-| URL structure changes | Log errors prominently; flexible URL builder |
-| District code churn | **Live discovery** — no hardcoded codes. Always extracted fresh. |
-| Local IP blocking | `--proxy` flag for proxy rotation |
-| Legal / ToS compliance | Review `robots.txt`; respect crawl-delay; limit frequency |
+| `output/all_sales_listings.csv` | Scored sale listings with rent, financial and scoring columns |
+| `output/unscored_sales_listings.csv` | Sale listings lacking clean rent or rejected marketing-title cards |
+| `output/top_shortlist.csv` | Top eligible listings (default 20) |
+| `output/all_rentals_listings.csv` | Clean raw rent records for traceback |
+| `output/area_progress.csv` | All 154 state-qualified areas, codes, page progress and counts |
+| `output/run_metadata.json` | Generation/data ages, assumptions, warnings and source links |
 
----
+CSV rows carry `sale_scraped_at`, `rent_scraped_at`, `rent_basis`, `rent_confidence`, `rent_sample_count`, acquisition-cost components, stress metrics and `data_notes`. After live verification they also carry `listing_status`, `live_price` and `listing_verified_at`.
 
-## 11. Architecture Diagram (Text)
+## 11. Testing
 
-```
-RentalYield/
-├── backend/                    ← All Python + config
-│   ├── cities.json ─────────┐
-│   │                       ▼
-│   ├── discover_districts.py ──── live district extraction
-│   │   (generic search pages)     (no cache file)
-│   │                                               │
-│   ├── config.yaml ──► scraper.py ◄────────────────┘
-│   │                       │
-│   │       ┌────────────────┼────────────────┐
-│   │       ▼                ▼                ▼
-│   │ scrape_state.db   rent_proxy.py    sale_listings
-│   │ (resume state)    (per-project)    (scrape_state.db)
-│   │       │                │                │
-│   │       └───────┬────────┘                │
-│   │               ▼                         │
-│   │     join by project+bedroom             │
-│   │               │                         │
-│   │        ┌──────┴──────┐                  │
-│   │        ▼             ▼                  │
-│   │   loan.py        score.py               │
-│   │        │             │                  │
-│   │        └──────┬──────┘                  │
-│   │               ▼                         │
-│   │     ┌────────┴────────┐                 │
-│   │     ▼                 ▼                 ▼
-│   │ all_sales_listings  all_rentals      top_shortlist
-│   │ .csv [project dir]  _listings.csv    .csv
-│   │
-├── output/                    ← CSV results
-│   ├── all_sales_listings.csv
-│   ├── all_rentals_listings.csv
-│   ├── top_shortlist.csv
-│   └── area_progress.csv
-│
-├── scrape_state.db            ← Resume state
-├── rent_cache.db              ← Rent cache
-├── PRD.md
-└── readme.md
+`backend/tests/` uses `unittest` and does not require network access:
 
-area_progress.csv (per-area status, in output/)
-terminal summary (top 10, printed to stdout)
+- loan/amortisation/zero-rate/duty/legal-fee/acquisition/net-yield/cash-on-cash/stress;
+- weight validation and all scoring boundaries;
+- URL construction (freetext vs district), card-v2 feature parsing, project matching and marketing-title detection;
+- rent parser rejection cases, outlier removal, medians, TTL, confidence, legacy-cache migration;
+- state-key collision migration, deduplication and an end-to-end metrics/unscored split test.
+
+Run:
+
+```bash
+python -m unittest discover -s backend/tests -v
 ```
 
----
+## 12. Risks and limitations
 
-## 12. CLI Reference
-
-All commands are run from the `backend/` directory:
-
-```
-cd backend
-pip install cloudscraper beautifulsoup4 lxml pyyaml
-
-python3 scraper.py                         # Full run
-python3 scraper.py --resume                # Resume incomplete scrape
-python3 scraper.py --dry-run               # Discover + preview only
-python3 scraper.py --max-areas 5           # Limit areas for testing
-python3 scraper.py --area "Bangsar"        # Single area
-python3 scraper.py --proxy http://...      # HTTP/HTTPS proxy
-python3 scraper.py --verbose / -v          # Debug logging
-```
-
-(Or from the project root: `python3 backend/scraper.py [options]`)
-
----
-
-## 13. Future Phases
-
-| Phase | Scope |
+| Risk | Mitigation / status |
 |---|---|
-| **Phase 2** | iProperty integration, dual-source dedup |
-| **Phase 3** | Transaction price lookup (Brickz/EdgeProp API) |
-| **Phase 4** | Auto MRT/LRT distance via GIS (replace manual scores) |
-| **Phase 5** | Dashboard / web UI for interactive filtering & map view |
-| **Phase 6** | Automated monthly run with email/notification delivery |
+| Asking rent ≠ achieved rent | 5% haircut; verify signed tenancy/actual rent |
+| Asking price ≠ transacted price | Use Brickz/EdgeProp/JPPH before making an offer |
+| Cloudflare / anti-scraping | cloudscraper; polite delays; retries; proxy option |
+| Card schema changes | Nested feature parser + tests; monitor parse failures |
+| Old/closed listings | Snapshot date in metadata; `--verify-shortlist` checks live listing pages and drops redirected/removed units; run a full sale refresh for the entire universe |
+| Location-name ambiguity | Live discovery, state-qualified keys, region filter |
+| Rent sample bias | Direct project search, exact-bedroom median, outlier filtering, confidence flags |
+| Property management quality | Not scraped; site visit and management accounts needed |
+| Tax position | Investor-specific; excluded, documented |
+| Maintenance fee | Tier assumptions; actual JMB/MC statements needed |
+| Market timing/interest rates | Configurable base/stress rates; review market data before decisions |
 
----
+## 13. Future phases
 
-## 14. Filesystem Layout
+- Transaction-price integration (Brickz/EdgeProp/JPPH).
+- Actual signed-rent and occupancy datasets.
+- MRT/LRT station GIS distance rather than curated proxies.
+- Maintenance-fee extraction from listing descriptions.
+- Web dashboard and scenario modelling (vacancy, rates, rent growth, tax).
+- Automated monthly run notifications.
+- Optional live availability check for shortlisted listings.
 
-```
-RentalYield/
-├── PRD.md                          ← This document
-├── readme.md                       ← Setup & usage
-├── output/                         ← Scraped CSV results
-│   ├── all_sales_listings.csv      ← Full scored dataset
-│   ├── all_rentals_listings.csv    ← Raw rent listings for traceback
-│   ├── top_shortlist.csv           ← Ranked top 20
-│   └── area_progress.csv           ← Per-area scrape status
-├── scrape_state.db                 ← Auto-generated (resume state + sale listings)
-├── rent_cache.db                   ← Auto-generated (rental data cache)
-├── backend/                        ← All backend code, config, data files
-│   ├── scraper.py                  ← Main entry point
-│   ├── discover_districts.py       ← Live district code discovery
-│   ├── discover_all_codes.py       ← Bulk code discovery script
-│   ├── discover_missing.py         ← Script for unmatched areas
-│   ├── rent_proxy.py               ← Rent scraper & median calculator
-│   ├── loan.py                     ← Amortisation & cash flow
-│   ├── score.py                    ← 7-component scoring engine
-│   ├── save_cache.py               ← Cache utility script
-│   ├── config.yaml                 ← All tunable parameters
-│   ├── cities.json                 ← KL & Selangor area definitions
-│   ├── district_cache.yaml         ← Cached district codes
-│   ├── resources/
-│   │   └── context.md              ← Source of scoring weights etc.
-│   ├── .env.example
-│   ├── .gitignore
-│   ├── COMMANDS.txt
-│   └── _debug.md                   ← Runtime notes / debugging
-```
+## 14. Change log
 
-All commands should be run from the `backend/` directory (or use `python3 backend/scraper.py` from the project root).
+### v2.0 — 2026-12-16
+
+- Correct keyword filtering (`freetext`), discovery wiring, state-qualified keys.
+- Rewritten rent scraper/cache with validation, TTL, confidence and migration.
+- Corrected net yield and added cash-on-cash, acquisition costs, stress test, DSCR.
+- Current-card schema parser; marketing-title handling; correct comparable medians.
+- Legacy -1 bedroom values normalised; 4BR+ units need a same-bedroom rent.
+- Gross-yield plausibility cap and optional live URL verification of shortlisted listings.
+- Market calibration to Dec 2026 Malaysia data.
+- Tests, run metadata and data-age warnings.
+
+### v1.5 — 2026-05-20
+
+- Live district discovery; initial rent cache/score pipeline.
+
+### v1.0
+
+- Initial sale + rent scraper, loan calculator and weighted scoring.

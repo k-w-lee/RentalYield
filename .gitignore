@@ -1,0 +1,8 @@
+.DS_Store
+.venv/
+__pycache__/
+*.pyc
+*.db
+*.db-journal
+*.v1-backup-*.db
+output/

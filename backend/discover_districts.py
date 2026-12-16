@@ -22,8 +22,12 @@ import logging
 import random
 import time
 import difflib
+from pathlib import Path
+
 import cloudscraper
 from bs4 import BeautifulSoup
+
+import pg_common as pgb
 
 log = logging.getLogger(__name__)
 
@@ -42,13 +46,7 @@ def build_generic_url(page: int = 1, listing_type: str = "sale") -> str:
 
     Used to scrape listing data and extract current district codes.
     """
-    return (
-        f"https://www.propertyguru.com.my/property-for-{listing_type}"
-        f"?listingType={listing_type}&page={page}"
-        f"&propertyTypeGroup=N"
-        f"&propertyTypeCode=APT&propertyTypeCode=CONDO&propertyTypeCode=FLAT&propertyTypeCode=SRES"
-        f"&isCommercial=false&minTopYear=2009&maxTopYear=2026"
-    )
+    return pgb.build_search_url(listing_type, page, include_price=False)
 
 
 def build_search_url(
@@ -61,31 +59,17 @@ def build_search_url(
 
     Uses districtCode when available (tighter filtering), otherwise keyword.
     """
-    encoded = area_name.replace(" ", "+")
-    base = f"https://www.propertyguru.com.my/property-for-{listing_type}"
-    
-    if district_code:
-        params = (
-            f"listingType={listing_type}&page={page}&districtCode={district_code}"
-            f"&propertyTypeGroup=N"
-            f"&propertyTypeCode=APT&propertyTypeCode=CONDO&propertyTypeCode=FLAT&propertyTypeCode=SRES"
-            f"&isCommercial=false"
-        )
-        # Add year filters
-        params += "&minTopYear=2009&maxTopYear=2026"
-        if listing_type == "sale":
-            params += f"&_freetextDisplay={encoded}"
-        return f"{base}?{params}"
-    else:
-        params = (
-            f"listingType={listing_type}&page={page}"
-            f"&propertyTypeGroup=N"
-            f"&propertyTypeCode=APT&propertyTypeCode=CONDO&propertyTypeCode=FLAT&propertyTypeCode=SRES"
-            f"&isCommercial=false&minTopYear=2009&maxTopYear=2026"
-        )
-        # Use keyword search as fallback
-        params += f"&_freetextDisplay={encoded}"
-        return f"{base}?{params}"
+    # IMPORTANT: PG filters keyword searches with `freetext`, not
+    # `_freetextDisplay`. Supplying only the display parameter returns the
+    # entire national listing set (millions of results) and was the root cause
+    # of mislabelled listings in earlier output.
+    return pgb.build_search_url(
+        listing_type,
+        page,
+        district_code=district_code,
+        freetext=None if district_code else area_name,
+        include_price=(listing_type == "sale"),
+    )
 
 
 def build_rent_url(
@@ -132,19 +116,10 @@ def extract_live_district_map(
             continue
 
         try:
-            soup = BeautifulSoup(r.text, "lxml")
-            nd = soup.find("script", id="__NEXT_DATA__")
-            if not (nd and nd.string):
+            page_data, _ = pgb.extract_page_payload(r.text)
+            if not page_data:
                 continue
-
-            data = json.loads(nd.string)
-            listings = (
-                data.get("props", {})
-                .get("pageProps", {})
-                .get("pageData", {})
-                .get("data", {})
-                .get("listingsData", [])
-            )
+            listings = pgb.page_listings(page_data)
 
             new_this_page = 0
             for listing in listings:
@@ -254,63 +229,53 @@ def discover_district_code(
         return None
 
     try:
-        soup = BeautifulSoup(r.text, "lxml")
-        nd = soup.find("script", id="__NEXT_DATA__")
-        if nd and nd.string:
-            data = json.loads(nd.string)
-            
-            # Method A: Check if PG auto-resolved (works for well-known districts)
-            saved = (
-                data.get("props", {})
-                .get("pageProps", {})
-                .get("pageData", {})
-                .get("data", {})
-                .get("savedSearchData", {})
-                .get("searchParams", {})
-            )
-            dc = saved.get("district_code")
-            if dc and isinstance(dc, list) and len(dc) > 0:
-                log.info(f"  '{area_name}': {dc[0]} (keyword-resolved)")
-                return dc[0]
-            if dc and isinstance(dc, str):
-                log.info(f"  '{area_name}': {dc} (keyword-resolved)")
-                return dc
+        page_data, _ = pgb.extract_page_payload(r.text)
+        if not page_data:
+            return None
 
-            # Method B: Extract majority district from page listings
-            listings = (
-                data.get("props", {})
-                .get("pageProps", {})
-                .get("pageData", {})
-                .get("data", {})
-                .get("listingsData", [])
-            )
-            if listings:
-                district_counts: dict[str, int] = {}
-                district_codes: dict[str, str] = {}
-                for listing in listings:
-                    addl = listing.get("listingData", {}).get("additionalData", {})
-                    dc2 = addl.get("districtCode", "")
-                    dt2 = addl.get("districtText", "")
-                    if dc2 and dt2:
-                        dt2_clean = dt2.strip()
-                        district_counts[dt2_clean] = district_counts.get(dt2_clean, 0) + 1
-                        if dt2_clean not in district_codes:
-                            district_codes[dt2_clean] = dc2
+        # Method A: Check if PG auto-resolved the keyword to a district.
+        saved = (
+            page_data.get("data", {})
+            .get("savedSearchData", {})
+            .get("searchParams", {})
+        )
+        search_params = page_data.get("searchParams", {}) or {}
+        dc = saved.get("district_code") or search_params.get("districtCode")
+        if isinstance(dc, list) and dc:
+            log.info(f"  '{area_name}': {dc[0]} (keyword-resolved)")
+            return dc[0]
+        if isinstance(dc, str) and dc:
+            log.info(f"  '{area_name}': {dc} (keyword-resolved)")
+            return dc
 
-                if district_counts:
-                    # Check if majority of results fall under one district
-                    total = sum(district_counts.values())
-                    best = max(district_counts, key=district_counts.get)
-                    best_count = district_counts[best]
-                    best_pct = best_count / total * 100
+        # Method B: Extract majority district from page listings.
+        listings = pgb.page_listings(page_data)
+        if listings:
+            district_counts: dict[str, int] = {}
+            district_codes: dict[str, str] = {}
+            for listing in listings:
+                addl = listing.get("listingData", {}).get("additionalData", {})
+                dc2 = addl.get("districtCode", "")
+                dt2 = addl.get("districtText", "")
+                if dc2 and dt2:
+                    dt2_clean = dt2.strip()
+                    district_counts[dt2_clean] = district_counts.get(dt2_clean, 0) + 1
+                    if dt2_clean not in district_codes:
+                        district_codes[dt2_clean] = dc2
 
-                    if best_pct >= 50:
-                        log.info(f"  '{area_name}': {district_codes[best]} ({best}) "
-                                 f"({best_count}/{total}, {best_pct:.0f}% consensus)")
-                        return district_codes[best]
-                    else:
-                        log.debug(f"  '{area_name}': no majority district "
-                                 f"(top: {best} {best_pct:.0f}% of {total} listings)")
+            if district_counts:
+                # Check if majority of results fall under one district
+                total = sum(district_counts.values())
+                best = max(district_counts, key=district_counts.get)
+                best_count = district_counts[best]
+                best_pct = best_count / total * 100
+
+                if best_pct >= 50:
+                    log.info(f"  '{area_name}': {district_codes[best]} ({best}) "
+                             f"({best_count}/{total}, {best_pct:.0f}% consensus)")
+                    return district_codes[best]
+                log.debug(f"  '{area_name}': no majority district "
+                          f"(top: {best} {best_pct:.0f}% of {total} listings)")
     except Exception as e:
         log.debug(f"  Parse error: {e}")
 
@@ -330,7 +295,7 @@ def discover_all_districts(
     2. Matches each area to a district by name
     3. Does targeted fallback for unmatched areas (majority-district extraction)
 
-    Returns: {area_name: {"state": str, "code": str|None, "error": str|None}}
+    Returns: {"<state>::<area>": {"state", "area", "code", "error"}}
     No caching — codes are always extracted fresh.
     """
     # ── Phase 1: Build live district map ────────────────────────────────
@@ -352,13 +317,19 @@ def discover_all_districts(
             code = SEEDED_CODES.get(area.lower().strip())
             if code:
                 log.info(f"  Seeded '{area}': {code}")
-                results[area] = {"state": state, "code": code, "error": None, "tried": True}
+                results[pgb.area_key(state, area)] = {
+                    "state": state, "area": area, "code": code,
+                    "error": None, "tried": True,
+                }
                 continue
 
             # Match against live map
             code = match_area_to_district(area, district_map)
             if code:
-                results[area] = {"state": state, "code": code, "error": None, "tried": True}
+                results[pgb.area_key(state, area)] = {
+                    "state": state, "area": area, "code": code,
+                    "error": None, "tried": True,
+                }
                 log.debug(f"  '{area}': {code}")
                 continue
 
@@ -372,8 +343,9 @@ def discover_all_districts(
         # district codes (tested: all 98 unmatched areas remain unmatched).
         # Skip the HTTP requests and mark directly as keyword fallback.
         for state, area in unmatched:
-            results[area] = {
+            results[pgb.area_key(state, area)] = {
                 "state": state,
+                "area": area,
                 "code": None,
                 "error": "keyword_fallback",
                 "tried": True,

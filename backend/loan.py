@@ -1,40 +1,177 @@
 #!/usr/bin/env python3
-"""Loan amortisation calculator for Malaysia property investment."""
+"""Loan, acquisition-cost and cash-flow calculations for Malaysian property.
 
-import math
+Conventions used by this project (all rates are annual percentages):
 
+* Gross yield      = annual rent / purchase price
+* Net yield        = net operating income (NOI) / purchase price
+                     NOI excludes debt service and acquisition costs.
+* Cash-on-cash     = annual net cash flow after debt service / cash invested
+                     Cash invested = down payment + transaction costs.
+* Cash flow        = rent - operating costs - loan repayment
+
+The previous version divided "net cash flow after loan repayment" by the down
+payment and called it "net yield". That produced nonsensical figures such as
+60%+ "net yields" because mortgage principal was deducted before taking the
+ratio and the denominator excluded transaction costs.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Mapping
+
+
+# ---------------------------------------------------------------------------
+# Loan maths
+# ---------------------------------------------------------------------------
 
 def monthly_repayment(principal: float, annual_rate_pct: float, tenure_years: int) -> float:
-    """Calculate fixed monthly loan repayment using standard amortisation formula.
+    """Standard amortising monthly instalment (principal + interest).
 
-    M = P × [r(1+r)^n] / [(1+r)^n - 1]
-
-    Args:
-        principal: Loan amount (RM)
-        annual_rate_pct: Annual interest rate in percent (e.g. 4.0)
-        tenure_years: Loan tenure in years
-
-    Returns:
-        Monthly repayment amount (RM)
+    A 0% rate is valid (interest-free financing); it returns principal / months.
+    Negative rates or tenures are rejected.
     """
-    if principal <= 0 or annual_rate_pct <= 0 or tenure_years <= 0:
+    if principal <= 0:
         return 0.0
+    if tenure_years <= 0:
+        raise ValueError("tenure_years must be positive")
+    if annual_rate_pct < 0:
+        raise ValueError("annual_rate_pct cannot be negative")
 
-    monthly_rate = annual_rate_pct / 100 / 12
     num_payments = tenure_years * 12
-
-    if monthly_rate == 0:
+    if annual_rate_pct == 0:
         return principal / num_payments
 
-    compound = (1 + monthly_rate) ** num_payments
-    return principal * (monthly_rate * compound) / (compound - 1)
+    monthly_rate = annual_rate_pct / 100.0 / 12.0
+    compound = (1.0 + monthly_rate) ** num_payments
+    return principal * (monthly_rate * compound) / (compound - 1.0)
 
 
 def total_interest(principal: float, annual_rate_pct: float, tenure_years: int) -> float:
-    """Calculate total interest paid over loan tenure."""
-    monthly = monthly_repayment(principal, annual_rate_pct, tenure_years)
-    return (monthly * tenure_years * 12) - principal
+    """Total interest paid over the full tenure."""
+    if principal <= 0:
+        return 0.0
+    return (monthly_repayment(principal, annual_rate_pct, tenure_years)
+            * tenure_years * 12.0) - principal
 
+
+def first_year_interest(principal: float, annual_rate_pct: float, tenure_years: int) -> float:
+    """Interest portion of the first twelve instalments.
+
+    Useful for tax estimates (Malaysian landlords can generally deduct loan
+    interest, not principal, against rental income).
+    """
+    if principal <= 0:
+        return 0.0
+    monthly = monthly_repayment(principal, annual_rate_pct, tenure_years)
+    if monthly <= 0:
+        return 0.0
+    monthly_rate = annual_rate_pct / 100.0 / 12.0
+    balance = principal
+    interest = 0.0
+    for _ in range(12):
+        month_interest = balance * monthly_rate
+        interest += month_interest
+        balance -= monthly - month_interest
+    return max(interest, 0.0)
+
+
+# ---------------------------------------------------------------------------
+# Malaysian transaction costs (estimates)
+# ---------------------------------------------------------------------------
+
+# Transfer (MOT) duty for Malaysian citizens / PRs. Progressive tiers.
+_TRANSFER_BANDS = (
+    (100_000.0, 0.01),
+    (400_000.0, 0.02),
+    (500_000.0, 0.03),
+    (float("inf"), 0.04),
+)
+
+
+def transfer_stamp_duty(property_price: float) -> float:
+    """Standard tiered MOT stamp duty for a Malaysian citizen/PR buyer.
+
+    First RM100k 1%, next RM400k 2%, next RM500k 3%, excess 4%.
+    First-home exemptions are deliberately not assumed (they depend on the
+    buyer's eligibility and are not available to every investor).
+    """
+    if property_price <= 0:
+        return 0.0
+    duty = 0.0
+    remaining = property_price
+    for band_amount, rate in _TRANSFER_BANDS:
+        taxable = min(remaining, band_amount)
+        if taxable <= 0:
+            break
+        duty += taxable * rate
+        remaining -= taxable
+        if remaining <= 0:
+            break
+    return duty
+
+
+def loan_stamp_duty(loan_amount: float, rate_pct: float = 0.5) -> float:
+    """Stamp duty on the loan agreement (commonly 0.5% of the loan)."""
+    if loan_amount <= 0:
+        return 0.0
+    return loan_amount * rate_pct / 100.0
+
+
+def legal_fee(amount: float, sst_pct: float = 8.0, minimum_fee: float = 500.0) -> float:
+    """Estimated SRO 2023 scale legal fee incl. SST.
+
+    Scale: 1.25% of the first RM500,000 and 1.0% of the balance, with a
+    minimum fee. The same scale is used as a conservative estimate for both
+    the SPA/transfer and the loan agreement. Law firms may discount up to 25%;
+    this model does not assume a discount.
+    """
+    if amount <= 0:
+        return 0.0
+    fee = 0.0125 * min(amount, 500_000.0)
+    if amount > 500_000.0:
+        fee += 0.01 * (amount - 500_000.0)
+    fee = max(fee, minimum_fee)
+    return fee * (1.0 + sst_pct / 100.0)
+
+
+def acquisition_costs(
+    purchase_price: float,
+    loan_amount: float,
+    config: Mapping[str, Any] | None = None,
+) -> dict[str, float]:
+    """Estimate cash transaction costs to add to the down payment.
+
+    Config keys are read from the ``acquisition`` mapping. Unspecified values
+    use current statutory/typical assumptions. Brokerage, renovation and
+    furnishing are intentionally excluded; they are property-specific.
+    """
+    cfg = config or {}
+    loan_duty_rate = float(cfg.get("loan_stamp_duty_percent", 0.5))
+    sst = float(cfg.get("legal_fee_sst_percent", 8.0))
+    valuation = float(cfg.get("valuation_fee", 1_000.0))
+    misc = float(cfg.get("misc_fees", 0.0))
+
+    duty = transfer_stamp_duty(purchase_price)
+    loan_duty = loan_stamp_duty(loan_amount, loan_duty_rate)
+    spa_legal = legal_fee(purchase_price, sst)
+    loan_legal = legal_fee(loan_amount, sst) if loan_amount > 0 else 0.0
+
+    total = duty + loan_duty + spa_legal + loan_legal + valuation + misc
+    return {
+        "transfer_stamp_duty": round(duty, 2),
+        "loan_stamp_duty": round(loan_duty, 2),
+        "spa_legal_fee": round(spa_legal, 2),
+        "loan_legal_fee": round(loan_legal, 2),
+        "valuation_fee": round(valuation, 2),
+        "misc_acquisition_fees": round(misc, 2),
+        "total_acquisition_costs": round(total, 2),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Full monthly cash-flow model
+# ---------------------------------------------------------------------------
 
 def net_monthly_cash_flow(
     monthly_rent: float,
@@ -48,44 +185,57 @@ def net_monthly_cash_flow(
     vacancy_pct: float,
     tax_insurance_monthly: float,
     agent_fee_pct: float,
-) -> dict:
-    """Calculate net monthly cash flow and related metrics.
+    *,
+    tenant_placement_months_per_year: float = 0.0,
+    stress_annual_rate_pct: float | None = None,
+    acquisition_config: Mapping[str, Any] | None = None,
+    first_year_interest_out: bool = False,
+) -> dict[str, Any]:
+    """Calculate operating metrics, financing cash flow and stress cash flow.
 
-    Returns dict with:
-      - monthly_loan_repayment
-      - monthly_maintenance
-      - monthly_repairs
-      - monthly_vacancy
-      - monthly_tax_insurance
-      - monthly_agent_fee
-      - total_monthly_costs
-      - net_monthly_cash_flow
-      - annual_rent
-      - gross_yield_pct
-      - net_yield_pct
+    ``monthly_rent`` should be the conservative rent estimate after any
+    asking-to-achieved haircut applied by the caller.
     """
-    loan_amount = purchase_price * (1 - down_payment_pct / 100)
-    down_payment = purchase_price * (down_payment_pct / 100)
+    if purchase_price <= 0:
+        raise ValueError("purchase_price must be positive")
+    if monthly_rent < 0:
+        raise ValueError("monthly_rent cannot be negative")
+
+    down_pct = float(down_payment_pct)
+    down_payment = purchase_price * down_pct / 100.0
+    loan_amount = purchase_price - down_payment
 
     m_loan = monthly_repayment(loan_amount, annual_rate_pct, tenure_years)
     m_maint = area_sqft * maintenance_psf
-    m_repairs = monthly_rent * (repairs_pct / 100)
-    m_vacancy = monthly_rent * (vacancy_pct / 100)
+    m_repairs = monthly_rent * repairs_pct / 100.0
+    m_vacancy = monthly_rent * vacancy_pct / 100.0
     m_tax_ins = tax_insurance_monthly
-    m_agent = monthly_rent * (agent_fee_pct / 100)
+    m_agent = monthly_rent * agent_fee_pct / 100.0
+    m_tenant_place = monthly_rent * tenant_placement_months_per_year / 12.0
 
-    total_costs = m_loan + m_maint + m_repairs + m_vacancy + m_tax_ins + m_agent
-    net_cf = monthly_rent - total_costs
-    annual_rent = monthly_rent * 12
+    monthly_opex = m_maint + m_repairs + m_vacancy + m_tax_ins + m_agent + m_tenant_place
+    total_outgoings = monthly_opex + m_loan
+    net_cf = monthly_rent - total_outgoings
+    monthly_noi = monthly_rent - monthly_opex
 
-    # Gross yield = Annual rent / Purchase price
-    gross_yield = (annual_rent / purchase_price * 100) if purchase_price > 0 else 0.0
+    annual_rent = monthly_rent * 12.0
+    annual_noi = monthly_noi * 12.0
 
-    # Net yield = (Annual rent - Annual costs) / Down payment
-    annual_costs = total_costs * 12
-    net_yield = ((annual_rent - annual_costs) / down_payment * 100) if down_payment > 0 else 0.0
+    gross_yield = annual_rent / purchase_price * 100.0
+    net_yield = annual_noi / purchase_price * 100.0 if purchase_price > 0 else 0.0
 
-    return {
+    acq = acquisition_costs(purchase_price, loan_amount, acquisition_config)
+    cash_invested = down_payment + acq["total_acquisition_costs"]
+    cash_on_cash = (net_cf * 12.0 / cash_invested * 100.0) if cash_invested > 0 else 0.0
+
+    dscr = (monthly_noi / m_loan) if m_loan > 0 else None
+
+    stress_rate = stress_annual_rate_pct if stress_annual_rate_pct is not None else annual_rate_pct
+    stress_loan = monthly_repayment(loan_amount, stress_rate, tenure_years)
+    stress_cf = monthly_rent - monthly_opex - stress_loan
+    stress_dscr = (monthly_noi / stress_loan) if stress_loan > 0 else None
+
+    result: dict[str, Any] = {
         "down_payment": round(down_payment, 2),
         "loan_amount": round(loan_amount, 2),
         "monthly_loan_repayment": round(m_loan, 2),
@@ -94,9 +244,69 @@ def net_monthly_cash_flow(
         "monthly_vacancy": round(m_vacancy, 2),
         "monthly_tax_insurance": round(m_tax_ins, 2),
         "monthly_agent_fee": round(m_agent, 2),
-        "total_monthly_costs": round(total_costs, 2),
+        "monthly_tenant_placement": round(m_tenant_place, 2),
+        "monthly_operating_costs": round(monthly_opex, 2),
+        "total_monthly_costs": round(total_outgoings, 2),
         "net_monthly_cash_flow": round(net_cf, 2),
+        "monthly_noi": round(monthly_noi, 2),
         "annual_rent": round(annual_rent, 2),
+        "annual_noi": round(annual_noi, 2),
         "gross_yield_pct": round(gross_yield, 2),
         "net_yield_pct": round(net_yield, 2),
+        "cash_on_cash_return_pct": round(cash_on_cash, 2),
+        "dscr": round(dscr, 2) if dscr is not None else None,
+        "interest_rate_pct": round(annual_rate_pct, 2),
+        "stress_interest_rate_pct": round(stress_rate, 2),
+        "stress_monthly_loan_repayment": round(stress_loan, 2),
+        "stress_net_monthly_cash_flow": round(stress_cf, 2),
+        "stress_dscr": round(stress_dscr, 2) if stress_dscr is not None else None,
+        "cash_invested": round(cash_invested, 2),
     }
+    result.update(acq)
+    if first_year_interest_out:
+        result["first_year_loan_interest"] = round(
+            first_year_interest(loan_amount, annual_rate_pct, tenure_years), 2
+        )
+    return result
+
+
+__all__ = [
+    "monthly_repayment",
+    "total_interest",
+    "first_year_interest",
+    "transfer_stamp_duty",
+    "loan_stamp_duty",
+    "legal_fee",
+    "acquisition_costs",
+    "net_monthly_cash_flow",
+]
+
+
+if __name__ == "__main__":
+    example = net_monthly_cash_flow(
+        monthly_rent=2800,
+        purchase_price=600_000,
+        down_payment_pct=10,
+        annual_rate_pct=4.1,
+        tenure_years=35,
+        area_sqft=900,
+        maintenance_psf=0.40,
+        repairs_pct=5,
+        vacancy_pct=8.33,
+        tax_insurance_monthly=150,
+        agent_fee_pct=0,
+        stress_annual_rate_pct=5.1,
+    )
+    for key in (
+        "monthly_loan_repayment",
+        "monthly_operating_costs",
+        "net_monthly_cash_flow",
+        "gross_yield_pct",
+        "net_yield_pct",
+        "cash_on_cash_return_pct",
+        "dscr",
+        "stress_net_monthly_cash_flow",
+        "cash_invested",
+        "total_acquisition_costs",
+    ):
+        print(f"{key}: {example[key]}")
