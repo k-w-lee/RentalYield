@@ -28,6 +28,8 @@ from bs4 import BeautifulSoup
 
 import history as history_mod
 import pg_common as pgb
+import price_semantics as price_sem
+import segments
 
 log = logging.getLogger(__name__)
 
@@ -36,6 +38,37 @@ ALLOWED_AI_CLASSIFICATIONS = {
     "ROOM_OR_PARTIAL", "MISREPRESENTED", "INSUFFICIENT_DATA",
 }
 AI_PROMPT_VERSION_FALLBACK = "v3.0"
+
+# Explicit per-field detail evidence states (v3.1.1).  A live detail page that
+# simply has no *detected* mismatch is not field-level evidence.  Missing
+# mandatory attributes must remain MISSING and prevent DETAIL_FIELDS_MATCHED.
+FIELD_MATCHED = "MATCHED"
+FIELD_MISMATCHED = "MISMATCHED"
+FIELD_MISSING = "MISSING"
+FIELD_NOT_APPLICABLE = "NOT_APPLICABLE"
+FIELD_STATES = {FIELD_MATCHED, FIELD_MISMATCHED, FIELD_MISSING, FIELD_NOT_APPLICABLE}
+
+# Fields that must all be MATCHED before DETAIL_FIELDS_MATCHED may be claimed.
+DETAIL_MANDATORY_FIELDS = (
+    "observed_listing_id",
+    "canonical_project_identity",
+    "geographic_identity",
+    "transaction_type",
+    "whole_unit_price_semantics",
+    "currency",
+    "price",
+    "floor_area",
+    "area_unit",
+    "bedrooms",
+    "layout_unit_type",
+    "detail_status",
+)
+
+_BROWSER_BLOCK_MARKERS = re.compile(
+    r"(?i)(?:captcha|verify\s+you\s+are\s+(?:a\s+)?human|cloudflare|"
+    r"access\s+denied|request\s+blocked|too\s+many\s+requests|bot\s+detection|"
+    r"just\s+a\s+moment)"
+)
 
 
 def _json(value: Any) -> str:
@@ -67,16 +100,26 @@ def extract_listing_detail(
     http_status: int = 200, fetched_at: str | None = None,
     source: str = "PropertyGuru listing page",
 ) -> dict[str, Any]:
-    """Parse a listing detail page into retained structured evidence."""
+    """Parse a listing detail page into retained structured evidence.
+
+    The parse outcome distinguishes: an active page with an explicit
+    statusCode, an actual removal, a redirect to a project/search page, a
+    wrong listing identity, a parser/schema failure and a blocked request.
+    Missing ``statusCode`` never implies active.
+    """
     fetched_at = fetched_at or _utc_now()
     content_hash = hashlib.sha256((html or "").encode("utf-8", errors="ignore")).hexdigest()
     base: dict[str, Any] = {
         "listing_id": listing_id,
+        "requested_listing_id": listing_id,
+        "observed_listing_id": None,
         "url": url,
         "final_url": final_url,
         "http_status": http_status,
         "fetched_at": fetched_at,
         "status": "fetch_failed",
+        "outcome": "FETCH_FAILED",
+        "error": "",
         "source": source,
         "content_hash": content_hash,
         "title": "",
@@ -87,42 +130,96 @@ def extract_listing_detail(
         "details_json": "",
         "agent": {},
         "price_data": {},
+        "price_details": {},
+        "currency": "",
+        "payment_frequency": "",
+        "price_semantic_type": "",
+        "price_semantic_status": "",
+        "price_parser_reasons": "",
         "property_name": "",
         "floor_area": None,
+        "floor_area_sqft": None,
+        "floor_area_source_value": None,
+        "floor_area_source_unit": "",
+        "floor_area_unit_status": "unknown",
         "bedrooms": None,
+        "bedrooms_raw": "",
+        "bedrooms_status": "unknown",
         "bathrooms": None,
         "price": None,
         "listing_type": "",
+        "transaction_kind": "",
+        "property_type": "",
+        "detailed_layout_type": "",
         "studio_or_room_text": "",
         "agent_agency": "",
         "agent_license": "",
         "agent_verified": None,
+        "region_text": "",
+        "district_text": "",
+        "postcode": "",
+        "geographic_identity": {},
     }
     if http_status != 200:
-        base["status"] = "inactive" if http_status in {404, 410} else "fetch_failed"
+        if http_status in {404, 410}:
+            base["status"] = "inactive"
+            base["outcome"] = "REMOVED"
+        elif http_status in {401, 403, 429, 451}:
+            base["status"] = "fetch_failed"
+            base["outcome"] = "BLOCKED"
+            base["error"] = f"http_{http_status}"
+        else:
+            base["status"] = "fetch_failed"
+            base["outcome"] = "FETCH_FAILED"
+            base["error"] = f"http_{http_status}"
         return base
     page_data, _ = pgb.extract_page_payload(html)
     if not page_data:
         # A missing Next.js payload is a parser/blocking failure, not evidence
-        # that the listing was removed.  Only a parsed redirect/project page
-        # with no listingData is treated as inactive.
+        # that the listing was removed.
         base["status"] = "fetch_failed"
-        base["error"] = "no_next_data_or_blocked_page"
+        if _BROWSER_BLOCK_MARKERS.search(html or ""):
+            base["outcome"] = "BLOCKED"
+            base["error"] = "blocked_page_no_next_data"
+        else:
+            base["outcome"] = "PARSER_ERROR"
+            base["error"] = "no_next_data_or_parse_failure"
         return base
     data = page_data.get("data", {}) or {}
     listing = data.get("listingData") or {}
     if not listing:
-        base["status"] = "inactive"  # redirect to project/search page
+        # A parsed page without listingData is a redirect/project page, not a
+        # removal and not a live listing detail.
+        base["status"] = "inactive"
+        base["outcome"] = "REDIRECTED"
+        base["error"] = "no_listing_data"
         return base
     live_id = listing.get("listingId")
+    base["observed_listing_id"] = live_id
+    if live_id in (None, ""):
+        base["status"] = "fetch_failed"
+        base["outcome"] = "PARSER_ERROR"
+        base["error"] = "missing_listing_id"
+        return base
     if str(live_id) != str(listing_id):
         base["status"] = "inactive"
+        base["outcome"] = "WRONG_LISTING_IDENTITY"
+        base["error"] = "observed_listing_id_differs"
         return base
-    if str(listing.get("statusCode") or "ACT").upper() != "ACT":
+    status_code = str(listing.get("statusCode") or "").strip().upper()
+    if not status_code:
+        # Missing statusCode is not evidence of an active listing.
+        base["status"] = "status_unknown"
+        base["outcome"] = "STATUS_UNKNOWN"
+        base["error"] = "missing_status_code"
+    elif status_code != "ACT":
         base["status"] = "inactive"
+        base["outcome"] = "REMOVED"
+        base["error"] = f"status_code_{status_code}"
         return base
     if "/property-listing/" not in str(final_url or "") and "/property-for-sale/" in str(final_url or ""):
         base["status"] = "inactive"
+        base["outcome"] = "REDIRECTED"
         return base
 
     description_data = data.get("descriptionBlockData") or {}
@@ -160,8 +257,219 @@ def extract_listing_detail(
         "postcode": listing.get("postcode"),
     }
 
+    listing_type = str(listing.get("listingType") or "").upper()
+    if listing_type in {"SALE", "NEW"}:
+        transaction_kind = "sale"
+    elif listing_type in {"RENT", "RENTAL"}:
+        transaction_kind = "rent"
+    else:
+        transaction_kind = ""
+    price_purpose = "rent" if transaction_kind == "rent" else "sale"
+    details_entry = {"listingData": dict(listing)}
+    if price_type:
+        additional = dict(details_entry["listingData"].get("additionalData") or {})
+        additional.setdefault("priceType", price_type)
+        details_entry["listingData"]["additionalData"] = additional
+    try:
+        detail_price = price_sem.parse_price_details(
+            details_entry, listing_purpose=price_purpose, observed_at=fetched_at,
+        )
+    except Exception as exc:  # parser/schema failure must never raise
+        log.warning("Detail price parse failed for %s: %s", listing_id, exc)
+        detail_price = {
+            "price": None, "currency": "", "payment_frequency": "",
+            "price_semantic_type": "", "price_semantic_status": "",
+            "price_parser_reasons": f"detail_price_parse_error:{exc}",
+        }
+
+    parsed_features = {}
+    try:
+        parsed_features = pgb.parse_listing_features(features)
+    except Exception:
+        parsed_features = {}
+    raw_floor_area = listing.get("floorArea")
+    area_candidates: list[dict[str, Any]] = []
+
+    def _add_area(text: Any) -> None:
+        parsed = pgb.parse_area_text(str(text or ""))
+        if parsed.get("area_sqft") is not None:
+            area_candidates.append(parsed)
+
+    if parsed_features.get("area_sqft") is not None:
+        area_candidates.append({
+            "area_sqft": parsed_features.get("area_sqft"),
+            "area_source_value": parsed_features.get("area_source_value"),
+            "area_source_unit": parsed_features.get("area_source_unit") or "",
+            "area_unit_status": parsed_features.get("area_unit_status") or "unknown",
+        })
+    # PropertyGuru detail pages frequently carry the area only in the
+    # structured amenities or the details metatable, not floorArea/features.
+    overview = (data.get("propertyOverviewData", {}) or {}).get("propertyInfo", {}) or {}
+    for amenity in overview.get("amenities") or []:
+        if not isinstance(amenity, Mapping):
+            continue
+        unit = str(amenity.get("unit") or "")
+        value = amenity.get("value")
+        if value in (None, "") or not unit:
+            continue
+        if any(token in unit.lower() for token in (
+            "sq", "sqft", "m2", "m²", "beds", "bath",
+        )):
+            _add_area(f"{value} {unit}")
+    for item in (data.get("detailsData", {}) or {}).get("metatable", {}).get("items", []) or []:
+        if isinstance(item, Mapping):
+            text = str(item.get("value") or "")
+            if re.search(r"(?i)floor\s*area|\bsq\.?\s*ft\b|\bsq\.?\s*m\b", text):
+                _add_area(text)
+    if not area_candidates and raw_floor_area not in (None, ""):
+        parsed_raw = pgb.parse_area_text(str(raw_floor_area))
+        if parsed_raw.get("area_sqft") is not None:
+            area_candidates.append(parsed_raw)
+    floor_area_source_value = None
+    floor_area_unit_status = "unknown"
+    floor_area_source_unit = ""
+    floor_area_sqft = None
+    if area_candidates:
+        chosen = area_candidates[0]
+        # Prefer a candidate whose source value matches the structured
+        # floorArea field, when present.
+        if raw_floor_area not in (None, ""):
+            try:
+                raw_numeric = float(raw_floor_area)
+            except (TypeError, ValueError):
+                raw_numeric = None
+            if raw_numeric is not None:
+                for candidate in area_candidates:
+                    source_value = candidate.get("area_source_value")
+                    if source_value is not None and abs(
+                        float(source_value) - raw_numeric
+                    ) <= max(1.0, raw_numeric * 0.02):
+                        chosen = candidate
+                        break
+        floor_area_source_value = chosen.get("area_source_value")
+        floor_area_unit_status = chosen.get("area_unit_status") or "unknown"
+        floor_area_source_unit = chosen.get("area_source_unit") or ""
+        floor_area_sqft = chosen.get("area_sqft")
+        for candidate in area_candidates[1:]:
+            candidate_sqft = candidate.get("area_sqft")
+            if (
+                candidate_sqft is not None
+                and floor_area_sqft is not None
+                and abs(float(candidate_sqft) - float(floor_area_sqft))
+                > max(10.0, float(floor_area_sqft) * 0.05)
+            ):
+                floor_area_sqft = None
+                floor_area_unit_status = "conflict"
+                break
+    elif raw_floor_area not in (None, ""):
+        parsed_raw = pgb.parse_area_text(str(raw_floor_area))
+        floor_area_source_value = parsed_raw.get("area_source_value")
+        floor_area_source_unit = parsed_raw.get("area_source_unit") or ""
+        floor_area_unit_status = parsed_raw.get("area_unit_status") or "unknown"
+        floor_area_sqft = parsed_raw.get("area_sqft")
+        if floor_area_sqft is None and floor_area_unit_status == "unknown":
+            # A numeric structured floor area without a unit cannot be
+            # validated as sqft.
+            try:
+                numeric = float(raw_floor_area)
+            except (TypeError, ValueError):
+                numeric = None
+            if numeric is not None and math.isfinite(numeric):
+                floor_area_source_value = numeric
+    if floor_area_unit_status not in {
+        "sqft", "sqm_converted", "unknown", "invalid", "conflict",
+    }:
+        floor_area_unit_status = "unknown"
+    if (
+        raw_floor_area not in (None, "")
+        and floor_area_source_value not in (None, "")
+        and floor_area_unit_status in {"sqft", "sqm_converted"}
+    ):
+        try:
+            structured_area = float(raw_floor_area)
+        except (TypeError, ValueError):
+            structured_area = None
+        if structured_area is not None and abs(
+            structured_area - float(floor_area_source_value)
+        ) > max(10.0, float(floor_area_source_value) * 0.05):
+            # Conflicting structured and displayed floor areas: retain the
+            # raw values but do not silently choose one as validated sqft.
+            floor_area_sqft = None
+            floor_area_unit_status = "conflict"
+
+    raw_bedrooms = listing.get("bedrooms")
+    bedroom_evidence = pgb.parse_bedroom_text(str(raw_bedrooms) if raw_bedrooms is not None else "")
+    bedrooms = bedroom_evidence["bedrooms"]
+    bedrooms_status = bedroom_evidence["bedrooms_status"]
+    bedrooms_raw = bedroom_evidence["bedrooms_raw"]
+    if bedrooms is None and parsed_features.get("bedrooms") is not None:
+        bedrooms = parsed_features.get("bedrooms")
+        bedrooms_raw = parsed_features.get("bedrooms_raw", bedrooms_raw)
+        bedrooms_status = parsed_features.get("bedrooms_status", bedrooms_status)
+    if bedrooms is None:
+        for amenity in overview.get("amenities") or []:
+            if not isinstance(amenity, Mapping):
+                continue
+            unit = str(amenity.get("unit") or "").lower()
+            value = amenity.get("value")
+            if value in (None, "") or "bed" not in unit:
+                continue
+            parsed_bedroom = pgb.parse_bedroom_text(str(value))
+            if parsed_bedroom.get("bedrooms") is not None:
+                bedrooms = parsed_bedroom["bedrooms"]
+                bedrooms_raw = parsed_bedroom.get("bedrooms_raw", str(value))
+                bedrooms_status = parsed_bedroom.get("bedrooms_status", "known")
+                break
+    studio_text = str(listing.get("studioOrRoomText") or "")
+    if bedrooms is None and "studio" in studio_text.lower():
+        bedrooms, bedrooms_status = 0, "studio"
+    if isinstance(raw_bedrooms, (int, float)) and not isinstance(raw_bedrooms, bool):
+        numeric_bedrooms = float(raw_bedrooms)
+        if math.isfinite(numeric_bedrooms):
+            if numeric_bedrooms.is_integer() and numeric_bedrooms >= 0:
+                bedrooms = int(numeric_bedrooms)
+                bedrooms_status = "studio" if bedrooms == 0 else "known"
+                bedrooms_raw = bedrooms_raw or str(raw_bedrooms)
+            else:
+                bedrooms = None
+                bedrooms_status = "non_integral"
+                bedrooms_raw = str(raw_bedrooms)
+
+    region_text = str(
+        listing.get("regionText")
+        or (listing.get("additionalData") or {}).get("regionText")
+        or (listing.get("additionalData") or {}).get("region")
+        or ""
+    ).strip()
+    district_text = str(
+        listing.get("districtText")
+        or (listing.get("additionalData") or {}).get("districtText")
+        or ""
+    ).strip()
+    postcode = str(
+        listing.get("postcode")
+        or (listing.get("additionalData") or {}).get("postcode")
+        or ""
+    ).strip()
+    property_type = str(parsed_features.get("property_type") or listing.get("propertyType") or "")
+    layout_text = " ".join(str(v or "") for v in (
+        listing.get("unitType"), listing.get("localizedTitle"),
+        listing.get("title"), studio_text, property_type,
+    )).lower()
+    detailed_layout = ""
+    for token, label in (
+        ("dual key", "dual_key"), ("dual-key", "dual_key"), ("duplex", "duplex"),
+        ("penthouse", "penthouse"), ("soho", "soho"),
+    ):
+        if token in layout_text:
+            detailed_layout = label
+            break
+    if not detailed_layout and bedrooms == 0:
+        detailed_layout = "studio"
+
     base.update({
-        "status": "active",
+        "status": "active" if status_code == "ACT" else "status_unknown",
+        "outcome": "ACTIVE" if status_code == "ACT" else "STATUS_UNKNOWN",
         "title": listing.get("propertyName") or listing.get("localizedTitle") or description_title,
         "headline": headline,
         "description": description,
@@ -170,18 +478,40 @@ def extract_listing_detail(
         "details_json": details_json,
         "agent": agent,
         "price_data": price_data,
+        "price_details": detail_price,
+        "currency": str(detail_price.get("currency") or ""),
+        "payment_frequency": str(detail_price.get("payment_frequency") or ""),
+        "price_semantic_type": str(detail_price.get("price_semantic_type") or ""),
+        "price_semantic_status": str(detail_price.get("price_semantic_status") or ""),
+        "price_parser_reasons": str(detail_price.get("price_parser_reasons") or ""),
         "property_name": listing.get("propertyName") or "",
-        "floor_area": listing.get("floorArea"),
-        "bedrooms": listing.get("bedrooms"),
+        "floor_area": raw_floor_area,
+        "floor_area_sqft": floor_area_sqft,
+        "floor_area_source_value": floor_area_source_value,
+        "floor_area_source_unit": floor_area_source_unit,
+        "floor_area_unit_status": floor_area_unit_status,
+        "bedrooms": bedrooms,
+        "bedrooms_raw": bedrooms_raw,
+        "bedrooms_status": bedrooms_status,
         "bathrooms": listing.get("bathrooms"),
         "price": price,
         "price_pretty": price_pretty,
         "price_type": price_type,
-        "listing_type": listing.get("listingType") or "",
+        "listing_type": listing_type,
+        "transaction_kind": transaction_kind,
+        "property_type": property_type,
+        "detailed_layout_type": detailed_layout,
         "studio_or_room_text": listing.get("studioOrRoomText") or "",
         "tenure": listing.get("tenure") or "",
-        "region_text": listing.get("regionText") or "",
-        "district_text": listing.get("districtText") or "",
+        "region_text": region_text,
+        "district_text": district_text,
+        "postcode": postcode,
+        "geographic_identity": {
+            "region_text": region_text,
+            "district_text": district_text,
+            "postcode": postcode,
+            "source": "detail_page",
+        },
         "agent_agency": str(agent.get("agencyName") or agent.get("agency") or "") if isinstance(agent, dict) else "",
         "agent_license": str(agent.get("license") or "") if isinstance(agent, dict) else "",
         "agent_verified": agent.get("isVerified") if isinstance(agent, dict) else None,
@@ -587,8 +917,14 @@ class DeepSeekClient:
 def fetch_details(
     rows: list[dict[str, Any]], listing_ids: list[Any], scraper: Any,
     config: Mapping[str, Any], history_db: str,
+    *, stats: dict[str, Any] | None = None, max_requests: int | None = None,
 ) -> dict[str, Any]:
-    """Fetch/cache detail pages for selected IDs; returns {listing_id: detail}."""
+    """Fetch/cache detail pages for selected IDs; returns {listing_id: detail}.
+
+    The configured total request budget covers cache-miss requests, retries
+    and fallback attempts.  Cache reuse is not a network request.  Actual
+    requests and unique retained evidence records are reported separately.
+    """
     detail_cfg = config.get("verification", {}).get("detail", {})
     ttl = int(detail_cfg.get("cache_ttl_days", 30))
     timeout = int(detail_cfg.get("timeout_seconds", 30))
@@ -601,6 +937,7 @@ def fetch_details(
         ),
     )
     refresh = bool(detail_cfg.get("refresh_cache", False))
+    max_retries = max(0, int(detail_cfg.get("max_retries", 0)))
     user_agent = str(detail_cfg.get("user_agent") or "").strip()
     if user_agent and hasattr(scraper, "headers"):
         try:
@@ -609,7 +946,32 @@ def fetch_details(
             pass
     by_id = {str(row.get("listing_id")): row for row in rows}
     found: dict[str, dict[str, Any]] = {}
-    for index, listing_id in enumerate(listing_ids, 1):
+    deduped_ids = list(dict.fromkeys(listing_ids))
+    budget_limit = int(
+        detail_cfg.get(
+            "max_total_checks",
+            config.get("shortlist", {}).get("max_verification_checks", 0),
+        )
+    )
+    if max_requests is not None:
+        budget_limit = min(budget_limit, max(0, int(max_requests)))
+    stats_out = stats if stats is not None else {}
+    stats_out.setdefault("selected_ids", len(deduped_ids))
+    stats_out.setdefault("network_requests", 0)
+    stats_out.setdefault("cache_hits", 0)
+    stats_out.setdefault("unique_evidence_records", 0)
+    stats_out.setdefault("fetch_failures", 0)
+    stats_out.setdefault("budget_limit", budget_limit)
+    stats_out.setdefault("budget_exhausted", False)
+    request_count = 0
+    for index, listing_id in enumerate(deduped_ids, 1):
+        global_budget = getattr(scraper, "budget", None)
+        if global_budget is not None and getattr(global_budget, "exhausted", False):
+            stats_out["budget_exhausted"] = True
+            break
+        if request_count >= budget_limit:
+            stats_out["budget_exhausted"] = True
+            break
         key = str(listing_id)
         row = by_id.get(key)
         if not row:
@@ -617,18 +979,49 @@ def fetch_details(
         cached = None if refresh else history_mod.cached_detail(history_db, listing_id, ttl)
         if cached:
             found[key] = cached_detail_payload(cached)
+            stats_out["cache_hits"] = int(stats_out.get("cache_hits", 0)) + 1
             continue
         url = row.get("url") or row.get("listing_url") or ""
         if not url:
             continue
-        detail = fetch_listing_detail(url, listing_id, scraper, timeout=timeout)
+        detail = None
+        for attempt in range(max_retries + 1):
+            if request_count >= budget_limit:
+                stats_out["budget_exhausted"] = True
+                break
+            request_count += 1
+            stats_out["network_requests"] = int(
+                stats_out.get("network_requests", 0)
+            ) + 1
+            detail = fetch_listing_detail(url, listing_id, scraper, timeout=timeout)
+            if detail.get("status") != "fetch_failed":
+                break
+            if attempt >= max_retries:
+                break
+            if delay:
+                time.sleep(delay)
+        if detail is None:
+            continue
         if detail.get("status") != "fetch_failed":
             history_mod.upsert_detail(history_db, detail)
+            stats_out["unique_evidence_records"] = int(
+                stats_out.get("unique_evidence_records", 0)
+            ) + 1
+        else:
+            stats_out["fetch_failures"] = int(
+                stats_out.get("fetch_failures", 0)
+            ) + 1
         found[key] = detail
         if index % 25 == 0:
             log.info("Stage 2 detail progress: %s/%s fetched", index, len(listing_ids))
         if delay:
             time.sleep(delay)
+        if stats_out.get("budget_exhausted"):
+            break
+    stats_out["network_requests"] = int(stats_out.get("network_requests", 0))
+    stats_out["unique_evidence_records"] = int(
+        stats_out.get("unique_evidence_records", 0)
+    )
     return found
 
 
@@ -636,19 +1029,29 @@ def select_detail_candidates(
     rows: list[dict[str, Any]], config: Mapping[str, Any],
     *, extra_ids: list[Any] | None = None, max_total: int | None = None,
 ) -> list[Any]:
-    """Choose promising and suspicious listings for stage-2 page inspection."""
+    """Choose promising and suspicious listings for stage-2 page inspection.
+
+    Promising allocation is segment-aware: project ranking needs at least the
+    configured minimum number of qualified independent sale units in one
+    segment, so the budget is distributed across segments with a realistic
+    path to that minimum rather than across the highest individual scores
+    alone.  The total budget also covers extra IDs, retries and fallback
+    attempts; a budget of zero returns no IDs.
+    """
     cfg = config.get("verification", {}).get("detail", {})
     max_promising = int(cfg.get("max_promising", 120))
     max_suspicious = int(cfg.get("max_suspicious", 80))
     total_budget = int(cfg.get("max_total_checks", max_promising + max_suspicious))
     if max_total is not None:
         total_budget = min(total_budget, int(max_total))
+    if total_budget <= 0:
+        return []
     promising_share = float(cfg.get("promising_share", 0.50))
     suspicious_share = float(cfg.get("suspicious_share", 0.30))
     qc_share = float(cfg.get("quality_control_share", 0.20))
     share_total = promising_share + suspicious_share + qc_share
     if share_total > 0:
-        promising_limit = max(1, int(round(total_budget * promising_share / share_total)))
+        promising_limit = max(0, int(round(total_budget * promising_share / share_total)))
         suspicious_limit = max(0, int(round(total_budget * suspicious_share / share_total)))
         promising_limit = min(promising_limit, max_promising)
         suspicious_limit = min(suspicious_limit, max_suspicious)
@@ -661,30 +1064,136 @@ def select_detail_candidates(
         row for row in rows
         if row.get("credibility_eligible") == "yes"
         and row.get("adjusted_score") is not None
+        and not row.get("_hard_flags")
     ]
-    eligible.sort(key=lambda r: float(r.get("adjusted_score") or 0), reverse=True)
-    promising = [row.get("listing_id") for row in eligible[:promising_limit]]
+    eligible.sort(key=lambda r: (
+        -float(r.get("adjusted_score") or 0),
+        str(r.get("listing_id") or ""),
+    ))
+    min_units = int(
+        config.get("project_ranking", {}).get("thresholds", {}).get(
+            "min_credible_sale_units", 5
+        )
+    )
+    segment_cap = int(
+        cfg.get("segment_max_units", max(min_units + 1, 6))
+    )
+    strata: dict[str, list[dict[str, Any]]] = {}
+    for row in eligible:
+        try:
+            key = segments.segment_key(row, config)
+        except Exception:
+            key = str(row.get("canonical_project_id") or row.get("project_name") or "")
+        strata.setdefault(key, []).append(row)
+    segment_order: list[tuple[tuple[Any, ...], str]] = []
+    for key, group in strata.items():
+        unique_units = {
+            str(row.get("canonical_unit_id") or row.get("listing_id"))
+            for row in group
+        }
+        reachable = 1 if len(unique_units) >= min_units else 0
+        mean_score = sum(float(row.get("adjusted_score") or 0) for row in group) / max(len(group), 1)
+        evidence_ready = sum(
+            1 for row in group
+            if row.get("detail_fields_matched")
+            or str(row.get("evidence_level") or "") in {"DETAIL_FIELDS_MATCHED", "AGENT_CONFIRMED", "DOCUMENT_CONFIRMED"}
+        )
+        price_ref_ready = sum(
+            1 for row in group
+            if str(row.get("price_reference_status") or "").upper() == "SUPPORTED"
+        )
+        priority = (
+            -reachable,
+            -min(len(unique_units), min_units + 2),
+            -price_ref_ready,
+            -evidence_ready,
+            -mean_score,
+            key,
+        )
+        segment_order.append((priority, key))
+    segment_order.sort()
+    promising: list[Any] = []
+    promising_ids: set[str] = set()
+    # Concentrate the budget on a small number of reachable segments so at
+    # least one segment can actually reach the minimum qualified-unit count.
+    # Spreading one request per project makes project qualification
+    # practically impossible.
+    segment_share = float(cfg.get("promising_segment_share", 0.70))
+    segment_budget = int(round(promising_limit * max(0.0, min(1.0, segment_share))))
+    for _priority, key in segment_order:
+        if segment_budget <= 0 or len(promising) >= promising_limit:
+            break
+        group = strata.get(key) or []
+        unique_units = {
+            str(row.get("canonical_unit_id") or row.get("listing_id")) for row in group
+        }
+        if len(unique_units) < min_units:
+            continue
+        # Prefer the highest-evidence-coverage segment; within it inspect
+        # candidates not already confirmed, up to one more than the minimum.
+        group.sort(key=lambda row: (
+            0 if not row.get("detail_fields_matched") else 1,
+            -float(row.get("adjusted_score") or 0),
+            str(row.get("listing_id") or ""),
+        ))
+        taken = 0
+        for candidate in group:
+            if segment_budget <= 0 or len(promising) >= promising_limit:
+                break
+            if taken >= segment_cap:
+                break
+            listing_id = str(candidate.get("listing_id"))
+            if listing_id in promising_ids:
+                continue
+            promising.append(candidate.get("listing_id"))
+            promising_ids.add(listing_id)
+            taken += 1
+            segment_budget -= 1
+    # Preserve the individual-opportunity allocation with the remaining
+    # promising budget (highest scores, not already selected).
+    for candidate in eligible:
+        if len(promising) >= promising_limit:
+            break
+        listing_id = str(candidate.get("listing_id"))
+        if listing_id in promising_ids:
+            continue
+        promising.append(candidate.get("listing_id"))
+        promising_ids.add(listing_id)
     suspicious = [
         row for row in rows
-        if row.get("credibility_eligible") != "yes"
-        or row.get("risk_level") in {"HIGH", "CRITICAL"}
-        or row.get("requires_manual_verification") == "yes"
+        if row.get("credibility_eligible") == "yes"
+        and not row.get("_hard_flags")
+        and (
+            row.get("risk_level") in {"HIGH", "CRITICAL"}
+            or row.get("requires_manual_verification") == "yes"
+            or bool(row.get("small_sample_review_triggered"))
+            or bool(row.get("cluster_review"))
+            or str(row.get("price_semantic_status") or "").upper() == "UNRESOLVED"
+        )
     ]
     suspicious.sort(key=lambda r: (
-        0 if r.get("credibility_eligible") != "yes" else 1,
         -float(r.get("credibility_score") or 0),
+        str(r.get("listing_id") or ""),
     ))
     suspicious_ids = [
         row.get("listing_id") for row in suspicious[:suspicious_limit]
     ]
-    selected = list(dict.fromkeys(
-        list(promising) + suspicious_ids + list(extra_ids or [])
-    ))
+    selected = list(dict.fromkeys(list(promising) + suspicious_ids))
+    selected = selected[:total_budget]
+    # Explicit extra IDs still consume the same strict budget.
+    for listing_id in extra_ids or []:
+        if len(selected) >= total_budget:
+            break
+        if listing_id is None:
+            continue
+        if str(listing_id) in {str(item) for item in selected}:
+            continue
+        selected.append(listing_id)
     # Deterministic stratified quality-control sample.  It is not used to
     # estimate population-wide fraud or active-listing rates.
     if qc_limit > 0:
         selected_ids = {str(item) for item in selected}
-        qc_target = len(selected) + qc_limit
+        qc_target = min(total_budget, len(selected) + qc_limit)
         strata: dict[str, list[dict[str, Any]]] = {}
         for row in rows:
             if str(row.get("listing_id")) in selected_ids:
@@ -713,13 +1222,18 @@ def select_detail_candidates(
             if not progressed:
                 break
             index += 1
-    return [x for x in selected if x is not None]
+    return [x for x in selected if x is not None][:total_budget]
 
 
 def apply_detail_results(
     rows: list[dict[str, Any]], details: Mapping[str, Mapping[str, Any]],
 ) -> None:
-    """Attach detail evidence and live-status fields to scoring rows."""
+    """Attach detail evidence and explicit field-level states to rows.
+
+    The evaluation is recomputed from retained detail content on every call,
+    so restoring an old cached incomplete record cannot preserve a stronger
+    evidence level from an earlier implementation.
+    """
     for row in rows:
         detail = details.get(str(row.get("listing_id")))
         if not detail:
@@ -731,35 +1245,425 @@ def apply_detail_results(
         row["detail_status"] = detail.get("status") or ""
         row["detail_http_status"] = detail.get("http_status")
         row["detail_url"] = detail.get("final_url") or detail.get("url") or ""
-        mismatches = detail_field_mismatches(row, detail)
+        row["detail_outcome"] = detail.get("outcome") or _legacy_outcome(detail)
+        row["detail_observed_listing_id"] = detail.get("observed_listing_id")
+        row["detail_geographic_identity"] = _json(detail.get("geographic_identity") or {})
+        row["detail_currency"] = detail.get("currency") or ""
+        row["detail_price_semantic_type"] = detail.get("price_semantic_type") or ""
+        row["detail_price_semantic_status"] = detail.get("price_semantic_status") or ""
+        row["detail_floor_area_sqft"] = detail.get("floor_area_sqft")
+        row["detail_floor_area_unit_status"] = detail.get("floor_area_unit_status") or ""
+        row["detail_bedrooms_status"] = detail.get("bedrooms_status") or ""
+        evaluation = detail_field_evidence(row, detail)
+        states = evaluation["fields"]
+        mismatches = evaluation["mismatches"]
+        missing = evaluation["missing"]
+        row["detail_field_states"] = states
+        row["detail_field_states_json"] = _json(states)
+        row["detail_missing_fields"] = "; ".join(missing)
+        row["detail_not_applicable_fields"] = "; ".join(evaluation["not_applicable"])
         row["detail_mismatch_fields"] = "; ".join(
             str(item.get("field")) for item in mismatches
         )
-        row["detail_fields_matched"] = not bool(mismatches) and str(
-            detail.get("status") or ""
-        ).lower() == "active"
+        row["detail_fields_matched"] = bool(evaluation["all_mandatory_matched"])
+        row["detail_field_match_reason"] = evaluation.get("reason", "")
+        status = str(detail.get("status") or "").lower()
+        outcome = row["detail_outcome"]
+        # Never leave a stale DETAIL_FIELDS_MATCHED behind after re-evaluation.
+        if str(row.get("evidence_level") or "").upper() == "DETAIL_FIELDS_MATCHED":
+            row["evidence_level"] = ""
+            row["verification_level"] = ""
         if row["detail_fields_matched"]:
             row["evidence_level"] = "DETAIL_FIELDS_MATCHED"
             row["verification_level"] = "DETAIL_FIELDS_MATCHED"
-        elif str(detail.get("status") or "").lower() == "active":
+        elif status == "active":
             row["evidence_level"] = "LIVE_PAGE_ONLY"
             row["verification_level"] = "LIVE_PAGE_ONLY"
-        status = str(detail.get("status") or "").lower()
-        if status == "active":
-            detail_price = _num(detail.get("price"))
+        else:
+            row["evidence_level"] = "SEARCH_CARD_ONLY"
+            row["verification_level"] = "SEARCH_CARD_ONLY"
+        if outcome == "ACTIVE":
+            detail_price = _detail_price_value(detail)
             card_price = _num(row.get("price"))
             if detail_price is not None and card_price is not None and abs(
                 detail_price - card_price
-            ) > max(1000.0, card_price * 0.01):
+            ) > _price_tolerance(card_price):
                 row["verification_freshness_status"] = "PRICE_CHANGED"
             else:
                 row["verification_freshness_status"] = "ACTIVE"
-        elif status in {"inactive", "removed", "not_found"}:
+        elif outcome in {"REMOVED", "REDIRECTED", "WRONG_LISTING_IDENTITY"} or status in {
+            "inactive", "removed", "not_found",
+        }:
             row["verification_freshness_status"] = "INACTIVE"
-        elif status == "fetch_failed":
+        elif outcome == "STATUS_UNKNOWN" or status == "status_unknown":
+            row["verification_freshness_status"] = "NOT_CHECKED"
+        elif outcome in {"BLOCKED", "PARSER_ERROR", "FETCH_FAILED"} or status == "fetch_failed":
             row["verification_freshness_status"] = "CHECK_FAILED"
         else:
             row["verification_freshness_status"] = "NOT_CHECKED"
+
+
+def _legacy_outcome(detail: Mapping[str, Any]) -> str:
+    status = str(detail.get("status") or "").lower()
+    if status == "active":
+        return "ACTIVE"
+    if status in {"inactive", "removed", "not_found"}:
+        return "REMOVED"
+    if status == "fetch_failed":
+        return "FETCH_FAILED"
+    if status == "status_unknown":
+        return "STATUS_UNKNOWN"
+    return ""
+
+
+def _price_tolerance(price: float, config: Mapping[str, Any] | None = None) -> float:
+    dq = (config or {}).get("data_quality", {}) if config else {}
+    pct = float(dq.get("price_disagreement_pct", 1.0))
+    minimum = float(dq.get("price_disagreement_min_rm", 1000.0))
+    return max(minimum, pct / 100.0 * abs(price))
+
+
+def _detail_price_value(detail: Mapping[str, Any]) -> float | None:
+    price_details = detail.get("price_details")
+    if isinstance(price_details, Mapping):
+        value = _num(price_details.get("price"))
+        if value is not None:
+            return value
+    # Legacy cached rows only have the scalar field.  This is used for the
+    # freshness comparison, never as field-level semantics evidence.
+    return _num(detail.get("price"))
+
+
+def _area_tolerance(area: float) -> float:
+    return max(10.0, area * 0.02)
+
+
+def _bedroom_evidence(detail: Mapping[str, Any]) -> tuple[int | None, str]:
+    raw = detail.get("bedrooms")
+    status = str(detail.get("bedrooms_status") or "").lower()
+    if raw in (None, ""):
+        return None, status or "unknown"
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None, "invalid"
+    if not math.isfinite(value) or not value.is_integer() or value < 0:
+        return None, "non_integral"
+    return int(value), status or ("studio" if value == 0 else "known")
+
+
+def _field_state(
+    field: str, state: str, **extra: Any,
+) -> dict[str, Any]:
+    item = {"state": state}
+    item.update({key: value for key, value in extra.items() if value not in (None, "")})
+    return item
+
+
+def detail_field_evidence(
+    row: Mapping[str, Any], detail: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Return explicit per-field evidence states for one retained detail page.
+
+    A field is only MATCHED with positive retained evidence.  Absence of a
+    mismatch is never a match.  Detail geographic identity is taken only from
+    the detail page and is never constructed by copying the search card.
+    """
+    states: dict[str, dict[str, Any]] = {}
+    listing_id = row.get("listing_id")
+    requested_id = detail.get("requested_listing_id", listing_id)
+    observed_id = detail.get("observed_listing_id")
+    if observed_id in (None, ""):
+        states["observed_listing_id"] = _field_state(
+            "observed_listing_id", FIELD_MISSING,
+            reason="detail_page_has_no_observed_listing_id",
+        )
+    elif str(observed_id) != str(listing_id) or str(observed_id) != str(requested_id):
+        states["observed_listing_id"] = _field_state(
+            "observed_listing_id", FIELD_MISMATCHED,
+            card=listing_id, detail=observed_id,
+        )
+    else:
+        states["observed_listing_id"] = _field_state(
+            "observed_listing_id", FIELD_MATCHED,
+            card=listing_id, detail=observed_id,
+        )
+
+    detail_status = str(detail.get("status") or "").lower()
+    outcome = str(detail.get("outcome") or _legacy_outcome(detail) or "").upper()
+    if outcome == "ACTIVE" and detail_status == "active":
+        states["detail_status"] = _field_state(
+            "detail_status", FIELD_MATCHED, detail="ACTIVE",
+        )
+    elif detail_status == "status_unknown" or outcome == "STATUS_UNKNOWN":
+        states["detail_status"] = _field_state(
+            "detail_status", FIELD_MISSING, reason="status_code_missing",
+        )
+    elif detail_status in {"active"}:
+        states["detail_status"] = _field_state(
+            "detail_status", FIELD_MISSING, reason="active_status_not_explicitly_confirmed",
+        )
+    else:
+        states["detail_status"] = _field_state(
+            "detail_status", FIELD_MISMATCHED, detail=detail_status or outcome,
+        )
+
+    # Project identity: compare the retained detail name with the card project.
+    detail_name = str(detail.get("property_name") or detail.get("title") or "").strip()
+    card_project = str(row.get("project_name") or "").strip()
+    if not detail_name or not card_project:
+        states["canonical_project_identity"] = _field_state(
+            "canonical_project_identity", FIELD_MISSING,
+            reason="detail_or_card_project_name_missing",
+        )
+    else:
+        import identity
+        card_state = str(row.get("state") or "")
+        detail_state_geo = str(detail.get("region_text") or "")
+        card_canonical = identity.canonical_project_id(card_project, card_state)
+        detail_canonical = (
+            identity.canonical_project_id(detail_name, detail_state_geo)
+            if detail_state_geo else ""
+        )
+        if (
+            pgb.project_matches(detail_name, card_project)
+            or (detail_canonical and card_canonical == detail_canonical)
+        ):
+            states["canonical_project_identity"] = _field_state(
+                "canonical_project_identity", FIELD_MATCHED,
+                card=card_project, detail=detail_name,
+            )
+        else:
+            states["canonical_project_identity"] = _field_state(
+                "canonical_project_identity", FIELD_MISMATCHED,
+                card=card_project, detail=detail_name,
+            )
+
+    # Geographic identity comes ONLY from the detail page.
+    detail_region = str(detail.get("region_text") or "").strip()
+    card_state = str(row.get("state") or "").strip()
+    if not detail_region:
+        states["geographic_identity"] = _field_state(
+            "geographic_identity", FIELD_MISSING,
+            reason="detail_page_geography_missing",
+        )
+    elif not card_state:
+        states["geographic_identity"] = _field_state(
+            "geographic_identity", FIELD_MISSING,
+            reason="card_state_missing",
+        )
+    elif pgb.normalize_state(detail_region) != pgb.normalize_state(card_state):
+        states["geographic_identity"] = _field_state(
+            "geographic_identity", FIELD_MISMATCHED,
+            card=card_state, detail=detail_region,
+        )
+    else:
+        states["geographic_identity"] = _field_state(
+            "geographic_identity", FIELD_MATCHED,
+            card=card_state, detail=detail_region,
+        )
+
+    listing_type = str(detail.get("listing_type") or "").upper()
+    if not listing_type or not str(detail.get("transaction_kind") or ""):
+        if not listing_type:
+            states["transaction_type"] = _field_state(
+                "transaction_type", FIELD_MISSING, reason="detail_listing_type_missing",
+            )
+        else:
+            states["transaction_type"] = _field_state(
+                "transaction_type", FIELD_MISMATCHED, detail=listing_type,
+            )
+    elif listing_type in {"SALE", "NEW"}:
+        states["transaction_type"] = _field_state(
+            "transaction_type", FIELD_MATCHED, detail=listing_type,
+        )
+    elif listing_type in {"RENT", "RENTAL"}:
+        states["transaction_type"] = _field_state(
+            "transaction_type", FIELD_MISMATCHED, detail=listing_type,
+        )
+    else:
+        states["transaction_type"] = _field_state(
+            "transaction_type", FIELD_MISMATCHED, detail=listing_type,
+        )
+
+    detail_price = _detail_price_value(detail)
+    semantic_type = str(detail.get("price_semantic_type") or "").upper()
+    semantic_status = str(detail.get("price_semantic_status") or "").upper()
+    if detail_price is None:
+        states["whole_unit_price_semantics"] = _field_state(
+            "whole_unit_price_semantics", FIELD_MISSING, reason="detail_price_missing",
+        )
+    elif semantic_type == price_sem.WHOLE_UNIT_ASK and semantic_status == price_sem.SUPPORTED:
+        states["whole_unit_price_semantics"] = _field_state(
+            "whole_unit_price_semantics", FIELD_MATCHED, detail=semantic_type,
+        )
+    else:
+        states["whole_unit_price_semantics"] = _field_state(
+            "whole_unit_price_semantics", FIELD_MISMATCHED,
+            detail=semantic_type or semantic_status or "unknown",
+        )
+
+    detail_currency = str(detail.get("currency") or "").upper()
+    if not detail_currency:
+        states["currency"] = _field_state(
+            "currency", FIELD_MISSING, reason="detail_currency_missing",
+        )
+    elif detail_currency != price_sem.DEFAULT_CURRENCY:
+        states["currency"] = _field_state(
+            "currency", FIELD_MISMATCHED, detail=detail_currency,
+        )
+    else:
+        states["currency"] = _field_state(
+            "currency", FIELD_MATCHED, detail=detail_currency,
+        )
+
+    card_price = _num(row.get("price"))
+    if detail_price is None:
+        states["price"] = _field_state("price", FIELD_MISSING, reason="detail_price_missing")
+    elif card_price is None:
+        states["price"] = _field_state("price", FIELD_MISSING, reason="card_price_missing")
+    elif abs(detail_price - card_price) > _price_tolerance(card_price):
+        states["price"] = _field_state(
+            "price", FIELD_MISMATCHED, card=card_price, detail=detail_price,
+        )
+    else:
+        states["price"] = _field_state(
+            "price", FIELD_MATCHED, card=card_price, detail=detail_price,
+        )
+
+    detail_area = _num(detail.get("floor_area_sqft"))
+    area_unit_status = str(detail.get("floor_area_unit_status") or "").lower()
+    card_area = _num(row.get("area_sqft"))
+    if area_unit_status in {"sqft", "sqm_converted"}:
+        states["area_unit"] = _field_state(
+            "area_unit", FIELD_MATCHED, detail=area_unit_status,
+        )
+    elif area_unit_status in {"invalid", "conflict"}:
+        states["area_unit"] = _field_state(
+            "area_unit", FIELD_MISMATCHED, detail=area_unit_status,
+        )
+    else:
+        states["area_unit"] = _field_state(
+            "area_unit", FIELD_MISSING, reason="detail_area_unit_unvalidated",
+        )
+    if detail_area is None or detail_area <= 0:
+        states["floor_area"] = _field_state(
+            "floor_area", FIELD_MISSING, reason="detail_floor_area_missing_or_unvalidated",
+        )
+    elif card_area is None or card_area <= 0:
+        states["floor_area"] = _field_state(
+            "floor_area", FIELD_MISSING, reason="card_floor_area_missing",
+        )
+    elif abs(detail_area - card_area) > _area_tolerance(card_area):
+        states["floor_area"] = _field_state(
+            "floor_area", FIELD_MISMATCHED, card=card_area, detail=detail_area,
+        )
+    else:
+        states["floor_area"] = _field_state(
+            "floor_area", FIELD_MATCHED, card=card_area, detail=detail_area,
+        )
+
+    detail_bedrooms, detail_bedroom_status = _bedroom_evidence(detail)
+    card_bedrooms = _num(row.get("bedrooms"))
+    card_bedroom_status = str(row.get("bedrooms_status") or "").lower()
+    card_bedroom_integral = (
+        card_bedrooms is not None
+        and math.isfinite(card_bedrooms)
+        and float(card_bedrooms).is_integer()
+        and card_bedrooms >= 0
+    )
+    if detail_bedrooms is None or detail_bedroom_status in {"non_integral", "invalid"}:
+        if detail_bedroom_status in {"non_integral", "invalid"}:
+            states["bedrooms"] = _field_state(
+                "bedrooms", FIELD_MISMATCHED, detail=detail.get("bedrooms"),
+            )
+        else:
+            states["bedrooms"] = _field_state(
+                "bedrooms", FIELD_MISSING, reason="detail_bedrooms_missing",
+            )
+    elif not card_bedroom_integral:
+        states["bedrooms"] = _field_state(
+            "bedrooms", FIELD_MISMATCHED if card_bedroom_status == "non_integral" else FIELD_MISSING,
+            card=row.get("bedrooms"),
+        )
+    elif int(card_bedrooms) != detail_bedrooms:
+        states["bedrooms"] = _field_state(
+            "bedrooms", FIELD_MISMATCHED,
+            card=card_bedrooms, detail=detail_bedrooms,
+        )
+    else:
+        states["bedrooms"] = _field_state(
+            "bedrooms", FIELD_MATCHED,
+            card=card_bedrooms, detail=detail_bedrooms,
+        )
+
+    card_layout = str(row.get("layout_type") or "").strip().lower()
+    detail_layout = str(detail.get("detailed_layout_type") or "").strip().lower()
+    layout_relevant = bool(
+        card_layout in {"duplex", "dual_key", "penthouse", "soho", "studio"}
+        or detail_layout in {"duplex", "dual_key", "penthouse", "soho", "studio"}
+    )
+    if not layout_relevant:
+        states["layout_unit_type"] = _field_state(
+            "layout_unit_type", FIELD_NOT_APPLICABLE,
+        )
+    elif not detail_layout:
+        states["layout_unit_type"] = _field_state(
+            "layout_unit_type", FIELD_MISSING, reason="detail_layout_type_missing",
+        )
+    elif card_layout and card_layout != "standard" and detail_layout != card_layout:
+        states["layout_unit_type"] = _field_state(
+            "layout_unit_type", FIELD_MISMATCHED,
+            card=card_layout, detail=detail_layout,
+        )
+    elif card_layout == "standard" and detail_layout in {
+        "duplex", "dual_key", "penthouse", "soho",
+    }:
+        states["layout_unit_type"] = _field_state(
+            "layout_unit_type", FIELD_MISMATCHED,
+            card=card_layout, detail=detail_layout,
+        )
+    else:
+        states["layout_unit_type"] = _field_state(
+            "layout_unit_type", FIELD_MATCHED,
+            card=card_layout or "standard", detail=detail_layout,
+        )
+
+    mismatches = [
+        {"field": field, **{k: v for k, v in item.items() if k != "state"}}
+        for field, item in states.items()
+        if item.get("state") == FIELD_MISMATCHED
+    ]
+    missing = [
+        field for field, item in states.items()
+        if item.get("state") == FIELD_MISSING and field in DETAIL_MANDATORY_FIELDS
+    ]
+    not_applicable = [
+        field for field, item in states.items()
+        if item.get("state") == FIELD_NOT_APPLICABLE
+    ]
+    all_matched = all(
+        states.get(field, {}).get("state") in {FIELD_MATCHED, FIELD_NOT_APPLICABLE}
+        for field in DETAIL_MANDATORY_FIELDS
+    ) and not any(
+        item.get("state") == FIELD_MISMATCHED for item in states.values()
+    )
+    reason = ""
+    if not all_matched:
+        failed = [
+            f"{field}:{states.get(field, {}).get('state', 'MISSING')}"
+            for field in DETAIL_MANDATORY_FIELDS
+            if states.get(field, {}).get("state") not in {FIELD_MATCHED, FIELD_NOT_APPLICABLE}
+        ]
+        reason = "incomplete_or_mismatched_detail_evidence:" + ",".join(failed)
+    return {
+        "fields": states,
+        "mismatches": mismatches,
+        "missing": missing,
+        "not_applicable": not_applicable,
+        "all_mandatory_matched": all_matched,
+        "reason": reason,
+    }
 
 
 def _num(value: Any) -> float | None:
@@ -775,52 +1679,14 @@ def _num(value: Any) -> float | None:
 def detail_field_mismatches(
     row: Mapping[str, Any], detail: Mapping[str, Any],
 ) -> list[dict[str, Any]]:
-    """Compare the retained detail page with the search-card identity.
+    """Return only explicit MISMATCHED detail fields (never missing ones).
 
-    A live page proves only that a page existed at observation time.  It
-    confirms a *specific* listing only when listing ID, transaction type,
-    project identity, area, bedrooms and price semantics are consistent.
+    Callers that need field-level completeness must use
+    :func:`detail_field_evidence`; an empty mismatch list is not evidence
+    that mandatory attributes were present.
     """
-    mismatches: list[dict[str, Any]] = []
-    detail_id = detail.get("listing_id")
-    listing_id = row.get("listing_id")
-    if detail_id is not None and listing_id is not None and str(detail_id) != str(listing_id):
-        mismatches.append({"field": "listing_id", "card": listing_id, "detail": detail_id})
-        return mismatches
-    detail_type = str(detail.get("listing_type") or "").upper()
-    if detail_type and detail_type not in {"SALE", "NEW"}:
-        mismatches.append({"field": "listing_type", "detail": detail_type})
-    detail_area = _num(detail.get("floor_area"))
-    card_area = _num(row.get("area_sqft"))
-    if detail_area and card_area and abs(detail_area - card_area) > max(10.0, card_area * 0.02):
-        mismatches.append({"field": "floor_area", "card": card_area, "detail": detail_area})
-    detail_bed = _num(detail.get("bedrooms"))
-    card_bed = _num(row.get("bedrooms"))
-    if detail_bed is not None and card_bed is not None and detail_bed != card_bed:
-        mismatches.append({"field": "bedrooms", "card": card_bed, "detail": detail_bed})
-    detail_name = str(detail.get("property_name") or detail.get("title") or "").strip()
-    if detail_name and row.get("project_name"):
-        import identity
-        if identity.canonical_project_id(
-            detail_name, row.get("state") or ""
-        ) != identity.canonical_project_id(
-            str(row.get("project_name") or ""), row.get("state") or ""
-        ):
-            # The detail title may be the listing's own headline rather than
-            # the project name; only flag when both are project-like and
-            # clearly incompatible.
-            if not pgb.project_matches(detail_name, str(row.get("project_name") or "")):
-                mismatches.append({
-                    "field": "project_name", "card": row.get("project_name"),
-                    "detail": detail_name,
-                })
-    detail_price = _num(detail.get("price"))
-    card_price = _num(row.get("price"))
-    if detail_price and card_price and abs(detail_price - card_price) > max(
-        1000.0, card_price * 0.01
-    ):
-        mismatches.append({"field": "price", "card": card_price, "detail": detail_price})
-    return mismatches
+    evaluation = detail_field_evidence(row, detail)
+    return evaluation["mismatches"]
 
 
 def validate_price_correction(
@@ -849,14 +1715,20 @@ def validate_price_correction(
         return False, "confidence_below_threshold"
     if not detail or str(detail.get("status") or "").lower() != "active":
         return False, "no_active_detail_evidence"
+    if str(detail.get("outcome") or _legacy_outcome(detail)) != "ACTIVE":
+        return False, "detail_status_not_explicitly_active"
     validation_row = dict(row)
     validation_row["price"] = proposed
-    mismatches = detail_field_mismatches(validation_row, detail)
-    if mismatches:
-        return False, "detail_identity_mismatch:" + ",".join(
-            str(item.get("field")) for item in mismatches
-        )
-    detail_price = _num(detail.get("price"))
+    evaluation = detail_field_evidence(validation_row, detail)
+    if not evaluation["all_mandatory_matched"]:
+        states = evaluation["fields"]
+        failed = [
+            f"{field}:{states.get(field, {}).get('state', 'MISSING')}"
+            for field in DETAIL_MANDATORY_FIELDS
+            if states.get(field, {}).get("state") not in {FIELD_MATCHED, FIELD_NOT_APPLICABLE}
+        ]
+        return False, "detail_identity_or_semantics_incomplete:" + ",".join(failed)
+    detail_price = _detail_price_value(detail)
     if detail_price is None or abs(detail_price - proposed) > max(
         1000.0, proposed * 0.01
     ):

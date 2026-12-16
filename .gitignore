@@ -6,3 +6,11 @@ __pycache__/
 *.db
 *.db-journal
 *.v1-backup-*.db
+*.v311-backup-*.db
+*.v*-backup-*.db
+*.log
+.release_stamp
+pilot/
+release_gate/
+output_v311_backup_*/
+output/diagnostics/

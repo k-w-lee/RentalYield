@@ -20,6 +20,18 @@ def _clean_cell(value: Any) -> Any:
     return value
 
 
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _force_text_cell(cell: Any, value: Any) -> None:
+    """Write untrusted text as text, never as an executable formula."""
+    if isinstance(value, str) and value.startswith(_FORMULA_PREFIXES):
+        cell.value = value
+        cell.data_type = "s"
+    else:
+        cell.value = value
+
+
 def export_workbook(
     path: str | Path,
     sheets: Iterable[tuple[str, list[dict[str, Any]], list[str]]],
@@ -57,7 +69,11 @@ def export_workbook(
         if rows:
             sheet.auto_filter.ref = f"A1:{get_column_letter(len(fields))}{len(rows) + 1}"
         for row in rows:
-            sheet.append([_clean_cell(row.get(field)) for field in fields])
+            values = [_clean_cell(row.get(field)) for field in fields]
+            row_number = sheet.max_row + 1
+            for column_index, value in enumerate(values, 1):
+                cell = sheet.cell(row=row_number, column=column_index)
+                _force_text_cell(cell, value)
         for index, field in enumerate(fields, 1):
             if any(key in str(field).lower() for key in ("url",)):
                 width = 52

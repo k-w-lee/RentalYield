@@ -8,19 +8,21 @@ overlapping rolling windows) keep historical segment identity stable.
 
 from __future__ import annotations
 
+import math
 from typing import Any, Mapping
 
+# Half-open continuous bands [lower, upper).  The final open band is None.
 DEFAULT_SIZE_BANDS = (
-    (0, 499),
-    (500, 749),
-    (750, 999),
-    (1000, 1299),
-    (1300, 1599),
-    (1600, 1999),
-    (2000, 2499),
-    (2500, 2999),
-    (3000, 3999),
-    (4000, 10**9),
+    (0, 500),
+    (500, 750),
+    (750, 1000),
+    (1000, 1300),
+    (1300, 1600),
+    (1600, 2000),
+    (2000, 2500),
+    (2500, 3000),
+    (3000, 4000),
+    (4000, None),
 )
 
 
@@ -28,23 +30,68 @@ def _num(value: Any) -> float | None:
     if value in (None, ""):
         return None
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return None
+    return number if math.isfinite(number) else None
 
 
-def size_bands(config: Mapping[str, Any]) -> list[tuple[int, int]]:
+def validate_size_bands(bands: list[tuple[float, float | None]]) -> None:
+    """Reject gaps, overlaps, non-finite bounds and non-ascending bands."""
+    if not bands:
+        raise ValueError("size bands must not be empty")
+    previous_upper: float | None = None
+    for index, (lower, upper) in enumerate(bands):
+        lower_value = _num(lower)
+        if lower_value is None:
+            raise ValueError(f"size band {index} lower bound must be finite")
+        if upper is not None:
+            upper_value = _num(upper)
+            if upper_value is None:
+                raise ValueError(f"size band {index} upper bound must be finite")
+            if upper_value <= lower_value:
+                raise ValueError(
+                    f"size band {index} upper bound must exceed its lower bound"
+                )
+        else:
+            upper_value = None
+        if index == 0:
+            if lower_value != 0:
+                raise ValueError("first size band must start at 0")
+        else:
+            if previous_upper is None:
+                raise ValueError("only the final size band may have an open upper bound")
+            if lower_value != previous_upper:
+                kind = "gap" if lower_value > previous_upper else "overlap"
+                raise ValueError(
+                    f"size band {index} creates a {kind} with the previous band"
+                )
+        if upper_value is None and index != len(bands) - 1:
+            raise ValueError("only the final size band may have an open upper bound")
+        previous_upper = upper_value
+
+
+def size_bands(config: Mapping[str, Any]) -> list[tuple[float, float | None]]:
     cfg = (
         config.get("project_ranking", {}).get("segments", {}).get("size_bands")
         or config.get("market_reference", {}).get("size_bands")
     )
     if not cfg:
         return list(DEFAULT_SIZE_BANDS)
-    out: list[tuple[int, int]] = []
+    out: list[tuple[float, float | None]] = []
     for band in cfg:
         if isinstance(band, (list, tuple)) and len(band) == 2:
-            out.append((int(band[0]), int(band[1])))
-    return out or list(DEFAULT_SIZE_BANDS)
+            lower = band[0]
+            upper = band[1]
+            if upper is None:
+                out.append((float(lower), None))
+            else:
+                out.append((float(lower), float(upper)))
+    if not out:
+        out = [(float(lower), None if upper is None else float(upper))
+               for lower, upper in DEFAULT_SIZE_BANDS]
+    validate_size_bands(out)
+    return out
 
 
 def size_band(area_sqft: Any, config: Mapping[str, Any]) -> str:
@@ -52,8 +99,8 @@ def size_band(area_sqft: Any, config: Mapping[str, Any]) -> str:
     if area is None or area <= 0:
         return "unknown"
     for lower, upper in size_bands(config):
-        if lower <= area <= upper:
-            return f"{lower}-{upper}" if upper < 10**8 else f"{lower}+"
+        if area >= lower and (upper is None or area < upper):
+            return f"{lower:g}-{upper:g}" if upper is not None else f"{lower:g}+"
     return "unknown"
 
 
@@ -96,7 +143,13 @@ def property_class(row: Mapping[str, Any]) -> str:
 
 def segment_definition(row: Mapping[str, Any], config: Mapping[str, Any]) -> dict[str, Any]:
     beds = _num(row.get("bedrooms"))
-    bedrooms = None if beds is None else int(beds)
+    bedrooms = None
+    bedrooms_valid = False
+    if beds is not None and beds >= 0 and float(beds).is_integer():
+        bedrooms = int(beds)
+        bedrooms_valid = True
+    area = _num(row.get("area_sqft"))
+    area_valid = bool(area is not None and area > 0)
     layout = layout_type(row)
     pclass = property_class(row)
     band = size_band(row.get("area_sqft"), config)
@@ -112,6 +165,7 @@ def segment_definition(row: Mapping[str, Any], config: Mapping[str, Any]) -> dic
         label_parts.append(layout.replace("_", " ").title())
     label_parts.append(f"{band} sqft" if band != "unknown" else "size unknown")
     return {
+        "valid": bool(bedrooms_valid and area_valid),
         "segment_key": key,
         "bedrooms": bedrooms,
         "layout_type": layout,

@@ -185,9 +185,40 @@ def sale_row(idx=1, **overrides):
         "risk_level": "LOW",
         "material_review_required": False,
         "requires_manual_verification": "no",
+        # An ordinary independently corroborated reference for this synthetic
+        # fully-qualified unit fixture.  Tests that run the real reference
+        # engine overwrite these fields.
+        "reference_basis": "NEARBY_PROJECT_ASKING",
+        "reference_confidence": "NEARBY_PROJECT_ASKING",
+        "reference_evidence_kind": "asking_price",
+        "reference_insufficient": False,
+        "comparable_count": 10,
+        "raw_comparable_count": 10,
+        "retained_comparable_count": 10,
+        "external_comparable_count": 10,
+        "external_project_count": 3,
+        "price_anomaly_pct": None,
+        "cluster_review": False,
+        "small_sample_review_triggered": False,
     }
     row.pop("creditibility_placeholder", None)
     row.update(overrides)
+    if "gross_yield_pct" not in overrides and row.get("monthly_rent") and row.get("price"):
+        row["gross_yield_pct"] = round(
+            float(row["monthly_rent"]) * 12.0 / float(row["price"]) * 100.0, 2
+        )
+    if "annual_rent" not in overrides and "monthly_rent" in overrides and row.get("monthly_rent"):
+        row["annual_rent"] = round(float(row["monthly_rent"]) * 12.0, 2)
+    if (
+        "annual_rent" not in overrides
+        and "gross_yield_pct" in overrides
+        and row.get("price")
+    ):
+        row["annual_rent"] = round(
+            float(row["gross_yield_pct"]) / 100.0 * float(row["price"]), 2
+        )
+    if "monthly_vacancy" not in overrides and "monthly_rent" in overrides and row.get("monthly_rent"):
+        row["monthly_vacancy"] = round(float(row["monthly_rent"]) * 0.0833, 2)
     return row
 
 
@@ -538,6 +569,22 @@ class CredibilityV31Tests(unittest.TestCase):
     def test_t21_genuine_discounted_unit_can_qualify_with_evidence(self):
         rows = [sale_row(1, price=300000)]
         rows += [sale_row(i, price=600000) for i in range(2, 7)]
+        # Independent, separately collected market-reference observations.
+        # A material 50% discount cannot be corroborated by its own project
+        # cluster alone.
+        for offset, project in enumerate(("Reference B", "Reference C", "Reference D")):
+            for idx in range(1, 5):
+                rows.append(sale_row(
+                    100 + offset * 10 + idx, price=600000,
+                    project_name=project,
+                ))
+        # Independent low-price observations corroborate that the discount is
+        # an observable market price rather than a one-off typo.
+        for offset, project in enumerate(("Low Market A", "Low Market B",
+                                          "Low Market C")):
+            rows.append(sale_row(
+                200 + offset, price=300000, project_name=project,
+            ))
         evaluate(rows)
         self.assertFalse(rows[0]["_hard_flags"])
         self.assertFalse(rows[0]["material_review_required"])

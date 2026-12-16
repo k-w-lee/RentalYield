@@ -19,6 +19,7 @@ Usage (from backend/):
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import json
 import logging
@@ -48,12 +49,60 @@ import history as history_mod
 import identity
 import loan as loan_mod
 import pg_common as pgb
+import price_semantics as price_sem
 import project_ranking
 import rent_proxy as rp
 import score as score_mod
+import segments
 import v3_pipeline
 
 log = logging.getLogger(__name__)
+
+
+class RequestBudgetExceeded(RuntimeError):
+    """Raised when the configured per-run HTTP request budget is exhausted."""
+
+
+class RequestBudget:
+    """Strict run-scoped request budget shared by every collection phase."""
+
+    def __init__(self, max_requests: int):
+        self.max_requests = max(0, int(max_requests))
+        self.requests = 0
+        self.successes = 0
+
+    @property
+    def remaining(self) -> int:
+        return max(0, self.max_requests - self.requests)
+
+    @property
+    def exhausted(self) -> bool:
+        return self.requests >= self.max_requests
+
+    def consume(self) -> bool:
+        if self.requests >= self.max_requests:
+            return False
+        self.requests += 1
+        return True
+
+
+class BudgetedScraper:
+    """HTTP session proxy that enforces a strict shared request budget."""
+
+    def __init__(self, inner: Any, budget: RequestBudget):
+        self._inner = inner
+        self.budget = budget
+        self.headers = getattr(inner, "headers", {})
+
+    def get(self, *args: Any, **kwargs: Any):
+        if not self.budget.consume():
+            raise RequestBudgetExceeded("configured request budget exhausted")
+        response = self._inner.get(*args, **kwargs)
+        self.budget.successes += 1
+        return response
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
 
 # ── Paths ──────────────────────────────────────────────────────────────────
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -85,6 +134,8 @@ MAX_SALE_AREA_SQFT = 20_000.0
 MIN_SALE_PRICE = 10_000.0
 MAX_SALE_PRICE = 10_000_000.0
 ALLOWED_REGIONS = {"kualalumpur", "selangor"}
+SCRAPE_SCHEMA_VERSION = 2
+PARSER_VERSION = price_sem.PARSER_VERSION
 
 
 def utc_now_iso() -> str:
@@ -214,7 +265,19 @@ def create_state_schema(db_path: str) -> None:
                 parsed_count INTEGER DEFAULT 0,
                 rejected_count_json TEXT DEFAULT '{}',
                 observation_at TEXT,
+                collection_generation TEXT DEFAULT '',
+                parser_version TEXT DEFAULT '',
+                schema_version INTEGER DEFAULT 0,
+                search_params_json TEXT DEFAULT '',
                 PRIMARY KEY (state, area_name, listing_type)
+            );
+
+            CREATE TABLE IF NOT EXISTS collection_generations (
+                generation_id TEXT PRIMARY KEY,
+                started_at TEXT NOT NULL,
+                scope TEXT DEFAULT '',
+                purpose TEXT DEFAULT '',
+                completed INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS sale_listings (
@@ -374,6 +437,10 @@ def create_state_schema(db_path: str) -> None:
             "parsed_count": "INTEGER DEFAULT 0",
             "rejected_count_json": "TEXT DEFAULT '{}'",
             "observation_at": "TEXT",
+            "collection_generation": "TEXT DEFAULT ''",
+            "parser_version": "TEXT DEFAULT ''",
+            "schema_version": "INTEGER DEFAULT 0",
+            "search_params_json": "TEXT DEFAULT ''",
         }
         for column, definition in state_migrations.items():
             if column not in _table_columns(conn, "scrape_state"):
@@ -424,7 +491,9 @@ def get_scrape_state(
         row = conn.execute(
             "SELECT completed, last_page, total_pages, scraped_at, coverage_status, "
             "search_param_hash, expected_pages, pages_fetched, reported_result_count, "
-            "parsed_count, rejected_count_json, observation_at FROM scrape_state "
+            "parsed_count, rejected_count_json, observation_at, "
+            "collection_generation, parser_version, schema_version, "
+            "search_params_json FROM scrape_state "
             "WHERE state = ? AND area_name = ? AND listing_type = ?",
             (state, area_name, listing_type),
         ).fetchone()
@@ -445,6 +514,10 @@ def get_scrape_state(
         "parsed_count": row[9] or 0,
         "rejected_count_json": row[10] or "{}",
         "observation_at": row[11] or "",
+        "collection_generation": row[12] or "",
+        "parser_version": row[13] or "",
+        "schema_version": row[14] or 0,
+        "search_params_json": row[15] or "",
     }
 
 
@@ -460,6 +533,10 @@ def upsert_scrape_state(
     parsed_count: int = 0,
     rejected_counts: Mapping[str, int] | None = None,
     observation_at: str | None = None,
+    collection_generation: str = "",
+    parser_version: str = "",
+    schema_version: int = 0,
+    search_params_json: str = "",
 ) -> None:
     conn = sqlite3.connect(db_path)
     try:
@@ -468,18 +545,114 @@ def upsert_scrape_state(
                 """INSERT OR REPLACE INTO scrape_state
                    (state, area_name, listing_type, completed, last_page,
                     total_pages, scraped_at, coverage_status, search_param_hash,
-                    expected_pages, pages_fetched, reported_result_count,
-                    parsed_count, rejected_count_json, observation_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   expected_pages, pages_fetched, reported_result_count,
+                   parsed_count, rejected_count_json, observation_at,
+                   collection_generation, parser_version, schema_version,
+                   search_params_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (state, area_name, listing_type, int(completed), last_page,
                  total_pages, utc_now_iso(), coverage_status, search_param_hash,
                  expected_pages, pages_fetched, reported_result_count,
                  parsed_count,
                  json.dumps(dict(rejected_counts or {}), sort_keys=True),
-                 observation_at or utc_now_iso()),
+                 observation_at or utc_now_iso(),
+                 collection_generation, parser_version, int(schema_version),
+                 search_params_json),
             )
     finally:
         conn.close()
+
+
+def new_collection_generation(scope: str, purpose: str) -> str:
+    return (
+        datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        + "-" + purpose + "-" + __import__("uuid").uuid4().hex[:8]
+    )
+
+
+def register_collection_generation(
+    db_path: str, generation_id: str, scope: str, purpose: str,
+) -> str:
+    """Register a stable generation and return its start watermark.
+
+    The watermark is reused across interruption/resume invocations so a purge
+    cutoff never moves forward and deletes observations collected earlier in
+    the same refresh generation.
+    """
+    conn = sqlite3.connect(db_path)
+    try:
+        with conn:
+            existing = conn.execute(
+                "SELECT started_at FROM collection_generations WHERE generation_id = ?",
+                (generation_id,),
+            ).fetchone()
+            if existing:
+                return str(existing[0])
+            started_at = utc_now_iso()
+            conn.execute(
+                "INSERT INTO collection_generations "
+                "(generation_id, started_at, scope, purpose, completed) "
+                "VALUES (?, ?, ?, ?, 0)",
+                (generation_id, started_at, scope, purpose),
+            )
+            return started_at
+    finally:
+        conn.close()
+
+
+def latest_collection_generation(
+    db_path: str, purpose: str,
+) -> dict[str, Any] | None:
+    conn = sqlite3.connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT generation_id, started_at, scope, completed "
+            "FROM collection_generations WHERE purpose = ? "
+            "ORDER BY started_at DESC LIMIT 1",
+            (purpose,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return None
+    return {
+        "generation_id": row[0], "started_at": row[1],
+        "scope": row[2] or "", "completed": bool(row[3]),
+    }
+
+
+def mark_collection_generation_complete(
+    db_path: str, generation_id: str, completed: bool = True,
+) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        with conn:
+            conn.execute(
+                "UPDATE collection_generations SET completed = ? "
+                "WHERE generation_id = ?",
+                (int(completed), generation_id),
+            )
+    finally:
+        conn.close()
+
+
+def resume_state_compatible(
+    state_info: Mapping[str, Any] | None, expected_hash: str,
+    *, purpose: str, parser_version: str = PARSER_VERSION,
+    schema_version: int = SCRAPE_SCHEMA_VERSION,
+) -> bool:
+    """True only when a stored state is a compatible v3.1.1 observation."""
+    if not state_info:
+        return False
+    if str(state_info.get("search_param_hash") or "") != expected_hash:
+        return False
+    if str(state_info.get("parser_version") or "") != str(parser_version):
+        return False
+    if int(state_info.get("schema_version") or 0) != int(schema_version):
+        return False
+    if not str(state_info.get("collection_generation") or ""):
+        return False
+    return True
 
 
 def _num(value: Any) -> float | None:
@@ -1092,6 +1265,10 @@ def scrape_sale_page(
 ) -> tuple[list[dict], int, int, int] | None:
     """Fetch one search page. Returns (listings, total_pages, current, result_count)."""
     for attempt in range(1, max_retries + 1):
+        budget = getattr(scraper, "budget", None)
+        if budget is not None and budget.exhausted:
+            log.warning("Request budget exhausted before fetching %s", url)
+            return None
         page_label = "-"
         try:
             if "page=" in url:
@@ -1136,6 +1313,9 @@ def scrape_sale_area(
     state: str, area_name: str, district_code: str | None,
     config: dict, scraper: cloudscraper.CloudScraper,
     db_path: str, resume: bool = True, *, purpose: str = "acquisition",
+    collection_generation: str = "",
+    generation_started_at: str = "",
+    raw_sample_dir: str | None = None,
 ) -> int:
     """Scrape all sale pages for one area. Returns parsed listing count.
 
@@ -1158,33 +1338,88 @@ def scrape_sale_area(
         None if using_keyword else district_code, area_name, 1, config, purpose,
     )
     search_param_hash = _search_param_hash(initial_url)
-    if (
-        resume and state_info and not state_info["completed"]
-        and state_info.get("search_param_hash") in {"", search_param_hash}
-    ):
+    state_compatible = bool(
+        resume and state_info
+        and resume_state_compatible(state_info, search_param_hash, purpose=purpose)
+        and str(state_info.get("collection_generation") or "")
+        == str(collection_generation or "")
+    )
+    if state_compatible and state_info and not state_info["completed"]:
         last_page = state_info["last_page"]
         total_pages = state_info["total_pages"]
         log.info("Resuming %s [%s] from page %s/%s", area_name, state, last_page + 1, total_pages)
-    elif resume and state_info and state_info.get("search_param_hash") not in {
-        "", search_param_hash,
-    }:
+    elif resume and state_info and state_info["completed"] and state_compatible:
+        log.info(
+            "Area %s [%s] already complete for this collection generation; skipping",
+            area_name, state,
+        )
+        return 0
+    elif resume and state_info and not state_compatible:
         log.warning(
-            "Search parameters changed for %s [%s]; resetting pagination state",
+            "Stored resume state is incompatible for %s [%s] "
+            "(search parameters, parser/schema version, generation or legacy "
+            "state); restarting this area from page 1",
             area_name, state,
         )
 
     page = last_page + 1
     max_pages = max_keyword_pages if not district_code else 999
+    if purpose == "acquisition":
+        sale_page_cap = int(
+            config.get("scraper", {}).get("max_sale_pages_per_area", 0) or 0
+        )
+        if sale_page_cap > 0:
+            max_pages = min(max_pages, sale_page_cap)
+    if purpose != "acquisition":
+        # Reference collection is intentionally bounded: a handful of pages
+        # per area is normally enough for the independent comparable
+        # population, and crawling every expensive reference property is not
+        # necessary.
+        reference_max_pages = int(
+            config.get("market_reference", {}).get("max_pages_per_area", 5)
+        )
+        max_pages = min(max_pages, max(reference_max_pages, 1))
     if total_pages > 0:
         max_pages = min(max_pages, total_pages)
-    listings_count = 0
-    pages_fetched = 0
-    reported_result_count = 0
+    listings_count = (
+        int(state_info.get("parsed_count") or 0) if state_compatible else 0
+    )
+    pages_fetched = (
+        int(state_info.get("pages_fetched") or 0) if state_compatible else 0
+    )
+    reported_result_count = (
+        int(state_info.get("reported_result_count") or 0)
+        if state_compatible else 0
+    )
     rejected_counts: dict[str, int] = {}
     coverage_status = "IN_PROGRESS"
     completed = False
     rejected_entries: list[dict[str, Any]] = []
-
+    if (
+        resume
+        and state_info
+        and state_compatible
+        and not state_info["completed"]
+        and last_page >= max_pages
+    ):
+        log.info(
+            "Area %s [%s] already reached the configured collection depth "
+            "(%s pages); recording CAPPED coverage",
+            area_name, state, max_pages,
+        )
+        upsert_scrape_state(
+            db_path, state, area_name, listing_type_key, False, last_page,
+            total_pages, coverage_status="CAPPED",
+            search_param_hash=search_param_hash,
+            expected_pages=total_pages, pages_fetched=pages_fetched,
+            reported_result_count=reported_result_count,
+            parsed_count=listings_count, rejected_counts=rejected_counts,
+            observation_at=utc_now_iso(),
+            collection_generation=collection_generation,
+            parser_version=PARSER_VERSION,
+            schema_version=SCRAPE_SCHEMA_VERSION,
+        )
+        return 0
     log.info("→ %s [%s] %s", area_name, state, district_code or "(keyword)")
 
     while True:
@@ -1206,12 +1441,32 @@ def scrape_sale_area(
                 reported_result_count=reported_result_count,
                 parsed_count=listings_count, rejected_counts=rejected_counts,
                 observation_at=utc_now_iso(),
+                collection_generation=collection_generation,
+                parser_version=PARSER_VERSION,
+                schema_version=SCRAPE_SCHEMA_VERSION,
             )
             break
 
         listings_raw, new_total, current_page, result_count = result
         pages_fetched += 1
         reported_result_count = max(reported_result_count, result_count)
+        if raw_sample_dir and listings_raw:
+            try:
+                sample_dir = Path(raw_sample_dir)
+                sample_dir.mkdir(parents=True, exist_ok=True)
+                safe_area = re.sub(r"[^A-Za-z0-9_-]+", "_", area_name)
+                sample_path = sample_dir / (
+                    f"{purpose}_{state}_{safe_area}_page{page}.json"
+                )
+                sample_path.write_text(
+                    json.dumps(
+                        list(listings_raw[:5]), ensure_ascii=False,
+                        separators=(",", ":"), default=str,
+                    ),
+                    encoding="utf-8",
+                )
+            except Exception as exc:
+                log.debug("Could not save raw sample: %s", exc)
 
         # A stale/invalid live district code should fall back to keyword search
         # instead of silently recording an empty area.
@@ -1246,6 +1501,9 @@ def scrape_sale_area(
                 reported_result_count=reported_result_count,
                 parsed_count=listings_count, rejected_counts=rejected_counts,
                 observation_at=utc_now_iso(),
+                collection_generation=collection_generation,
+                parser_version=PARSER_VERSION,
+                schema_version=SCRAPE_SCHEMA_VERSION,
             )
             # A confirmed zero-result search is not used to purge data: a
             # changed upstream filter can also produce zero results.
@@ -1285,6 +1543,9 @@ def scrape_sale_area(
             reported_result_count=reported_result_count,
             parsed_count=listings_count, rejected_counts=rejected_counts,
             observation_at=utc_now_iso(),
+            collection_generation=collection_generation,
+            parser_version=PARSER_VERSION,
+            schema_version=SCRAPE_SCHEMA_VERSION,
         )
 
         if page >= max_pages:
@@ -1312,12 +1573,21 @@ def scrape_sale_area(
                 reported_result_count=reported_result_count,
                 parsed_count=listings_count, rejected_counts=rejected_counts,
                 observation_at=utc_now_iso(),
+                collection_generation=collection_generation,
+                parser_version=PARSER_VERSION,
+                schema_version=SCRAPE_SCHEMA_VERSION,
             )
             if (
-                not resume and completed and purpose == "acquisition"
+                completed and purpose == "acquisition"
                 and (reported_result_count > 0 or total_pages > 0)
             ):
-                purged = purge_stale_area_listings(db_path, state, area_name, started_at)
+                # The generation watermark is stable across resume
+                # invocations, so earlier observations from the same refresh
+                # generation are never purged by a later resume.
+                purged = purge_stale_area_listings(
+                    db_path, state, area_name,
+                    generation_started_at or started_at,
+                )
                 if purged:
                     log.info("  purged %s stale listings for %s", purged, area_name)
             break
@@ -1364,12 +1634,84 @@ def collect_unique_projects(db_path: str) -> list[dict]:
     return projects
 
 
+def _project_rent_segment_shortage(
+    state_db: str, rent_db: str, canonical_project_id: str | None,
+    project_name: str, config: Mapping[str, Any],
+    min_sale_units: int, min_high_rent: int,
+) -> bool:
+    """True when a promising sale segment lacks compatible rental evidence.
+
+    The adaptive decision is based on the subject-aware compatible estimate
+    for each sale segment, not on total project rental advertisement counts.
+    """
+    if not canonical_project_id:
+        return False
+    try:
+        conn = sqlite3.connect(state_db)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = [dict(row) for row in conn.execute(
+                "SELECT * FROM sale_listings WHERE canonical_project_id = ? "
+                "OR project_name = ?",
+                (canonical_project_id, project_name),
+            )]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+    if not rows:
+        return False
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        try:
+            key = segments.segment_key(row, config)
+        except Exception:
+            continue
+        groups.setdefault(key, []).append(row)
+    try:
+        lookup = rp.RentLookup(rent_db, config=config)
+    except Exception:
+        return False
+    checked = 0
+    for key in sorted(groups):
+        group = groups[key]
+        unique_units = {
+            str(row.get("canonical_unit_id") or row.get("listing_id"))
+            for row in group
+        }
+        if len(unique_units) < min_sale_units:
+            continue
+        areas = sorted(
+            float(row["area_sqft"]) for row in group
+            if row.get("area_sqft") not in (None, "")
+        )
+        if not areas:
+            continue
+        median_area = areas[len(areas) // 2]
+        representative = group[0]
+        result = lookup.lookup_compatible(
+            project_name, representative.get("bedrooms"), median_area,
+            canonical_project_id=canonical_project_id,
+            property_type=representative.get("property_type"),
+            layout_type=representative.get("layout_type"),
+            config=config,
+        )
+        checked += 1
+        if int(result.get("independent_rent_count") or 0) < min_high_rent:
+            return True
+        if checked >= 8:
+            break
+    return False
+
+
 def scrape_rent_for_projects(
     projects: list[dict], config: dict, scraper: cloudscraper.CloudScraper,
     refresh: bool = False,
+    *, state_db: str | None = None, rent_db: str | None = None,
 ) -> dict:
     """Refresh stale-project rents via direct keyword search."""
-    db_path = str(RENT_CACHE_DB)
+    db_path = str(rent_db or RENT_CACHE_DB)
+    state_path = str(state_db or STATE_DB)
     rp.create_rent_cache_schema(db_path)
     cfg = config.get("scraper", {})
     ttl = int(cfg.get("rent_cache_ttl_days", 31))
@@ -1387,10 +1729,17 @@ def scrape_rent_for_projects(
     )
     delay = float(cfg.get("rent_request_delay_seconds", 0.5))
     searched = refreshed = skipped = failed = 0
+    budget = getattr(scraper, "budget", None)
 
     rent_pbar = tqdm(projects, desc="Phase C", unit="proj", leave=True,
                      bar_format="{desc}: {n_fmt}/{total_fmt} [{elapsed}<{remaining}]")
     for proj in rent_pbar:
+        if budget is not None and budget.exhausted:
+            log.warning(
+                "Request budget exhausted; stopping rent refresh with "
+                "%s projects not attempted", max(len(projects) - searched, 0),
+            )
+            break
         project_name = proj["project_name"]
         canonical_project_id = proj.get("canonical_project_id")
         state = proj.get("state")
@@ -1407,14 +1756,26 @@ def scrape_rent_for_projects(
                 project_name, scraper, delay=delay, max_pages=max_pages, config=config,
                 canonical_project_id=canonical_project_id, state=state,
             )
+            rp.replace_project_rents(
+                db_path, project_name, listings, searched_at=utc_now_iso(), meta=meta,
+                canonical_project_id=canonical_project_id, state=state,
+                config=config,
+            )
             # Adaptive extra pages only for projects with enough sale coverage
             # whose compatible rent evidence is still below the high-confidence
-            # count.  The configured request budget is respected.
+            # count.  The decision is driven by compatible *segment* evidence
+            # shortages, not merely the total number of advertisements.
             expected_pages = int(meta.get("expected_pages") or 0)
             promising = int(proj.get("sale_listing_count") or 0) >= min_promising_sale_units
+            segment_shortage = False
+            if promising:
+                segment_shortage = _project_rent_segment_shortage(
+                    state_path, db_path, canonical_project_id, project_name,
+                    config, min_promising_sale_units, min_high_rent,
+                )
             if (
                 promising
-                and len(listings) < min_high_rent
+                and (len(listings) < min_high_rent or segment_shortage)
                 and adaptive_max_pages > max_pages
                 and adaptive_used < adaptive_budget
                 and expected_pages > max_pages
@@ -1430,11 +1791,13 @@ def scrape_rent_for_projects(
                         max_pages=extra_pages, config=config,
                         canonical_project_id=canonical_project_id, state=state,
                     )
-            rp.replace_project_rents(
-                db_path, project_name, listings, searched_at=utc_now_iso(), meta=meta,
-                canonical_project_id=canonical_project_id, state=state,
-                config=config,
-            )
+                    rp.replace_project_rents(
+                        db_path, project_name, listings, searched_at=utc_now_iso(),
+                        meta=meta, canonical_project_id=canonical_project_id,
+                        state=state, config=config,
+                    )
+            # When no adaptive fetch was needed, the initial replace above is
+            # the final state.
             refreshed += 1
             if listings:
                 log.debug("  rent %s: %s listings", project_name, len(listings))
@@ -1717,7 +2080,7 @@ def _attach_rent_fields(row: dict, rent: Mapping[str, Any]) -> None:
 
 
 def calculate_all_metrics(
-    state_db: str, config: dict,
+    state_db: str, config: dict, *, rent_db: str | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """Join compatible rents, compute financials and legacy scores.
 
@@ -1759,7 +2122,7 @@ def calculate_all_metrics(
     for item in all_sale:
         _backfill_provenance(item, config)
     rent_lookup = rp.RentLookup(
-        str(RENT_CACHE_DB),
+        str(rent_db or RENT_CACHE_DB),
         min_psf_comparables=int(rent_cfg.get("min_psf_comparables", 3)),
         max_psf_fallback_bedrooms=int(rent_cfg.get("psf_fallback_max_bedrooms", 3)),
         config=config,
@@ -2198,6 +2561,9 @@ SCORED_FIELDS = [
     "source_project_id", "project_identity_status", "search_purpose",
     "semantic_price_status", "data_integrity_valid", "opportunity_eligible",
     "price_reference_eligible", "price_evidence_status",
+    "price_reference_status", "price_reference_reasons",
+    "detail_outcome", "detail_fields_matched",
+    "detail_missing_fields", "detail_mismatch_fields",
     "rent_estimate_eligible", "investment_data_eligible",
     "project_rank_eligible", "material_review_required",
     "material_review_reasons", "verification_freshness_status", "evidence_level",
@@ -2306,11 +2672,25 @@ OPPORTUNITY_FIELDS = [
 
 
 def write_csv(results: list[dict], output_path: Path, fieldnames: list[str]) -> None:
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    def safe(value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        if value.startswith(("=", "+", "@", "\t", "\r")):
+            return "'" + value
+        if value.startswith("-"):
+            try:
+                float(value)
+            except (TypeError, ValueError):
+                return "'" + value
+        return value
+
+    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
     with open(output_path, "w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
-        writer.writerows(results)
+        writer.writerows(
+            [{field: safe(row.get(field)) for field in fieldnames} for row in results]
+        )
     log.info("Wrote %s rows to %s", len(results), output_path)
 
 
@@ -2373,6 +2753,7 @@ def write_rent_listings_csv(db_path: str, output_path: Path) -> int:
 def write_area_progress_csv(
     state_db: str, rent_cache_db: str, cities_path: str,
     district_map: Mapping[str, str] | None = None,
+    *, output_path: Path | None = None,
 ) -> None:
     """Write state-qualified area progress, codes and listing counts."""
     with open(cities_path, encoding="utf-8") as handle:
@@ -2456,12 +2837,13 @@ def write_area_progress_csv(
         "reported_result_count", "parsed_count", "rejected_count_json",
         "search_param_hash", "observation_at",
     ]
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    with open(AREA_PROGRESS_CSV, "w", newline="", encoding="utf-8") as handle:
+    destination = Path(output_path) if output_path else AREA_PROGRESS_CSV
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with open(destination, "w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
-    log.info("Wrote %s areas to %s", len(rows), AREA_PROGRESS_CSV)
+    log.info("Wrote %s areas to %s", len(rows), destination)
     log.info("  Total sale listings: %s", sum(sale_counts.values()))
     log.info("  Total clean rent listings: %s across %s projects", rent_count, rent_projects)
 
@@ -2470,6 +2852,10 @@ def write_run_metadata(
     config: dict, scored: list[dict], unscored: list[dict],
     shortlist: list[dict] | None = None,
     v3_result: dict | None = None,
+    *, state_db: str | None = None, rent_db: str | None = None,
+    history_db: str | None = None,
+    output_path: Path | None = None,
+    request_budget: RequestBudget | None = None,
 ) -> None:
     def _range(values: list[str]) -> dict:
         clean = sorted(value for value in values if value)
@@ -2490,7 +2876,7 @@ def write_run_metadata(
     with open(CITIES_FILE, encoding="utf-8") as handle:
         cities = json.load(handle)
     defined_areas = sum(len(areas) for areas in cities.values())
-    conn = sqlite3.connect(str(STATE_DB))
+    conn = sqlite3.connect(str(state_db or STATE_DB))
     try:
         areas_with_sale_data = conn.execute(
             "SELECT COUNT(*) FROM (SELECT DISTINCT state, area_name FROM sale_listings)"
@@ -2498,7 +2884,7 @@ def write_run_metadata(
         sale_rows = conn.execute("SELECT COUNT(*) FROM sale_listings").fetchone()[0]
     finally:
         conn.close()
-    rent_conn = sqlite3.connect(str(RENT_CACHE_DB))
+    rent_conn = sqlite3.connect(str(rent_db or RENT_CACHE_DB))
     try:
         rent_rows = rent_conn.execute(
             "SELECT COUNT(*) FROM rent_project_listings"
@@ -2590,9 +2976,12 @@ def write_run_metadata(
                     1 for row in scored + unscored if row.get("material_review_required")
                 ),
             },
-            "history_database": str(PROJECT_ROOT / config.get("history", {}).get(
-                "database", "market_history.db",
-            )),
+            "history_database": str(
+                history_db
+                or PROJECT_ROOT / config.get("history", {}).get(
+                    "database", "market_history.db",
+                )
+            ),
         },
         "analysis_columns": {
             "prompt": analysis.PROMPT_COLUMN,
@@ -2624,6 +3013,15 @@ def write_run_metadata(
             "data_quality": config.get("data_quality", {}),
             "rent_matching": config.get("rent_matching", {}),
         },
+        "request_budget": (
+            {
+                "max_requests": request_budget.max_requests,
+                "requests": request_budget.requests,
+                "successes": request_budget.successes,
+            }
+            if request_budget is not None
+            else None
+        ),
     }
     if (metadata["sale_data_age_days"] or 0) > 30:
         metadata["warnings"].append(
@@ -2659,12 +3057,13 @@ def write_run_metadata(
             "Project ranking confidence reflects qualifying independent monthly "
             "observations (3 minimum, 6+ for stronger confidence)."
         )
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    with open(RUN_METADATA_JSON, "w", encoding="utf-8") as handle:
+    destination = Path(output_path) if output_path else RUN_METADATA_JSON
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with open(destination, "w", encoding="utf-8") as handle:
         json.dump(metadata, handle, indent=2, default=str)
     for warning in metadata["warnings"]:
         log.warning(warning)
-    log.info("Wrote run metadata to %s", RUN_METADATA_JSON)
+    log.info("Wrote run metadata to %s", destination)
 
 
 def print_summary(scored: list[dict], shortlist: list[dict], unscored: list[dict]) -> None:
@@ -2708,8 +3107,110 @@ def run_scraper(
     rescore_only: bool = False, refresh_rent: bool = False,
     verify_shortlist: bool = False,
     scrape_reference: bool = False,
+    pilot: bool = False,
+    state_db: str | None = None,
+    rent_db: str | None = None,
+    history_db: str | None = None,
+    output_dir: str | None = None,
+    request_budget: int | None = None,
+    max_sale_pages_per_area: int | None = None,
+    reference_max_pages: int | None = None,
+    max_rent_projects: int | None = None,
 ) -> None:
     config = load_config()
+    if (
+        max_sale_pages_per_area is not None
+        or reference_max_pages is not None
+        or max_rent_projects is not None
+    ):
+        config = copy.deepcopy(config)
+        if max_sale_pages_per_area is not None:
+            config.setdefault("scraper", {})[
+                "max_sale_pages_per_area"
+            ] = int(max_sale_pages_per_area)
+        if reference_max_pages is not None:
+            config.setdefault("market_reference", {})[
+                "max_pages_per_area"
+            ] = int(reference_max_pages)
+        if max_rent_projects is not None:
+            config.setdefault("scraper", {})[
+                "max_rent_projects"
+            ] = int(max_rent_projects)
+    # Contradictory execution modes are rejected before any network client is
+    # created.  --verify-shortlist explicitly remains available with
+    # --rescore-only as the opt-in network verification path.
+    if rescore_only and (refresh_rent or scrape_reference):
+        raise ValueError(
+            "--rescore-only is offline and incompatible with --refresh-rent "
+            "or --scrape-reference"
+        )
+    if rescore_only and pilot:
+        raise ValueError("--rescore-only is incompatible with --pilot")
+    if dry_run and (refresh_rent or scrape_reference or verify_shortlist):
+        raise ValueError(
+            "--dry-run only discovers district codes and cannot be combined "
+            "with rent/reference/verification collection flags"
+        )
+    if max_areas is not None and int(max_areas) <= 0:
+        raise ValueError("--max-areas must be a positive integer")
+
+    if pilot:
+        config = copy.deepcopy(config)
+        pilot_root = PROJECT_ROOT / "pilot"
+        state_db = state_db or str(pilot_root / "scrape_state.db")
+        rent_db = rent_db or str(pilot_root / "rent_cache.db")
+        history_db = history_db or str(pilot_root / "market_history.db")
+        output_dir = output_dir or str(pilot_root / "output")
+        if max_areas is None:
+            max_areas = int(config.get("pilot", {}).get("max_areas", 3))
+        if request_budget is None:
+            configured = config.get("pilot", {}).get("request_budget")
+            if configured is None or int(configured) <= 0:
+                raise ValueError(
+                    "pilot mode requires an explicit positive request budget "
+                    "(--request-budget or pilot.request_budget)"
+                )
+            request_budget = int(configured)
+        # Paid AI verification is disabled for the initial isolated pilot.
+        config.setdefault("verification", {}).setdefault("ai", {})[
+            "enabled"
+        ] = False
+        pilot_cfg = config.get("pilot", {})
+        detail_budget = int(pilot_cfg.get("detail_budget", 0) or 0)
+        if detail_budget > 0:
+            config["verification"].setdefault("detail", {})[
+                "max_total_checks"
+            ] = min(
+                int(config["verification"]["detail"].get("max_total_checks", detail_budget)),
+                detail_budget,
+            )
+            config.setdefault("shortlist", {})["max_verification_checks"] = min(
+                int(config["shortlist"].get("max_verification_checks", detail_budget)),
+                detail_budget,
+            )
+    state_db = state_db or str(STATE_DB)
+    rent_db = rent_db or str(RENT_CACHE_DB)
+    history_db = history_db or str(
+        PROJECT_ROOT / config.get("history", {}).get(
+            "database", "market_history.db",
+        )
+    )
+    output_dir = output_dir or str(OUTPUT_DIR)
+    output_path = Path(output_dir)
+    for database_path in (state_db, rent_db, history_db):
+        Path(database_path).parent.mkdir(parents=True, exist_ok=True)
+    output_path.mkdir(parents=True, exist_ok=True)
+
+    def output(name: str) -> Path:
+        return output_path / name
+
+    budget: RequestBudget | None = None
+    if request_budget is not None:
+        budget = RequestBudget(int(request_budget))
+    elif config.get("scraper", {}).get("max_requests_per_run"):
+        budget = RequestBudget(
+            int(config.get("scraper", {}).get("max_requests_per_run"))
+        )
     scraper: cloudscraper.CloudScraper | None = None
     district_map: dict[str, str] = {}
     city_codes: dict[str, str] = {}
@@ -2728,8 +3229,17 @@ def run_scraper(
         if proxy_url:
             log.info("Using proxy: %s", proxy_url)
             scraper.proxies = {"http": proxy_url, "https": proxy_url}
+        if budget is not None:
+            scraper = BudgetedScraper(scraper, budget)
+        if budget is not None and budget.max_requests <= 0:
+            scraper = None
 
-    if not skip_sale and not rescore_only:
+    network_allowed = bool(
+        scraper is not None
+        and (budget is None or not budget.exhausted)
+    )
+    sale_active = bool(not skip_sale and not rescore_only and network_allowed)
+    if sale_active and not pilot:
         log.info("Phase A: discovering live district codes...")
         discovered = dd.discover_all_districts(
             str(CITIES_FILE), scraper,
@@ -2741,91 +3251,253 @@ def run_scraper(
                 district_map[key] = info.get("code") or ""
                 if info.get("code"):
                     city_codes[key] = info["code"]
-
-        if dry_run:
+    elif sale_active and pilot:
+        log.info(
+            "Pilot mode: skipping global district discovery to keep network "
+            "requests inside the selected pilot areas and request budget."
+        )
+    if not skip_sale and not rescore_only and dry_run:
+        create_state_schema(state_db)
+        if not pilot:
             with_code = sum(1 for code in district_map.values() if code)
-            print(f"\nDry run: {len(discovered)} state-qualified areas, "
+            print(f"\nDry run: {len(district_map)} state-qualified areas, "
                   f"{with_code} with district codes")
-            for key, info in sorted(discovered.items()):
-                print(f"  {key} → code={info.get('code') or 'keyword'}")
-            return
+            for key in sorted(district_map):
+                print(f"  {key} → code={district_map[key] or 'keyword'}")
+        return
 
+    if sale_active:
         log.info("Phase B: scraping sale listings...")
-        create_state_schema(str(STATE_DB))
+        create_state_schema(state_db)
         cities = load_cities()
         candidates = [
             (state, area) for state, areas in cities.items() for area in areas
             if not target_area or target_area.lower() in area.lower()
         ]
-        if resume:
-            candidates = [
-                pair for pair in candidates
-                if not (
-                    (state_info := get_scrape_state(str(STATE_DB), pair[0], pair[1]))
-                    and state_info["completed"]
-                )
-            ]
+        if pilot:
+            pilot_areas = {
+                str(item).strip() for item in (
+                    config.get("pilot", {}).get("areas") or []
+                ) if str(item).strip()
+            }
+            if pilot_areas:
+                candidates = [
+                    pair for pair in candidates
+                    if pgb.area_key(pair[0], pair[1]) in pilot_areas
+                    or pair[1].lower() in {item.lower() for item in pilot_areas}
+                ]
         if max_areas:
             candidates = candidates[:max_areas]
+        sale_generation = ""
+        sale_generation_started = ""
+        sale_scope = target_area or f"max_areas={max_areas or 'all'}"
+        if resume:
+            generation_info = latest_collection_generation(state_db, "acquisition")
+            if generation_info and str(generation_info.get("scope") or "") == sale_scope:
+                sale_generation = generation_info["generation_id"]
+                sale_generation_started = generation_info["started_at"]
+            else:
+                sale_generation = new_collection_generation(
+                    sale_scope, "acquisition",
+                )
+                sale_generation_started = register_collection_generation(
+                    state_db, sale_generation, sale_scope, "acquisition",
+                )
+            filtered: list[tuple[str, str]] = []
+            for state, area_name in candidates:
+                code = district_map.get(pgb.area_key(state, area_name)) or None
+                expected_url = build_sale_url(
+                    code, area_name, 1, config, "acquisition",
+                )
+                state_info = get_scrape_state(state_db, state, area_name, "sale")
+                compatible = bool(
+                    state_info
+                    and state_info["completed"]
+                    and resume_state_compatible(
+                        state_info, _search_param_hash(expected_url),
+                        purpose="acquisition",
+                    )
+                    and str(state_info.get("collection_generation") or "")
+                    == str(sale_generation)
+                )
+                if compatible:
+                    continue
+                filtered.append((state, area_name))
+            candidates = filtered
+        else:
+            sale_generation = new_collection_generation(
+                sale_scope, "acquisition",
+            )
+            sale_generation_started = register_collection_generation(
+                state_db, sale_generation, sale_scope, "acquisition",
+            )
 
         progress = tqdm(candidates, desc="Phase B", unit="area", leave=True,
                         bar_format="{desc}: {n_fmt}/{total_fmt} [{elapsed}<{remaining}]")
         for state, area_name in progress:
+            if budget is not None and budget.exhausted:
+                log.warning("Request budget exhausted before %s; stopping sale phase", area_name)
+                break
             progress.set_postfix_str(area_name[:30], refresh=False)
             code = district_map.get(pgb.area_key(state, area_name)) or None
             count = scrape_sale_area(
                 state, area_name, code, config, scraper,
-                str(STATE_DB), resume=resume,
+                state_db, resume=resume,
+                collection_generation=sale_generation,
+                generation_started_at=sale_generation_started,
+                raw_sample_dir=(
+                    str(output("raw_samples")) if pilot else None
+                ),
             )
             log.info("  %s [%s]: %s listings parsed", area_name, state, count)
         progress.close()
+        if sale_generation:
+            mark_collection_generation_complete(
+                state_db, sale_generation, not candidates,
+            )
+    elif not rescore_only and not skip_sale:
+        log.info("Sale scrape skipped: no network client or request budget.")
     elif not rescore_only:
         log.info("Skipping sale scrape; using existing sale_listings data.")
-        if not Path(STATE_DB).exists() or not Path(RENT_CACHE_DB).exists():
+        if not Path(state_db).exists() or not Path(rent_db).exists():
             log.warning("State/rent DB missing; run a full scrape first.")
 
-    if scrape_reference and not rescore_only and scraper is not None:
+    if scrape_reference and not rescore_only and network_allowed:
         log.info("Phase B2: scraping separate market-reference observations...")
-        create_state_schema(str(STATE_DB))
+        create_state_schema(state_db)
         cities = load_cities()
         reference_candidates = [
             (state, area) for state, areas in cities.items() for area in areas
             if not target_area or target_area.lower() in area.lower()
         ]
+        if pilot:
+            pilot_areas = {
+                str(item).strip() for item in (
+                    config.get("pilot", {}).get("areas") or []
+                ) if str(item).strip()
+            }
+            if pilot_areas:
+                reference_candidates = [
+                    pair for pair in reference_candidates
+                    if pgb.area_key(pair[0], pair[1]) in pilot_areas
+                    or pair[1].lower() in {item.lower() for item in pilot_areas}
+                ]
         if max_areas:
             reference_candidates = reference_candidates[:max_areas]
+        reference_generation = ""
+        reference_generation_started = ""
+        if resume:
+            generation_info = latest_collection_generation(
+                state_db, "market_reference",
+            )
+            if generation_info:
+                reference_generation = generation_info["generation_id"]
+                reference_generation_started = generation_info["started_at"]
+            else:
+                reference_generation = new_collection_generation(
+                    "reference", "market_reference",
+                )
+                reference_generation_started = register_collection_generation(
+                    state_db, reference_generation, "reference", "market_reference",
+                )
+        else:
+            reference_generation = new_collection_generation(
+                "reference", "market_reference",
+            )
+            reference_generation_started = register_collection_generation(
+                state_db, reference_generation, "reference", "market_reference",
+            )
         for state, area_name in tqdm(
             reference_candidates, desc="Reference", unit="area", leave=True,
         ):
+            if budget is not None and budget.exhausted:
+                log.warning("Request budget exhausted; stopping reference phase")
+                break
             code = district_map.get(pgb.area_key(state, area_name)) or None
             scrape_sale_area(
-                state, area_name, code, config, scraper, str(STATE_DB),
+                state, area_name, code, config, scraper, state_db,
                 resume=resume, purpose="market_reference",
+                collection_generation=reference_generation,
+                generation_started_at=reference_generation_started,
+                raw_sample_dir=(
+                    str(output("raw_samples")) if pilot else None
+                ),
+            )
+        if reference_generation:
+            mark_collection_generation_complete(
+                state_db, reference_generation, True,
             )
 
-    create_state_schema(str(STATE_DB))
-    rp.create_rent_cache_schema(str(RENT_CACHE_DB))
+    create_state_schema(state_db)
+    rp.create_rent_cache_schema(rent_db)
 
-    if not rescore_only:
+    if not rescore_only and network_allowed:
         log.info("Phase C: refreshing rents for stale projects...")
-        projects = collect_unique_projects(str(STATE_DB))
-        scrape_rent_for_projects(projects, config, scraper, refresh=refresh_rent)
+        projects = collect_unique_projects(state_db)
+        general_rent_cap = int(
+            config.get("scraper", {}).get("max_rent_projects", 0) or 0
+        )
+        if general_rent_cap > 0 and len(projects) > general_rent_cap:
+            projects.sort(
+                key=lambda item: (
+                    -int(item.get("sale_listing_count") or 0),
+                    str(item.get("project_name") or ""),
+                )
+            )
+            log.info(
+                "Capping rent refresh to the top %s of %s sale projects "
+                "(configured request-bounded run)",
+                general_rent_cap, len(projects),
+            )
+            projects = projects[:general_rent_cap]
+        if pilot:
+            max_projects = int(
+                config.get("pilot", {}).get("max_rent_projects", 20)
+            )
+            projects.sort(
+                key=lambda item: (
+                    -int(item.get("sale_listing_count") or 0),
+                    str(item.get("project_name") or ""),
+                )
+            )
+            restricted = len(projects) > max_projects
+            projects = projects[:max_projects]
+            log.info(
+                "Pilot mode rent scope: %s projects from the isolated pilot sale "
+                "DB%s", len(projects),
+                f" (capped to {max_projects})" if restricted else "",
+            )
+        scrape_rent_for_projects(
+            projects, config, scraper, refresh=refresh_rent,
+            state_db=state_db, rent_db=rent_db,
+        )
 
     log.info("Phase D/E: scoring, ranking and writing outputs...")
-    scored, unscored = calculate_all_metrics(str(STATE_DB), config)
-    history_db = str(PROJECT_ROOT / config.get("history", {}).get(
-        "database", "market_history.db",
-    ))
+    scored, unscored = calculate_all_metrics(state_db, config, rent_db=rent_db)
+    execution_mode = "RESCORE_ONLY" if rescore_only else (
+        "PILOT" if pilot else (
+            "RENT_ONLY" if skip_sale else (
+                "PARTIAL_REFRESH" if (target_area or max_areas) else "FULL_REFRESH"
+            )
+        )
+    )
     run_started_at = utc_now_iso()
     v3_result = v3_pipeline.process_v3(
         scored, unscored, config,
-        state_db=str(STATE_DB), rent_db=str(RENT_CACHE_DB),
+        state_db=state_db, rent_db=rent_db,
         history_db=history_db, scraper=scraper,
         verify_shortlist=verify_shortlist, rescore_only=rescore_only,
         run_id=history_mod.new_run_id(),
         snapshot_date=history_mod.snapshot_date_today(),
         started_at=run_started_at,
-        mode="rescore" if rescore_only else "full",
+        mode=execution_mode,
+        collection_generation=(
+            sale_generation if sale_active and "sale_generation" in locals()
+            else ""
+        ),
+        collection_scope=(
+            target_area or (f"max_areas={max_areas}" if max_areas else "all")
+        ),
     )
     shortlist = v3_result["shortlist"]
     scored.sort(key=lambda row: (
@@ -2836,43 +3508,52 @@ def run_scraper(
     unscored.sort(key=lambda row: (row.get("state") or "", row.get("area_name") or "",
                                   row.get("project_name") or ""))
 
-    write_csv(scored, ALL_SALES_CSV, SCORED_FIELDS)
-    write_csv(unscored, UNSCORED_SALES_CSV, UNSCORED_FIELDS)
-    write_csv(shortlist, SHORTLIST_CSV, SCORED_FIELDS)
-    write_csv(v3_result["project_rows"], BEST_PROJECTS_CSV, project_ranking.PROJECT_COLUMNS)
+    write_csv(scored, output("all_sales_listings.csv"), SCORED_FIELDS)
+    write_csv(unscored, output("unscored_sales_listings.csv"), UNSCORED_FIELDS)
+    write_csv(shortlist, output("top_shortlist.csv"), SCORED_FIELDS)
     write_csv(
-        v3_result.get("segment_rows", []), PROJECT_SEGMENTS_CSV,
+        v3_result["project_rows"], output("best_project_ranking.csv"),
+        project_ranking.PROJECT_COLUMNS,
+    )
+    write_csv(
+        v3_result.get("segment_rows", []), output("project_segment_ranking.csv"),
         project_ranking.SEGMENT_COLUMNS,
     )
     write_csv(
         v3_result.get("opportunity_watchlist_rows", []),
-        OPPORTUNITY_WATCHLIST_CSV, OPPORTUNITY_FIELDS,
+        output("opportunity_watchlist.csv"), OPPORTUNITY_FIELDS,
     )
     write_csv(
-        v3_result.get("market_reference_rows", []), MARKET_REFERENCE_CSV,
+        v3_result.get("market_reference_rows", []),
+        output("market_reference_comparables.csv"),
         v3_pipeline.REFERENCE_AUDIT_FIELDS,
     )
     write_csv(
-        v3_result.get("data_integrity_rows", []), DATA_INTEGRITY_AUDIT_CSV,
+        v3_result.get("data_integrity_rows", []),
+        output("data_integrity_audit.csv"),
         DATA_INTEGRITY_FIELDS,
     )
     write_csv(
-        v3_result.get("rental_match_audit_rows", []), RENTAL_MATCH_AUDIT_CSV,
+        v3_result.get("rental_match_audit_rows", []),
+        output("rental_match_audit.csv"),
         v3_pipeline.RENTAL_AUDIT_FIELDS,
     )
     write_csv(
-        v3_result["suspicious_rows"], SUSPICIOUS_CSV,
+        v3_result["suspicious_rows"], output("suspicious_listings.csv"),
         v3_pipeline.SUSPICIOUS_FIELDS,
     )
     write_csv(
-        v3_result["project_history_rows"], PROJECT_HISTORY_CSV,
+        v3_result["project_history_rows"], output("project_history.csv"),
         ["Snapshot Month"] + project_ranking.PROJECT_COLUMNS,
     )
     audit_fields = list(v3_result["verification_audit_rows"][0].keys()) if v3_result["verification_audit_rows"] else [
         "listing_id", "project_name", "price", "verification_status",
         "verification_freshness_status", "evidence_level",
     ]
-    write_csv(v3_result["verification_audit_rows"], VERIFICATION_AUDIT_CSV, audit_fields)
+    write_csv(
+        v3_result["verification_audit_rows"], output("verification_audit.csv"),
+        audit_fields,
+    )
     project_rank_rows = [
         {**row, "Rank": row.get("Rank") if isinstance(row.get("Rank"), int) else "—"}
         for row in v3_result["project_rows"]
@@ -2894,7 +3575,7 @@ def run_scraper(
         v3_result.get("verification_audit_rows", []), workbook_audit_limit,
     )
     wrote_workbook = excel_export.export_workbook(
-        WORKBOOK_PATH,
+        output("rental_yield_v3.xlsx"),
         [
             ("Best Projects", best_project_rows,
              project_ranking.BEST_PROJECT_VISIBLE_COLUMNS),
@@ -2923,14 +3604,14 @@ def run_scraper(
         ],
     )
     if wrote_workbook:
-        log.info("Wrote Excel workbook to %s", WORKBOOK_PATH)
+        log.info("Wrote Excel workbook to %s", output("rental_yield_v3.xlsx"))
     else:
         log.warning("openpyxl unavailable; skipped workbook export (CSV outputs are complete).")
-    write_rent_listings_csv(str(RENT_CACHE_DB), ALL_RENTALS_CSV)
+    write_rent_listings_csv(rent_db, output("all_rentals_listings.csv"))
 
     # On rescore-only runs, recover codes already stored on sale listings.
     if not city_codes:
-        conn = sqlite3.connect(str(STATE_DB))
+        conn = sqlite3.connect(state_db)
         try:
             for state, area, code in conn.execute(
                 "SELECT state, area_name, MAX(district_code) FROM sale_listings "
@@ -2942,9 +3623,14 @@ def run_scraper(
             conn.close()
 
     write_area_progress_csv(
-        str(STATE_DB), str(RENT_CACHE_DB), str(CITIES_FILE), city_codes,
+        state_db, rent_db, str(CITIES_FILE), city_codes,
+        output_path=output("area_progress.csv"),
     )
-    write_run_metadata(config, scored, unscored, shortlist, v3_result)
+    write_run_metadata(
+        config, scored, unscored, shortlist, v3_result,
+        state_db=state_db, rent_db=rent_db, history_db=history_db,
+        output_path=output("run_metadata.json"), request_budget=budget,
+    )
     print_summary(scored, shortlist, unscored)
     log.info("Scraper run complete.")
 
@@ -2976,9 +3662,51 @@ def main() -> None:
     parser.add_argument("--scrape-reference", action="store_true",
                         help="Also collect separate market-reference asking prices "
                              "without the acquisition budget filter")
+    parser.add_argument("--pilot", action="store_true",
+                        help="Isolated pilot mode: separate databases/output, "
+                             "explicit request budget, no paid AI calls")
+    parser.add_argument("--request-budget", type=int, default=None,
+                        help="Strict maximum network requests for this run")
+    parser.add_argument("--state-db", type=str, default=None,
+                        help="Override scrape-state SQLite path")
+    parser.add_argument("--rent-db", type=str, default=None,
+                        help="Override rent-cache SQLite path")
+    parser.add_argument("--history-db", type=str, default=None,
+                        help="Override market-history SQLite path")
+    parser.add_argument("--output-dir", type=str, default=None,
+                        help="Override output directory")
+    parser.add_argument("--max-sale-pages-per-area", type=int, default=None,
+                        help="Bound acquisition depth per area (0 = full)")
+    parser.add_argument("--reference-max-pages", type=int, default=None,
+                        help="Bound reference pages per area")
+    parser.add_argument("--max-rent-projects", type=int, default=None,
+                        help="Bound the number of projects refreshed for rent")
     parser.add_argument("--verbose", "-v", action="store_true",
                         help="Verbose debug logging")
     args = parser.parse_args()
+
+    if args.rescore_only and (args.refresh_rent or args.scrape_reference):
+        parser.error(
+            "--rescore-only is offline and cannot be combined with "
+            "--refresh-rent or --scrape-reference"
+        )
+    if args.rescore_only and args.pilot:
+        parser.error("--rescore-only cannot be combined with --pilot")
+    if args.dry_run and (
+        args.refresh_rent or args.scrape_reference or args.verify_shortlist
+    ):
+        parser.error("--dry-run cannot be combined with collection flags")
+    if args.max_areas is not None and args.max_areas <= 0:
+        parser.error("--max-areas must be positive")
+    for name, value in (
+        ("--max-sale-pages-per-area", args.max_sale_pages_per_area),
+        ("--reference-max-pages", args.reference_max_pages),
+        ("--max-rent-projects", args.max_rent_projects),
+    ):
+        if value is not None and value <= 0:
+            parser.error(f"{name} must be positive")
+    if args.pilot and args.request_budget is not None and args.request_budget <= 0:
+        parser.error("pilot --request-budget must be positive")
 
     env_utils.load_dotenv(PROJECT_ROOT / ".env")
     logging.basicConfig(
@@ -2999,6 +3727,15 @@ def main() -> None:
             refresh_rent=args.refresh_rent,
             verify_shortlist=args.verify_shortlist,
             scrape_reference=args.scrape_reference,
+            pilot=args.pilot,
+            state_db=args.state_db,
+            rent_db=args.rent_db,
+            history_db=args.history_db,
+            output_dir=args.output_dir,
+            request_budget=args.request_budget,
+            max_sale_pages_per_area=args.max_sale_pages_per_area,
+            reference_max_pages=args.reference_max_pages,
+            max_rent_projects=args.max_rent_projects,
         )
     except KeyboardInterrupt:
         log.info("Interrupted by user")

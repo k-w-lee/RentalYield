@@ -1,5 +1,61 @@
 # Changelog
 
+## v3.1.1 — 2026-12-17
+
+### Added
+
+- Explicit per-field detail evidence states (`MATCHED`, `MISMATCHED`,
+  `MISSING`, `NOT_APPLICABLE`) with mandatory fields: observed listing ID,
+  project and geographic identity, transaction type, whole-unit price
+  semantics, currency, price, validated floor area/unit, bedroom count and
+  material layout/unit-type attributes. Missing evidence can no longer become
+  `DETAIL_FIELDS_MATCHED` merely because no mismatch was detected.
+- Separate `price_reference_status` (`SUPPORTED`, `INDICATIVE`,
+  `INSUFFICIENT`, `CONTRADICTORY`) for independent market-price corroboration.
+  Material low-price anomalies and suspicious clusters require independent
+  observations near the subject price (or transaction evidence) plus
+  identity-confirming detail evidence.
+- True pilot isolation (`--pilot`): separate state/rent/history databases and
+  output directory, configured pilot areas, explicit request budget, capped
+  pilot rent scope, no paid AI calls and retained raw payload samples.
+- Segment-completion verification allocation: budgets concentrate on a small
+  number of reachable segments instead of one request per project.
+- Stable collection-generation identifiers, resume compatibility checks
+  (search parameters, parser/schema version, purpose, area identity,
+  generation), and generation-watermarked purges.
+- Historical observation identity fields (sale/rent observation-id hashes,
+  source-data hash, collection generation/scope, completeness and
+  `is_new_observation`). Repeated rescoring and rent/partial/reference-only
+  runs cannot manufacture historical observation months.
+- Half-open continuous size bands with gap/overlap validation; non-finite
+  areas and non-integral bedroom counts are rejected from segment construction.
+- Financial reconciliation invariants and safe spreadsheet export of untrusted
+  text.
+- v3.1.1 regression suite (`test_v311_release.py`, 26 tests) and positive
+  property-guru-style end-to-end fixture (`test_v311_e2e.py`).
+
+### Fixed
+
+- Detail parser now reads floor area and bedroom count from the verified
+  PropertyGuru detail-page metatable and `propertyOverviewData` amenities when
+  `floorArea`/`listingFeatures` are absent, and validates sqft vs m² and
+  structured-vs-displayed area conflicts.
+- Missing `statusCode` no longer implies an active listing. Removed, redirected,
+  wrong-identity, parser/schema-failure and blocked outcomes are distinct.
+- Price regex no longer reads `/month` as the `m` multiplier; malformed comma
+  grouping (`RM35,00`), foreign currency (`SGD350,000`), daily/weekly/monthly
+  frequencies and rental-term semantics are explicit.
+- Rent matching no longer assumes whole-unit status from absence of room
+  keywords; monthly whole-unit rental semantics require verified portal
+  fields. Tenancy duration is explicitly reported as unconfirmed unless the
+  advertisement states a long-term term.
+- `reference_engine` excludes `PRICE_CHANGED`, unresolved identity,
+  incompatible measurements, conflicts and ambiguous records; transaction
+  references require a known recent date; cluster replacements update
+  comparable IDs, counts, source kind and penalties consistently.
+- Workbooks write formula-prefixed external text as text and audit CSVs are
+  sanitized for spreadsheet formula injection.
+
 ## v3.1.0 — 2026-12-16
 
 ### Added

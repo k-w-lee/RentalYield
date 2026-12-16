@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
+import hashlib
 import sqlite3
 from typing import Any, Mapping
 
@@ -318,6 +319,14 @@ def _audit_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "opportunity_eligible": row.get("opportunity_eligible"),
             "price_reference_eligible": row.get("price_reference_eligible"),
             "price_evidence_status": row.get("price_evidence_status"),
+            "price_reference_status": row.get("price_reference_status"),
+            "price_reference_reasons": row.get("price_reference_reasons"),
+            "reference_conflict": row.get("reference_conflict"),
+            "reference_conflict_reason": row.get("reference_conflict_reason"),
+            "detail_outcome": row.get("detail_outcome"),
+            "detail_fields_matched": row.get("detail_fields_matched"),
+            "detail_missing_fields": row.get("detail_missing_fields"),
+            "detail_mismatch_fields": row.get("detail_mismatch_fields"),
             "rent_estimate_eligible": row.get("rent_estimate_eligible"),
             "investment_data_eligible": row.get("investment_data_eligible"),
             "project_rank_eligible": row.get("project_rank_eligible"),
@@ -431,8 +440,10 @@ def _max_field(rows: list[dict[str, Any]], *keys: str) -> str:
 def _evidence_coverage(
     all_rows: list[dict[str, Any]], config: Mapping[str, Any], mode: str,
 ) -> str:
-    if mode == "rescore":
+    if str(mode).upper() in {"RESCORE", "RESCORE_ONLY"}:
         return "CALCULATION_ONLY"
+    if str(mode).upper() == "PILOT":
+        return "PILOT_ONLY"
     dq = config.get("data_quality", {})
     sale_watermark = _max_field(all_rows, "sale_scraped_at", "source_observed_at")
     rent_watermark = _max_field(
@@ -449,6 +460,89 @@ def _evidence_coverage(
     return "ADEQUATE"
 
 
+def _hash_values(values: list[str]) -> str:
+    cleaned = sorted({str(value) for value in values if str(value)})
+    if not cleaned:
+        return ""
+    return hashlib.sha256("\n".join(cleaned).encode("utf-8")).hexdigest()
+
+
+def observation_identity(rows: list[dict[str, Any]]) -> dict[str, str]:
+    """Identity of the *collected* sale and rent observations, not the run."""
+    sale_values: list[str] = []
+    rent_values: list[str] = []
+    payload_values: list[str] = []
+    for row in rows:
+        sale_time = (
+            row.get("sale_scraped_at") or row.get("source_observed_at") or ""
+        )
+        sale_id = row.get("listing_id")
+        sale_values.append(
+            "|".join(str(value or "") for value in (
+                sale_id, sale_time, row.get("source_payload_hash"),
+                row.get("canonical_unit_id"),
+            ))
+        )
+        if row.get("source_payload_hash"):
+            payload_values.append(str(row.get("source_payload_hash")))
+        rent_time = (
+            row.get("rent_observed_at") or row.get("rent_data_as_of")
+            or row.get("rent_scraped_at") or ""
+        )
+        matched = row.get("matched_rent_listing_ids") or ""
+        if isinstance(matched, (list, tuple)):
+            matched_ids = [str(item) for item in matched]
+        else:
+            matched_ids = [
+                part.strip() for part in str(matched).split(";") if part.strip()
+            ]
+        if matched_ids:
+            rent_values.append(
+                "|".join([str(rent_time)] + sorted(matched_ids))
+            )
+    sale_hash = _hash_values(sale_values)
+    rent_hash = _hash_values(rent_values)
+    combined = _hash_values([sale_hash, rent_hash])
+    return {
+        "sale_observation_ids_hash": sale_hash,
+        "rent_observation_ids_hash": rent_hash,
+        "observation_ids_hash": combined,
+        "source_data_hash": _hash_values(payload_values + rent_values),
+    }
+
+
+def collection_completeness(state_db: str) -> str:
+    """Summarise explicit coverage states rather than using one max timestamp."""
+    try:
+        conn = sqlite3.connect(state_db)
+        try:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scrape_state'"
+            ).fetchone()
+            if not exists:
+                return "UNKNOWN"
+            rows = conn.execute(
+                "SELECT coverage_status, COUNT(*) FROM scrape_state "
+                "WHERE listing_type = 'sale' GROUP BY coverage_status"
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return "UNKNOWN"
+    counts = {str(status or "").upper(): int(count or 0) for status, count in rows}
+    total = sum(counts.values())
+    if total == 0:
+        return "NO_SALE_COVERAGE"
+    complete = counts.get("COMPLETE", 0) + counts.get("CONFIRMED_ZERO_RESULT", 0)
+    if complete == total:
+        return "COMPLETE"
+    parts = [f"completed={complete}/{total}"]
+    for key in ("CAPPED", "FAILED", "PARTIAL", "IN_PROGRESS"):
+        if counts.get(key):
+            parts.append(f"{key.lower()}={counts[key]}")
+    return "PARTIAL:" + ",".join(parts)
+
+
 REFERENCE_AUDIT_FIELDS = [
     "listing_id", "project_name", "canonical_project_id", "canonical_unit_id",
     "state", "area_name", "bedrooms", "area_sqft", "price", "psf",
@@ -456,15 +550,19 @@ REFERENCE_AUDIT_FIELDS = [
     "comparable_count", "raw_comparable_count", "retained_comparable_count",
     "same_project_comparable_count", "external_comparable_count",
     "external_project_count", "transaction_comparable_count",
+    "supporting_external_count", "supporting_external_project_count",
     "comparable_price", "comparable_psf", "price_anomaly_pct",
     "indicative_anomaly_pct", "small_sample_review_triggered",
     "cluster_review", "reference_insufficient", "reference_status",
     "cluster_ratio", "cluster_independent_expected_psf",
     "cluster_segment_median_psf", "cross_bedroom_ratio",
     "cross_bedroom_diagnostic",
+    "reference_conflict", "reference_conflict_reason",
+    "asking_reference_basis", "asking_comparable_psf",
+    "transaction_comparable_psf",
     "comp_unit_ids", "comp_listing_ids", "reference_excluded_ids",
     "reference_exclusion_reasons", "sale_scraped_at",
-    "price_semantic_status", "evidence_level",
+    "price_semantic_status", "price_reference_status", "evidence_level",
 ]
 
 
@@ -486,6 +584,7 @@ RENTAL_AUDIT_FIELDS = [
     "rent_exclusion_reason", "matched_rent_listing_ids",
     "matched_rent_unit_ids", "matched_area_min", "matched_area_max",
     "matched_bedrooms", "rent_dispersion", "rent_dispersion_basis",
+    "rental_term_status", "rental_frequency", "rental_tenancy_evidence",
     "rent_observation_age", "rent_data_as_of",
     "layout_unknown_count", "furnishing_unknown_count",
     "property_type_unknown_count", "layout_assumption_disclosed",
@@ -605,11 +704,15 @@ def process_v3(
     verify_shortlist: bool = False, rescore_only: bool = False,
     run_id: str | None = None, snapshot_date: str | None = None,
     started_at: str | None = None, mode: str = "full",
+    collection_generation: str = "",
+    collection_scope: str = "",
 ) -> dict[str, Any]:
     """Run the deterministic-first v3.1 layer and persist an observation."""
     all_rows = scored + unscored
     snapshot_date = snapshot_date or history_mod.snapshot_date_today()
     run_id = run_id or history_mod.new_run_id()
+    if rescore_only and str(mode).upper() not in {"RESCORE", "RESCORE_ONLY"}:
+        mode = "RESCORE_ONLY"
     for row in scored:
         row["_is_scored"] = True
     for row in unscored:
@@ -645,20 +748,36 @@ def process_v3(
     detail_counts = {
         "checked": len(details), "active": 0, "inactive": 0, "fetch_failed": 0,
     }
+    detail_request_stats: dict[str, Any] = {}
     for detail in details.values():
         status = str(detail.get("status") or "fetch_failed")
         detail_counts[status] = detail_counts.get(status, 0) + 1
     corrections_applied = 0
     if do_details and scraper is not None:
-        candidates = verification.select_detail_candidates(
-            all_rows, config,
-            max_total=int(
+        detail_budget = min(
+            int(
                 config.get("shortlist", {}).get("max_verification_checks", 300)
             ),
+            int(
+                config.get("verification", {}).get("detail", {}).get(
+                    "max_total_checks", 300
+                )
+            ),
+        )
+        scraper_budget = getattr(scraper, "budget", None)
+        if scraper_budget is not None:
+            detail_budget = min(
+                detail_budget, int(getattr(scraper_budget, "remaining", 0))
+            )
+        candidates = verification.select_detail_candidates(
+            all_rows, config,
+            max_total=max(0, detail_budget),
         )
         log.info("Stage 2: inspecting %s promising/suspicious detail pages", len(candidates))
         fetched = verification.fetch_details(
             all_rows, candidates, scraper, config, history_db,
+            stats=detail_request_stats,
+            max_requests=max(0, detail_budget),
         )
         details.update(fetched)
         verification.apply_detail_results(all_rows, details)
@@ -830,14 +949,37 @@ def process_v3(
     rent_watermark = _max_field(
         all_rows, "rent_observed_at", "rent_data_as_of", "rent_scraped_at"
     )
+    mode_upper = str(mode).upper()
+    identity_hashes = observation_identity(all_rows)
+    completeness = collection_completeness(state_db)
+    latest_observation = history_mod.latest_observation_run(
+        history_db, qualifying_only=True,
+    )
+    previously_observed_sale_hash = str(
+        (latest_observation or {}).get("sale_observation_ids_hash") or ""
+    )
+    sale_evidence_changed = bool(
+        identity_hashes.get("sale_observation_ids_hash")
+        and identity_hashes.get("sale_observation_ids_hash")
+        != previously_observed_sale_hash
+    )
+    rent_evidence_present = bool(identity_hashes.get("rent_observation_ids_hash"))
     qualifying_history_observation = bool(
-        mode != "rescore"
+        mode_upper in {"FULL_REFRESH", "FULL"}
         and evidence_coverage not in {
             "STALE_SALE_SNAPSHOT", "STALE_RENT_SNAPSHOT",
-            "INSUFFICIENT_QUALIFIED_EVIDENCE",
+            "INSUFFICIENT_QUALIFIED_EVIDENCE", "CALCULATION_ONLY", "PILOT_ONLY",
         }
+        and completeness == "COMPLETE"
+        and sale_evidence_changed
+        and rent_evidence_present
         and any(row.get("project_rank_eligible") for row in all_rows)
     )
+    # A repeated full refresh that reuses the same collected sale evidence
+    # must not manufacture a new historical observation.
+    if mode_upper in {"PARTIAL_REFRESH", "RENT_ONLY", "REFERENCE_ONLY",
+                      "RESCORE_ONLY", "PILOT", "RESCORE"}:
+        qualifying_history_observation = False
     history_mod.save_run(
         history_db, run_id=run_id, snapshot_date=snapshot_date,
         rows=all_rows, project_rows=projects, mode=mode,
@@ -861,6 +1003,14 @@ def process_v3(
         configuration_hash=configuration_hash,
         qualifying_history_observation=qualifying_history_observation,
         run_kind="market_observation" if qualifying_history_observation else "calculation_run",
+        collection_generation=collection_generation or run_id,
+        collection_scope=collection_scope,
+        observation_ids_hash=identity_hashes["observation_ids_hash"],
+        sale_observation_ids_hash=identity_hashes["sale_observation_ids_hash"],
+        rent_observation_ids_hash=identity_hashes["rent_observation_ids_hash"],
+        source_data_hash=identity_hashes["source_data_hash"],
+        evidence_completeness=completeness,
+        is_new_observation=bool(qualifying_history_observation and sale_evidence_changed),
     )
     log.info("v3.1: observation run saved")
     project_history_rows = project_ranking.flatten_project_rows(
@@ -921,6 +1071,7 @@ def process_v3(
         "rental_match_audit_rows": rental_match_rows,
         "opportunity_watchlist_rows": opportunity_rows,
         "detail_counts": detail_counts,
+        "detail_request_stats": detail_request_stats,
         "accepted_price_corrections": corrections_applied,
         "run_id": run_id,
         "snapshot_date": snapshot_date,

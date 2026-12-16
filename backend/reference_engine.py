@@ -23,7 +23,7 @@ import statistics
 from collections import Counter
 import re
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
 
 import evidence
@@ -104,11 +104,18 @@ def _reference_candidate_ok(
         return False
     if _semantic(row) != ps.SUPPORTED:
         return False
+    # Explicit geographic identity is mandatory, not merely "not invalid".
+    if evidence._identity_status(row) != evidence.SUPPORTED:
+        return False
     if str(row.get("transaction_type") or "").upper() not in {"SUBSALE", "NEW_LAUNCH"}:
         return False
-    if str(row.get("project_identity_status") or "").upper() == "INVALID":
+    if str(row.get("currency") or "MYR").upper() != ps.DEFAULT_CURRENCY:
         return False
-    if str(row.get("project_identity_status") or "").upper() == "AMBIGUOUS":
+    if str(row.get("area_unit_status") or "").lower() not in {"sqft", "sqm_converted"}:
+        return False
+    if row.get("unit_price_conflict") or row.get("_unit_price_conflict"):
+        return False
+    if row.get("reference_conflict"):
         return False
     price = _num(row.get("price"))
     area = _num(row.get("area_sqft"))
@@ -116,7 +123,9 @@ def _reference_candidate_ok(
         return False
     if not _is_fresh(row, config, now):
         return False
-    if row.get("verification_freshness_status") in {evidence.INACTIVE, evidence.CHECK_FAILED}:
+    if str(row.get("verification_freshness_status") or "").upper() in {
+        evidence.INACTIVE, evidence.CHECK_FAILED, evidence.PRICE_CHANGED,
+    }:
         return False
     return True
 
@@ -387,17 +396,25 @@ def reference_for_subject(
             "small_sample_review_triggered": False,
         }
     )
-    # The hierarchy prefers a sufficient same-project sample.  External
-    # evidence is only needed when the same-project sample is insufficient or
-    # for the separate cluster-contamination diagnostic.
-    external_comps = (
-        [] if same_n >= min_same
-        else _external_pool(subject, external_index, config, now)
-    )
+    # The hierarchy prefers a sufficient same-project sample, but independent
+    # external evidence is always retained for diagnostics and for the
+    # stronger-corroboration requirement on material low-price anomalies.
+    external_comps = _external_pool(subject, external_index, config, now)
     external_projects = {
         str(item.get("canonical_project_id") or "") for item in external_comps
     }
     external_n = len(external_comps)
+    subject_psf_value = subject_psf
+    supporting_external = []
+    if subject_psf_value and subject_psf_value > 0:
+        for candidate in external_comps:
+            candidate_price = _num(candidate.get("price"))
+            candidate_area = _num(candidate.get("area_sqft"))
+            if not candidate_price or not candidate_area:
+                continue
+            candidate_psf = candidate_price / candidate_area
+            if abs(candidate_psf - subject_psf_value) / subject_psf_value <= 0.25:
+                supporting_external.append(candidate)
     external_ok = (
         external_n >= min_external and len(external_projects) >= min_external_projects
     )
@@ -410,6 +427,11 @@ def reference_for_subject(
         "same_project_comparable_count": same_n,
         "external_comparable_count": external_n,
         "external_project_count": len(external_projects),
+        "supporting_external_count": len(supporting_external),
+        "supporting_external_project_count": len({
+            str(item.get("canonical_project_id") or "")
+            for item in supporting_external
+        }),
         "comparable_psf": None,
         "comparable_price": None,
         "price_anomaly_pct": None,
@@ -422,6 +444,12 @@ def reference_for_subject(
         "reference_evidence_kind": "asking_price",
         "transaction_comparable_count": 0,
         "external_expected_psf": None,
+        "external_pool_unit_ids": sorted(
+            str(item.get("canonical_unit_id") or "") for item in external_comps
+        ),
+        "external_pool_listing_ids": sorted(
+            str(item.get("listing_id") or "") for item in external_comps
+        ),
         "subject_psf": round(subject_psf, 4) if subject_psf else None,
     }
     result.update(small)
@@ -558,6 +586,12 @@ def _cluster_diagnostics(
             "independent_expected_psf": None,
             "external_count": len(pool),
             "external_projects": len(projects),
+            "external_pool_unit_ids": sorted(
+                str(item.get("canonical_unit_id") or "") for item in pool
+            ),
+            "external_pool_listing_ids": sorted(
+                str(item.get("listing_id") or "") for item in pool
+            ),
             "ratio": None,
             "cluster_review": False,
             "reference_status": "REFERENCE_INSUFFICIENT",
@@ -671,16 +705,28 @@ def build_reference_evidence(
     reference_by_unit: dict[str, dict[str, Any]] = {}
     for subject in all_reps:
         unit_id = str(subject.get("canonical_unit_id") or subject.get("listing_id") or "")
+        ref = reference_for_subject(
+            subject, project_index, external_index, config, now,
+        )
+        asking_snapshot = {
+            "reference_basis": ref.get("reference_basis"),
+            "comparable_psf": ref.get("comparable_psf"),
+            "comparable_count": ref.get("comparable_count"),
+            "reference_insufficient": ref.get("reference_insufficient"),
+        }
         # Transaction hierarchy: same project/segment/size, recent.
         transaction_comps = []
         if transaction_reps:
             subject_beds = _num(subject.get("bedrooms"))
             subject_area = _num(subject.get("area_sqft"))
             max_age_days = float(market.get("transaction_max_age_days", 365))
+            recency_now = now or datetime.now(timezone.utc)
             for candidate in transaction_reps:
                 if candidate.get("canonical_project_id") != subject.get("canonical_project_id"):
                     continue
                 if _semantic(candidate) != ps.SUPPORTED or candidate.get("_hard_flags"):
+                    continue
+                if not _reference_candidate_ok(candidate, config, now):
                     continue
                 if candidate.get("canonical_unit_id") == subject.get("canonical_unit_id"):
                     continue
@@ -695,16 +741,35 @@ def build_reference_evidence(
                 if abs(area - subject_area) > max(1.0, subject_area * tol):
                     continue
                 observed = evidence.parse_time(candidate.get("sale_scraped_at"))
-                if observed and now:
-                    if (now - observed).days > max_age_days:
-                        continue
+                if not observed:
+                    # An unknown/missing transaction date cannot establish a
+                    # recent-transaction reference.
+                    continue
+                if (recency_now - observed).days > max_age_days:
+                    continue
                 transaction_comps.append(candidate)
         if len(transaction_comps) >= min_transactions:
-            ref = reference_for_subject(
-                subject, project_index, external_index, config, now,
-            )
             median_psf = _median_psf(transaction_comps)
             subject_area = _num(subject.get("area_sqft"))
+            asking_psf = _num(asking_snapshot.get("comparable_psf"))
+            if (
+                not asking_snapshot.get("reference_insufficient")
+                and asking_psf
+                and median_psf
+                and abs(asking_psf - median_psf)
+                > max(
+                    1.0,
+                    float(config.get("data_quality", {}).get("price_disagreement_pct", 1.0))
+                    / 100.0 * max(asking_psf, median_psf),
+                )
+            ):
+                # Report conflicting evidence separately; the stronger
+                # transaction reference remains the primary basis.
+                ref["reference_conflict"] = True
+                ref["reference_conflict_reason"] = "transaction_vs_asking_disagreement"
+                ref["asking_reference_basis"] = asking_snapshot.get("reference_basis")
+                ref["asking_comparable_psf"] = asking_psf
+                ref["transaction_comparable_psf"] = round(median_psf, 4)
             ref.update({
                 "reference_basis": "SAME_PROJECT_TRANSACTION",
                 "reference_confidence": "SAME_PROJECT_TRANSACTION",
@@ -735,10 +800,6 @@ def build_reference_evidence(
                     ref["price_band_penalty"] = _band_penalty(
                         round(anomaly, 2), config.get("credibility", {}).get("price_anomaly_bands", []),
                     )
-        else:
-            ref = reference_for_subject(
-                subject, project_index, external_index, config, now,
-            )
         # Attach cluster diagnostics for this unit's segment.
         seg = segments.segment_key(subject, config)
         cluster = cluster_info.get(seg)
@@ -758,22 +819,51 @@ def build_reference_evidence(
                 ref["material_review_reasons"] = list(dict.fromkeys(reasons))
                 # Where an independent reference exists, use it for the
                 # anomaly calculation so the contaminated cluster cannot
-                # validate itself.
-                if cluster.get("independent_expected_psf"):
+                # validate itself.  A stronger transaction reference is never
+                # replaced by a weaker asking-price cluster benchmark.
+                if (
+                    cluster.get("independent_expected_psf")
+                    and str(ref.get("reference_basis") or "")
+                    != "SAME_PROJECT_TRANSACTION"
+                ):
                     expected_psf = float(cluster["independent_expected_psf"])
                     subject_psf = _num(subject.get("psf")) or (
                         _num(subject.get("price")) / _num(subject.get("area_sqft"))
                         if _num(subject.get("price")) and _num(subject.get("area_sqft")) else None
                     )
                     area = _num(subject.get("area_sqft"))
+                    pool_ids = [
+                        str(item) for item in cluster.get("external_pool_unit_ids") or []
+                    ]
+                    pool_listing_ids = [
+                        str(item) for item in cluster.get("external_pool_listing_ids") or []
+                    ]
                     ref["reference_basis"] = "NEARBY_PROJECT_ASKING"
-                    ref["reference_confidence"] = "NEARBY_PROJECT_ASKING"
+                    ref["reference_confidence"] = "CLUSTER_INDEPENDENT_ASKING"
+                    ref["reference_evidence_kind"] = "asking_price"
+                    ref["external_expected_psf"] = round(expected_psf, 4)
+                    ref["comparable_count"] = int(cluster.get("external_count") or 0)
+                    ref["retained_comparable_count"] = int(
+                        cluster.get("external_count") or 0
+                    )
+                    ref["external_comparable_count"] = int(
+                        cluster.get("external_count") or 0
+                    )
+                    ref["external_project_count"] = int(
+                        cluster.get("external_projects") or 0
+                    )
+                    ref["comp_unit_ids"] = sorted(pool_ids)
+                    ref["comp_listing_ids"] = sorted(pool_listing_ids)
                     ref["comparable_psf"] = round(expected_psf, 4)
                     if area:
                         ref["comparable_price"] = round(expected_psf * float(area), 2)
                     if subject_psf:
                         anomaly = (expected_psf - subject_psf) / expected_psf * 100
                         ref["price_anomaly_pct"] = round(anomaly, 2)
+                        ref["price_band_penalty"] = _band_penalty(
+                            round(anomaly, 2),
+                            config.get("credibility", {}).get("price_anomaly_bands", []),
+                        )
                         ref["reference_insufficient"] = False
         if str(subject.get("canonical_unit_id") or "") in conflict_units:
             reasons = list(ref.get("material_review_reasons") or [])
@@ -794,6 +884,16 @@ def build_reference_evidence(
         row["retained_comparable_count"] = ref.get("retained_comparable_count", 0)
         row["same_project_comparable_count"] = ref.get("same_project_comparable_count", 0)
         row["external_comparable_count"] = ref.get("external_comparable_count", 0)
+        row["external_project_count"] = ref.get("external_project_count", 0)
+        row["supporting_external_count"] = ref.get("supporting_external_count", 0)
+        row["supporting_external_project_count"] = ref.get(
+            "supporting_external_project_count", 0
+        )
+        row["reference_conflict"] = bool(ref.get("reference_conflict"))
+        row["reference_conflict_reason"] = ref.get("reference_conflict_reason")
+        row["asking_reference_basis"] = ref.get("asking_reference_basis")
+        row["asking_comparable_psf"] = ref.get("asking_comparable_psf")
+        row["transaction_comparable_psf"] = ref.get("transaction_comparable_psf")
         row["comparable_psf"] = ref.get("comparable_psf")
         row["comparable_price"] = ref.get("comparable_price")
         row["price_anomaly_pct"] = ref.get("price_anomaly_pct")

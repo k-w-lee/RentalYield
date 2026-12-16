@@ -26,7 +26,7 @@ import math
 import re
 from typing import Any, Mapping
 
-PARSER_VERSION = "3.1.0"
+PARSER_VERSION = "3.1.1"
 
 WHOLE_UNIT_ASK = "WHOLE_UNIT_ASK"
 STARTING_FROM = "STARTING_FROM"
@@ -61,13 +61,28 @@ DEFAULT_CURRENCY = "MYR"
 DEFAULT_DISAGREEMENT_PCT = 1.0
 DEFAULT_DISAGREEMENT_MIN_RM = 1000.0
 
+# A suffix is a unit only when it is not the start of an ordinary word
+# ("/month" must never be read as "m").  A prefix must not be embedded in a
+# word either.
 _NUMBER = re.compile(
-    r"(?i)(?P<prefix>rm|usd|sgd|\$)?\s*"
+    r"(?i)(?<![A-Za-z])(?:(?P<prefix>us\$|s\$|\$|rm|myr|usd|sgd|aud|gbp)\s*)?"
     r"(?P<number>-?\d[\d,]*(?:\.\d+)?)\s*"
-    r"(?P<suffix>k|m|thousand|million|juta|juta)?"
+    r"(?P<suffix>k|m|thousand|million|juta)?(?![A-Za-z])"
 )
-_HAS_CURRENCY = re.compile(r"(?i)\brm\b|rm\s*\d|\$|usd|sgd")
-_HAS_SUFFIX = re.compile(r"(?i)\d\s*(?:k|m|thousand|million|juta)\b")
+_HAS_CURRENCY = re.compile(
+    r"(?i)(?:^|[^a-z])(?:rm|myr|usd|sgd|aud|gbp|us\$|s\$|\$)"
+)
+_HAS_SUFFIX = re.compile(
+    r"(?i)\d\s*(?:k|m|thousand|million|juta)(?![A-Za-z])"
+)
+_CURRENCY_TOKENS = re.compile(
+    r"(?i)(?<![A-Za-z])(us\$|s\$|\$|rm|myr|usd|sgd|aud|gbp)(?![A-Za-z])"
+)
+_CURRENCY_MAP = {
+    "rm": "MYR", "myr": "MYR", "usd": "USD", "us$": "USD",
+    "sgd": "SGD", "s$": "SGD", "aud": "AUD", "gbp": "GBP",
+    "$": "UNSPECIFIED_DOLLAR",
+}
 
 _CLAUSE_SPLIT = re.compile(
     r"[.;!?\n]+|(?<!\d),(?!\d)|\s+-\s+|\b(?:but|however|except|although)\b",
@@ -109,6 +124,24 @@ _FREQUENCY_MONTHLY = re.compile(
     r"(?i)(?:/\s*mo(?:nth)?\b|per\s+month\b|monthly\b|/month\b|sebulan|每月|月租)"
 )
 _FREQUENCY_ONETIME = re.compile(r"(?i)(?:asking\s+price|sale\s+price|whole\s+unit|buyout|one[\s-]*off)")
+_FREQUENCY_DAILY = re.compile(
+    r"(?i)(?:/\s*(?:day|night)\b|per\s+(?:day|night)\b|daily\b|nightly\b|"
+    r"per\s+malam|semalam|每天|日租)"
+)
+_FREQUENCY_WEEKLY = re.compile(
+    r"(?i)(?:/\s*week\b|per\s+week\b|weekly\b|seminggu|每周|周租)"
+)
+_RENTAL_LONG_TERM = re.compile(
+    r"(?i)(?:min(?:imum)?\s*(?:lease\s*|tenancy\s*|rental\s*)?(?:term\s*)?(?:of\s*)?"
+    r"(?:1|2|3|6|12)\s*(?:year|years|yr|yrs)|\b(?:minimum|min)\s*12\s*months?\b|"
+    r"\b(?:12|6|24)\s*months?\s*(?:lease|tenancy|minimum|min)\b|"
+    r"\blong[\s-]*term\b|\btenancy\b|\b1\s*year\s*(?:lease|term|contract)\b)"
+)
+_RENTAL_SHORT_TERM = re.compile(
+    r"(?i)(?:\bshort[\s-]*term\b|\bairbnb\b|\bhomestay\b|\btransient\b|"
+    r"\bnightly\b|\bper\s+night\b|\bdaily\s+rental\b|\bweekly\s+rental\b|"
+    r"短租|日租|周租|民宿)"
+)
 
 
 def _to_float(value: Any) -> float | None:
@@ -150,7 +183,8 @@ def parse_numeric_amount(value: Any) -> tuple[float | None, str]:
         return None, "ambiguous_numeric_text" if matches else "no_numeric"
     match = matches[0]
     raw = match.group("number")
-    if raw.count(",") > 1 and not re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?", raw):
+    if "," in raw and not re.fullmatch(r"-?\d{1,3}(?:,\d{3})+(?:\.\d+)?", raw):
+        # "35,00" / "1,20,000" are malformed, not silently regrouped.
         return None, "malformed_numeric"
     number_text = raw.replace(",", "")
     try:
@@ -177,6 +211,37 @@ def parse_numeric_amount(value: Any) -> tuple[float | None, str]:
     if number <= 0 or not math.isfinite(number):
         return None, "non_positive" if number <= 0 else "non_finite"
     return number, "parsed"
+
+
+def currency_tokens(text: str) -> list[str]:
+    found: list[str] = []
+    for match in _CURRENCY_TOKENS.finditer(str(text or "")):
+        value = _CURRENCY_MAP.get(match.group(1).lower(), "")
+        if value and value not in found:
+            found.append(value)
+    return found
+
+
+def _currency_from_texts(texts: list[str]) -> tuple[str, str]:
+    """Return (currency, basis) from explicit currency markers only."""
+    found: list[str] = []
+    for text in texts:
+        for token in currency_tokens(text):
+            if token not in found:
+                found.append(token)
+    if not found:
+        # PropertyGuru Malaysia structured prices are MYR when the source
+        # carries no currency marker.  This is a validated portal default, not
+        # a foreign-currency conversion.
+        return DEFAULT_CURRENCY, "propertyguru_malaysia_default"
+    if len(found) == 1:
+        value = found[0]
+        if value == "UNSPECIFIED_DOLLAR":
+            return "OTHER", "ambiguous_dollar_marker"
+        return value, "explicit_currency_marker"
+    if all(token in {"MYR"} for token in found):
+        return "MYR", "explicit_currency_marker"
+    return "OTHER", "conflicting_currency_markers:" + ",".join(sorted(found))
 
 
 def _display_number(value: Any) -> float | None:
@@ -225,11 +290,25 @@ def _clause_with_amount(text: str, amount: float | None) -> str:
 def _frequency_from_text(text: str) -> str | None:
     if not text:
         return None
+    if _FREQUENCY_DAILY.search(text):
+        return "daily"
+    if _FREQUENCY_WEEKLY.search(text):
+        return "weekly"
     if _FREQUENCY_MONTHLY.search(text):
         return "monthly"
     if _FREQUENCY_ONETIME.search(text):
         return "one_time"
     return None
+
+
+def _rental_term_from_text(text: str) -> str:
+    if not text:
+        return ""
+    if _RENTAL_SHORT_TERM.search(text):
+        return "short_term"
+    if _RENTAL_LONG_TERM.search(text):
+        return "long_term"
+    return ""
 
 
 def _semantic_from_text(clause: str, amount: float | None) -> str | None:
@@ -292,10 +371,30 @@ def parse_price_details(
     listing_data = entry.get("listingData", {}) or {}
     price = listing_data.get("price")
     price_dict = price if isinstance(price, Mapping) else {}
+    source_type_code = str(
+        listing_data.get("typeCode")
+        or (listing_data.get("property", {}) or {}).get("typeCode")
+        or listing_data.get("listingType")
+        or ""
+    ).upper()
+    verified_rent_schema = bool(
+        listing_purpose == "rent" and source_type_code in {"RENT", "RENTAL"}
+    )
     texts = _entry_texts(entry)
     dq = (config or {}).get("data_quality", {})
-    disagreement_pct = float(dq.get("price_disagreement_pct", DEFAULT_DISAGREEMENT_PCT))
-    disagreement_min = float(dq.get("price_disagreement_min_rm", DEFAULT_DISAGREEMENT_MIN_RM))
+    if listing_purpose == "rent":
+        disagreement_pct = float(
+            dq.get("rent_price_disagreement_pct", dq.get("price_disagreement_pct", 5.0))
+        )
+        disagreement_min = float(
+            dq.get(
+                "rent_price_disagreement_min_rm",
+                dq.get("price_disagreement_min_rm", 200.0),
+            )
+        )
+    else:
+        disagreement_pct = float(dq.get("price_disagreement_pct", DEFAULT_DISAGREEMENT_PCT))
+        disagreement_min = float(dq.get("price_disagreement_min_rm", DEFAULT_DISAGREEMENT_MIN_RM))
 
     primary_raw = price_dict.get("value", price if not isinstance(price, Mapping) else None)
     display_raw = (
@@ -315,20 +414,29 @@ def parse_price_details(
 
     works = list(texts.values())
     combined = " ".join(works)
-    has_foreign_currency = bool(re.search(r"(?i)\b(?:usd|sgd|us\$|s\$|aud|gbp)\b|\$", combined))
-    currency = "OTHER" if has_foreign_currency else DEFAULT_CURRENCY
+    currency, currency_basis = _currency_from_texts([
+        raw_primary, raw_display, raw_fallback,
+        texts["title"], texts["price_pretty"], texts["price_type"],
+        texts["ga_price"], texts["address"],
+    ])
     expected_frequency = "monthly" if listing_purpose == "rent" else "one_time"
     explicit_frequency = _frequency_from_text(
         " ".join((
             texts["price_pretty"], texts["price_type"], texts["ga_price"],
-            texts["title"],
+            texts["title"], raw_display,
         ))
     )
+    frequency_explicit = explicit_frequency is not None
     payment_frequency = explicit_frequency or expected_frequency
-    if listing_purpose == "sale" and explicit_frequency == "monthly":
-        payment_frequency = "monthly"
-    if listing_purpose == "rent" and explicit_frequency == "one_time":
-        payment_frequency = "one_time"
+    rental_term_text = " ".join((
+        texts["title"], texts["price_pretty"], texts["price_type"],
+        raw_display, texts["ga_price"],
+    ))
+    rental_term = _rental_term_from_text(rental_term_text) if listing_purpose == "rent" else ""
+    if listing_purpose == "rent" and not rental_term:
+        rental_term_status = "standard_monthly_unconfirmed"
+    else:
+        rental_term_status = rental_term or "not_applicable"
 
     selected_amount = primary_number if primary_number is not None else (
         display_number if display_number is not None else fallback_number
@@ -432,12 +540,38 @@ def parse_price_details(
         reasons.append("price_semantics_unknown")
 
     # Payment frequency validation.
-    if listing_purpose == "sale" and payment_frequency == "monthly" and semantic == WHOLE_UNIT_ASK:
+    if (
+        listing_purpose == "sale"
+        and payment_frequency in {"monthly", "daily", "weekly"}
+        and status != INVALID
+    ):
         status = UNRESOLVED
-        reasons.append("sale_price_marked_monthly")
-    if listing_purpose == "rent" and payment_frequency != "monthly":
+        reasons.append("sale_price_marked_recurring")
+    if listing_purpose == "rent":
+        if payment_frequency != "monthly":
+            status = UNRESOLVED
+            reasons.append("rent_price_not_monthly")
+        elif not frequency_explicit:
+            if verified_rent_schema:
+                # PropertyGuru's RENT result schema with a structured monthly
+                # price is the verified source-schema basis for monthly rent.
+                # The tenancy duration is still not established by this field.
+                reasons.append("rent_frequency_from_verified_rent_schema")
+            else:
+                status = UNRESOLVED
+                reasons.append("rent_price_frequency_not_explicit")
+        if rental_term == "short_term":
+            status = UNRESOLVED
+            reasons.append("rent_short_term_semantics")
+        if semantic in {DEPOSIT, BOOKING_FEE, STARTING_FROM, MONTHLY_INSTALMENT}:
+            status = UNRESOLVED
+            reasons.append("rent_price_not_monthly_rent")
+        if currency != DEFAULT_CURRENCY:
+            status = UNRESOLVED
+            reasons.append("currency_not_validated")
+    if listing_purpose == "sale" and currency != DEFAULT_CURRENCY:
         status = UNRESOLVED
-        reasons.append("rent_price_not_monthly")
+        reasons.append("currency_not_validated")
 
     qualifier = {
         WHOLE_UNIT_ASK: "asking",
@@ -458,7 +592,11 @@ def parse_price_details(
         "raw_price_display": raw_display,
         "price_field_path": field_path,
         "currency": currency,
+        "currency_basis": currency_basis,
         "payment_frequency": payment_frequency,
+        "payment_frequency_explicit": frequency_explicit,
+        "rental_term_status": rental_term_status,
+        "rental_term": rental_term,
         "price_qualifier": qualifier,
         "price_semantic_type": semantic,
         "price_semantic_status": status,

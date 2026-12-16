@@ -20,7 +20,13 @@ from zoneinfo import ZoneInfo
 
 import identity
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+QUALIFYING_OBSERVATION_MODES = {
+    "full", "FULL_REFRESH", "PARTIAL_REFRESH", "partial",
+}
+NON_OBSERVATION_MODES = {
+    "rescore", "RESCORE_ONLY", "RENT_ONLY", "REFERENCE_ONLY", "PILOT",
+}
 KUALA_LUMPUR = ZoneInfo("Asia/Kuala_Lumpur")
 
 
@@ -80,7 +86,15 @@ def create_history_schema(db_path: str) -> None:
                 data_quality_version TEXT,
                 financial_model_version TEXT,
                 configuration_hash TEXT,
-                qualifying_history_observation INTEGER NOT NULL DEFAULT 0
+                qualifying_history_observation INTEGER NOT NULL DEFAULT 0,
+                collection_generation TEXT,
+                collection_scope TEXT,
+                observation_ids_hash TEXT,
+                sale_observation_ids_hash TEXT,
+                rent_observation_ids_hash TEXT,
+                source_data_hash TEXT,
+                evidence_completeness TEXT,
+                is_new_observation INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS listing_snapshots (
@@ -263,6 +277,14 @@ def create_history_schema(db_path: str) -> None:
                 "financial_model_version": "TEXT",
                 "configuration_hash": "TEXT",
                 "qualifying_history_observation": "INTEGER NOT NULL DEFAULT 0",
+                "collection_generation": "TEXT",
+                "collection_scope": "TEXT",
+                "observation_ids_hash": "TEXT",
+                "sale_observation_ids_hash": "TEXT",
+                "rent_observation_ids_hash": "TEXT",
+                "source_data_hash": "TEXT",
+                "evidence_completeness": "TEXT",
+                "is_new_observation": "INTEGER NOT NULL DEFAULT 0",
             },
             "listing_snapshots": {
                 "price_semantic_type": "TEXT",
@@ -455,6 +477,14 @@ def save_run(
     configuration_hash: str | None = None,
     qualifying_history_observation: bool | None = None,
     run_kind: str | None = None,
+    collection_generation: str | None = None,
+    collection_scope: str | None = None,
+    observation_ids_hash: str | None = None,
+    sale_observation_ids_hash: str | None = None,
+    rent_observation_ids_hash: str | None = None,
+    source_data_hash: str | None = None,
+    evidence_completeness: str | None = None,
+    is_new_observation: bool | None = None,
 ) -> None:
     """Append one completed observation run without deleting old snapshots."""
     create_history_schema(db_path)
@@ -462,11 +492,23 @@ def save_run(
     now = utc_now()
     if qualifying_history_observation is None:
         qualifying_history_observation = bool(
-            completed and mode != "rescore"
+            completed and str(mode) in QUALIFYING_OBSERVATION_MODES
         )
+    if str(mode) in NON_OBSERVATION_MODES:
+        qualifying_history_observation = False
     qualifying_flag = int(bool(qualifying_history_observation))
     if run_kind is None:
-        run_kind = "market_observation" if qualifying_history_observation else "calculation_run"
+        if str(mode) == "PILOT":
+            run_kind = "pilot"
+        else:
+            run_kind = (
+                "market_observation" if qualifying_history_observation
+                else "calculation_run"
+            )
+    new_observation_flag = int(
+        bool(qualifying_history_observation if is_new_observation is None
+             else (is_new_observation and qualifying_history_observation))
+    )
     source_snapshot_id = source_snapshot_id or run_id
     observation_period = observation_period or snapshot_month
     conn = sqlite3.connect(db_path)
@@ -478,14 +520,21 @@ def save_run(
                     completed, mode, notes, run_kind, source_snapshot_id,
                     observation_period, sale_source_watermark, rent_source_watermark,
                     evidence_coverage, data_quality_version, financial_model_version,
-                    configuration_hash, qualifying_history_observation)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    configuration_hash, qualifying_history_observation,
+                    collection_generation, collection_scope, observation_ids_hash,
+                    sale_observation_ids_hash, rent_observation_ids_hash,
+                    source_data_hash, evidence_completeness, is_new_observation)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                           ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (run_id, snapshot_date, snapshot_month, started_at or now,
                  now if completed else None, int(completed), mode, notes,
                  run_kind, source_snapshot_id, observation_period,
                  sale_source_watermark, rent_source_watermark, evidence_coverage,
                  data_quality_version, financial_model_version,
-                 configuration_hash, qualifying_flag),
+                 configuration_hash, qualifying_flag, collection_generation,
+                 collection_scope, observation_ids_hash, sale_observation_ids_hash,
+                 rent_observation_ids_hash, source_data_hash, evidence_completeness,
+                 new_observation_flag),
             )
             for row in rows:
                 project_id = row.get("canonical_project_id") or identity.canonical_project_id(
@@ -645,6 +694,27 @@ def latest_completed_runs_by_month(
 def latest_completed_run(db_path: str) -> dict[str, Any] | None:
     runs = latest_completed_runs_by_month(db_path)
     return runs[-1] if runs else None
+
+
+def latest_observation_run(
+    db_path: str, *, qualifying_only: bool = True,
+) -> dict[str, Any] | None:
+    """Return the most recent completed run with observation identity fields."""
+    create_history_schema(db_path)
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        clause = (
+            " AND qualifying_history_observation = 1" if qualifying_only else ""
+        )
+        row = conn.execute(
+            f"""SELECT * FROM runs
+                WHERE completed = 1{clause}
+                ORDER BY completed_at DESC, run_id DESC LIMIT 1"""
+        ).fetchone()
+    finally:
+        conn.close()
+    return dict(row) if row else None
 
 
 def project_history(

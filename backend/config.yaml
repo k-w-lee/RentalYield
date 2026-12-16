@@ -9,6 +9,11 @@ scraper:
   request_delay_seconds: 2       # polite delay between sale search pages
   max_retries: 3
   max_keyword_pages: 5           # cap for areas without a PG district code
+  # Optional per-area acquisition depth cap; 0 = full coverage.  A bounded
+  # run can override this with --max-sale-pages-per-area.
+  max_sale_pages_per_area: 0
+  # Optional cap on projects refreshed in one run; 0 = all.
+  max_rent_projects: 0
   max_rent_pages: 1              # direct project search; top 20 relevance results
   rent_request_delay_seconds: 0.5
   # Consumed by scraper.scrape_rent_for_projects(): projects with enough sale
@@ -186,17 +191,20 @@ project_ranking:
   # Consumed by project_ranking.py.  A project's strongest qualifying segment
   # is reported as the project row; the full segment table is retained.
   segments:
+    # Half-open continuous bands [lower, upper).  Adjacent bands must share
+    # an exact boundary (no gaps, no overlaps).  The final band uses None as
+    # its open upper bound.
     size_bands:
-      - [0, 499]
-      - [500, 749]
-      - [750, 999]
-      - [1000, 1299]
-      - [1300, 1599]
-      - [1600, 1999]
-      - [2000, 2499]
-      - [2500, 2999]
-      - [3000, 3999]
-      - [4000, 999999]
+      - [0, 500]
+      - [500, 750]
+      - [750, 1000]
+      - [1000, 1300]
+      - [1300, 1600]
+      - [1600, 2000]
+      - [2000, 2500]
+      - [2500, 3000]
+      - [3000, 4000]
+      - [4000, null]
   max_units_per_agent: 5
   require_live_active: true
   require_positive_median_net_worth: true
@@ -256,6 +264,24 @@ history:
   data_quality_version: "3.1"
   financial_model_version: "3.1"
 
+# Isolated pilot/experiment mode (scraper.py --pilot).  Pilot databases,
+# outputs and history are separate from production and are never eligible as
+# qualifying historical observations.  The request budget is a hard cap over
+# sale, reference, rent and detail requests; paid AI calls are disabled.
+pilot:
+  max_areas: 3
+  max_rent_projects: 20
+  request_budget: 120
+  detail_budget: 40
+  allow_ai: false
+  # Representative KL/Selangor pilot areas: ordinary high-rise (Sunway),
+  # high-end city centre / TRX-relevant (KL City Centre) and mid-market
+  # service-residence stock (Petaling Jaya).
+  areas:
+    - "Selangor::Sunway"
+    - "Kuala_Lumpur::KL City Centre"
+    - "Selangor::Petaling Jaya"
+
 rent:
   achieved_haircut_percent: 5.0      # asking rent -> conservative achieved rent
 
@@ -281,11 +307,24 @@ market_reference:
   min_transaction_comps: 3
   min_external_comps: 10
   min_external_projects: 3
+  max_pages_per_area: 5
   transaction_max_age_days: 365
   small_sample_review_discount_pct: 35
   low_cluster_reference_ratio: 0.60
   high_cluster_reference_ratio: 1.75
   cross_segment_review_ratio: 0.50
+  # An ordinary asking-price sample may support a price at the configured
+  # minimum.  Material low-price anomalies and suspicious clusters require
+  # independent observations near the subject price (or transaction
+  # references) plus identity-confirming detail evidence.  A high external
+  # benchmark alone proves only that the price is anomalous, not that it is
+  # real.  Insufficient corroboration keeps the row in the opportunity
+  # watchlist and is never a fraud verdict.
+  material_low_price_discount_pct: 25
+  # Material low-price anomalies also require independent observations near
+  # the subject price (or transaction evidence), not merely a high benchmark.
+  material_anomaly_min_supporting_comps: 3
+  material_anomaly_min_supporting_projects: 2
 
 # Explicit evidence freshness and parser disagreement thresholds.
 data_quality:
@@ -295,6 +334,10 @@ data_quality:
   max_sale_rent_date_gap_days: 30   # evidence.py
   price_disagreement_pct: 1         # price_semantics.py
   price_disagreement_min_rm: 1000   # price_semantics.py
+  # Rental monthly prices use a rental-appropriate discrepancy tolerance
+  # (RM100 / 5%), not the RM1,000 acquisition tolerance.
+  rent_price_disagreement_pct: 5
+  rent_price_disagreement_min_rm: 200
 
 # Subject-aware compatible rental matching (rent_proxy.py).
 # Every key below is consumed by RentLookup.lookup_compatible(); the

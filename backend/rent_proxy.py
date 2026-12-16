@@ -49,7 +49,7 @@ import segments
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 MIN_MONTHLY_RENT = 300.0
 MAX_MONTHLY_RENT = 50_000.0
 MIN_AREA_SQFT = 100.0
@@ -140,6 +140,7 @@ def _create_schema(conn: sqlite3.Connection) -> None:
             layout_type TEXT,
             whole_unit_status TEXT NOT NULL DEFAULT 'unknown',
             rental_frequency TEXT NOT NULL DEFAULT 'unknown',
+            rental_term_status TEXT NOT NULL DEFAULT 'unknown',
             furnishing_status TEXT,
             agent_identifier TEXT,
             address TEXT,
@@ -195,6 +196,7 @@ def _create_schema(conn: sqlite3.Connection) -> None:
             scraped_at TEXT NOT NULL,
             whole_unit_status TEXT,
             rental_frequency TEXT,
+            rental_term_status TEXT,
             canonical_rent_unit_id TEXT,
             property_type TEXT,
             layout_type TEXT,
@@ -397,10 +399,35 @@ def create_rent_cache_schema(db_path: str) -> None:
                     "'legacy_v3_migration' WHERE source_evidence IS NULL"
                 )
             _create_schema(conn)
+        elif version == 4 and tables:
+            backup = _backup_db(db_path, "v4")
+            log.warning(
+                "Migrating rent cache schema v4 to v%s (backup: %s); "
+                "adding rental_term_status audit column.",
+                SCHEMA_VERSION, backup,
+            )
+            _create_schema(conn)
         elif version < SCHEMA_VERSION:
             _create_schema(conn)
         else:
             _create_schema(conn)
+        # Additive audit columns for existing v4 caches.  Existing rows keep
+        # their unknown legacy semantics rather than being auto-qualified.
+        observation_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(rent_observations)")
+        }
+        if "rental_term_status" not in observation_columns:
+            conn.execute(
+                "ALTER TABLE rent_observations ADD COLUMN "
+                "rental_term_status TEXT NOT NULL DEFAULT 'unknown'"
+            )
+        listing_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(rent_project_listings)")
+        }
+        if "rental_term_status" not in listing_columns:
+            conn.execute(
+                "ALTER TABLE rent_project_listings ADD COLUMN rental_term_status TEXT"
+            )
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
     finally:
@@ -436,16 +463,40 @@ def build_rent_url(project_name: str, page: int = 1, config: Mapping[str, Any] |
     return pgb.build_search_url("rent", page, freetext=project_name, config=config)
 
 
-def _whole_unit_status(title: str, address: str = "") -> str:
+def _whole_unit_status(
+    title: str, address: str = "", *, property_type: str = "",
+    bedrooms: int | None = None, area_sqft: float | None = None,
+) -> str:
+    """Positive whole-unit evidence, never merely absence of room keywords.
+
+    Required structured evidence: a supported residential property type, an
+    integral bedroom count and a validated floor area.  Room/partial language
+    overrides that evidence.
+    """
     text = f"{title} {address}"
     if _ROOM_TERMS.search(text):
         return "room_or_partial"
-    return "whole"
+    allowed = {
+        "apartment", "condominium", "condo", "flat", "service residence",
+        "serviced residence", "serviced apartment",
+    }
+    if (
+        str(property_type or "").strip().lower() in allowed
+        and bedrooms is not None
+        and isinstance(bedrooms, int)
+        and bedrooms >= 0
+        and area_sqft is not None
+        and area_sqft > 0
+    ):
+        return "whole"
+    return "unknown"
 
 
 def _rental_frequency(price_details: Mapping[str, Any], title: str, price_display: str) -> str:
     text = f"{title} {price_display}"
     if _SHORT_TERM_TERMS.search(text):
+        return "short_term"
+    if str(price_details.get("rental_term_status") or "").lower() == "short_term":
         return "short_term"
     # A monthly frequency must be explicit on the advertisement; the search
     # endpoint's default is not sufficient evidence for a qualified
@@ -455,6 +506,10 @@ def _rental_frequency(price_details: Mapping[str, Any], title: str, price_displa
     frequency = str(price_details.get("payment_frequency") or "").lower()
     if frequency in {"daily", "weekly", "nightly"}:
         return "short_term"
+    if frequency == "monthly" and bool(
+        price_details.get("payment_frequency_explicit")
+    ):
+        return "monthly"
     return "unknown"
 
 
@@ -612,7 +667,13 @@ def parse_listing_card(
             listing_data.get("propertyName"),
             listing_data.get("description"),
         ))
-        whole_status = _whole_unit_status(title_and_desc, address)
+        rental_term_status = str(
+            price_details.get("rental_term_status") or "unknown"
+        )
+        whole_status = _whole_unit_status(
+            title_and_desc, address, property_type=property_type,
+            bedrooms=bedrooms, area_sqft=area_sqft,
+        )
         frequency = _rental_frequency(
             price_details, title_and_desc,
             str(price_details.get("raw_price_display") or ""),
@@ -649,6 +710,7 @@ def parse_listing_card(
             "layout_type": layout,
             "whole_unit_status": whole_status,
             "rental_frequency": frequency,
+            "rental_term_status": rental_term_status,
             "furnishing_status": _furnishing_status(title_and_desc),
             "agent_identifier": agent_identifier,
             "address": address,
@@ -667,6 +729,10 @@ def parse_listing_card(
                 "price_display": price_details.get("raw_price_display"),
                 "price_semantic_type": price_details.get("price_semantic_type"),
                 "price_semantic_status": price_details.get("price_semantic_status"),
+                "rental_term_status": rental_term_status,
+                "payment_frequency_explicit": price_details.get(
+                    "payment_frequency_explicit"
+                ),
                 "source_payload_hash": price_details.get("source_payload_hash"),
                 "observed_at": observed_at or utc_now(),
             }, ensure_ascii=False, separators=(",", ":")),
@@ -800,7 +866,9 @@ def scrape_rent_by_project(
             )
             if not parsed or parsed["id"] in seen_ids:
                 continue
-            if not pgb.project_matches(parsed.get("project_title", ""), project_name):
+            if not _rental_title_matches_project(
+                parsed.get("project_title", ""), project_name,
+            ):
                 continue
             if state and parsed.get("region") and not pgb.state_matches(
                 parsed.get("region"), state,
@@ -814,7 +882,9 @@ def scrape_rent_by_project(
                 # matches the expected project name conservatively.
                 if (
                     implicit != canonical_project_id
-                    and not pgb.project_matches(parsed.get("project_title", ""), project_name)
+                    and not _rental_title_matches_project(
+                        parsed.get("project_title", ""), project_name,
+                    )
                 ):
                     continue
             seen_ids.add(parsed["id"])
@@ -871,6 +941,19 @@ def _resolve_project_id(
     finally:
         conn.close()
     return str(rows[0][0]) if len(rows) == 1 else None
+
+
+_UNIT_ADDRESS_SUFFIX = re.compile(
+    r"(?i)\b(?:unit|apt\.?|apartment|no\.?)\s+[a-z0-9][a-z0-9\-/]*"
+)
+
+
+def _rental_title_matches_project(title: str, project_name: str) -> bool:
+    """Match a rent title to its project, ignoring an explicit unit address."""
+    if pgb.project_matches(title, project_name):
+        return True
+    stripped = _UNIT_ADDRESS_SUFFIX.sub(" ", str(title or ""))
+    return pgb.project_matches(stripped, project_name)
 
 
 def replace_project_rents(
@@ -937,7 +1020,8 @@ def replace_project_rents(
                        (listing_id, project_title, rent, bedrooms, bedrooms_raw,
                         bathrooms, area_sqft, area_source_value, area_source_unit,
                         area_unit_status, property_type, layout_type,
-                        whole_unit_status, rental_frequency, furnishing_status,
+                        whole_unit_status, rental_frequency, rental_term_status,
+                        furnishing_status,
                         agent_identifier, address, district, region, url,
                         source_query, observed_at, raw_price_primary,
                         raw_price_fallback, raw_price_display, price_field_path,
@@ -947,7 +1031,7 @@ def replace_project_rents(
                         canonical_rent_unit_id, photo_hash, evidence_status,
                         source_evidence)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                               ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                               ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                        ON CONFLICT(listing_id) DO UPDATE SET
                         project_title=excluded.project_title,
                         rent=excluded.rent,
@@ -958,6 +1042,7 @@ def replace_project_rents(
                         layout_type=excluded.layout_type,
                         whole_unit_status=excluded.whole_unit_status,
                         rental_frequency=excluded.rental_frequency,
+                        rental_term_status=excluded.rental_term_status,
                         furnishing_status=excluded.furnishing_status,
                         agent_identifier=excluded.agent_identifier,
                         address=excluded.address,
@@ -985,6 +1070,7 @@ def replace_project_rents(
                         item.get("layout_type") or "standard",
                         item.get("whole_unit_status") or "unknown",
                         item.get("rental_frequency") or "unknown",
+                        item.get("rental_term_status") or "unknown",
                         item.get("furnishing_status") or "unknown",
                         item.get("agent_identifier") or "",
                         item.get("address") or "", item.get("district") or "",
@@ -1043,9 +1129,9 @@ def replace_project_rents(
                        (canonical_project_id, project_name, listing_id, project_title,
                         rent, bedrooms, bathrooms, area_sqft, address, district,
                         region, url, source_query, scraped_at, whole_unit_status,
-                        rental_frequency, canonical_rent_unit_id, property_type,
-                        layout_type)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        rental_frequency, rental_term_status, canonical_rent_unit_id,
+                        property_type, layout_type)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         canonical_project_id, project_name, listing_id,
                         item.get("project_title") or project_name, item.get("rent"),
@@ -1055,6 +1141,7 @@ def replace_project_rents(
                         item.get("url") or "", item.get("source_query") or project_name,
                         observed, item.get("whole_unit_status") or "unknown",
                         item.get("rental_frequency") or "unknown",
+                        item.get("rental_term_status") or "unknown",
                         canonical_rent_unit_id, item.get("property_type") or "",
                         item.get("layout_type") or "standard",
                     ),
@@ -1183,6 +1270,20 @@ def _coefficient_of_variation(values: list[float]) -> float | None:
     if mean == 0:
         return None
     return round(statistics.pstdev(values) / mean, 4)
+
+
+def _rental_term_status(observations: list[Mapping[str, Any]]) -> str:
+    statuses = {
+        str(item.get("rental_term_status") or "").lower()
+        for item in observations
+    }
+    if "short_term" in statuses:
+        return "short_term"
+    if "long_term" in statuses:
+        return "long_term"
+    if statuses - {"", "unknown"}:
+        return "standard_monthly_unconfirmed"
+    return "unknown"
 
 
 class RentLookup:
@@ -1344,6 +1445,9 @@ class RentLookup:
                 continue
             if require_monthly and str(obs.get("rental_frequency") or "unknown") != "monthly":
                 _exclude("not_long_term_monthly_rent")
+                continue
+            if str(obs.get("rental_term_status") or "").lower() == "short_term":
+                _exclude("short_term_tenancy")
                 continue
             if spec["bedrooms"] is None:
                 _exclude("subject_bedrooms_unknown")
@@ -1541,6 +1645,9 @@ class RentLookup:
             "matched_bedrooms": sorted({
                 str(item.get("bedrooms")) for item in independent
             }),
+            "rental_frequency": "monthly" if independent else "unknown",
+            "rental_term_status": _rental_term_status(independent),
+            "rental_tenancy_evidence": "not_established_from_advertisement",
             "rent_dispersion": _coefficient_of_variation(rents),
             "rent_dispersion_basis": "coefficient_of_variation_asking_rent",
             "rent_observation_age": round(max(ages), 2) if ages else None,
@@ -1557,6 +1664,7 @@ class RentLookup:
                     "bedrooms": item.get("bedrooms"),
                     "whole_unit_status": item.get("whole_unit_status"),
                     "rental_frequency": item.get("rental_frequency"),
+                    "rental_term_status": item.get("rental_term_status"),
                     "layout_type": item.get("layout_type"),
                     "furnishing_status": item.get("furnishing_status"),
                     "property_type": item.get("property_type"),

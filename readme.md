@@ -6,7 +6,20 @@ This is a **screening tool**, not a valuation or financial-advice tool. Asking r
 
 > **v3.1 data note (16 December 2026).** The checked-in sale snapshot is still from 18–19 May 2026 and only 47 of 154 state-qualified area entries are covered. The v3.1 offline rescore deliberately produced **0 scored listings, 0 default shortlist candidates, 0 project segments and 0 ranked projects**. The legacy rent cache (12,944 observations) was migrated for audit but its whole-unit/frequency semantics were never recorded, so it does not automatically qualify; the legacy sale snapshot also lacks transaction-type and measurement-unit provenance, and the cached detail evidence is 379 rows (44 active, 335 redirected/removed). The v3.1 output is therefore the correct conservative outcome for a stale, incomplete snapshot: **26,511** unresolved opportunity rows and **1,214** suspicious/rejected rows remain visible for investigation, and 1,362 project/segment candidates are shown unranked with deficiency reasons. History database: **no qualifying market-observation months** (the old “completed” snapshots were all rescore calculations). Run a full sale scrape and a fresh user-assisted rent cache before acting. See the remediation report: [docs/V3_1_REMEDIATION_REPORT.md](docs/V3_1_REMEDIATION_REPORT.md).
 
+> **v3.1.1 data note (17 December 2026).** The strict offline gate passed (268 tests). The isolated pilot passed and produced 298 parsed sale rows, 72 verified detail pages, 25 investment-eligible units and 1 flagged individual candidate, but no wealth-ranked project segment. The full KL/Selangor refresh was attempted and stopped after the portal returned persistent HTTP 403 responses: 56 of 154 areas were attempted, 34 capped, 12 failed, and reference/rent phases did not run. The release status is **`FULL_REFRESH_PARTIAL`**; final ranking/export on the partial production data is deliberately pending the offline `--rescore-only` command. Do not treat the partial generation as a completed full refresh. See [docs/V3_1_1_RELEASE_REPORT.md](docs/V3_1_1_RELEASE_REPORT.md).
+
 ## Latest changes (December 2026)
+
+### v3.1.1 upgrade — final review remediation
+
+- Detail evidence is now field-level (`MATCHED`/`MISMATCHED`/`MISSING`/`NOT_APPLICABLE`) and requires positive evidence for listing ID, project/geographic identity, transaction type, whole-unit price semantics, currency, price, validated area/unit, bedroom/studio count and material layout. Missing attributes can no longer become `DETAIL_FIELDS_MATCHED`; missing `statusCode` is not active; detail area/bedrooms are read from the verified PropertyGuru metatable/amenities fields.
+- Independent market-price qualification is explicit (`price_reference_status` SUPPORTED/INDICATIVE/INSUFFICIENT/CONTRADICTORY). Material low-price anomalies and suspicious clusters require independent observations near the subject price (or transaction evidence) plus identity-confirming detail evidence — a high benchmark alone proves only that the price is anomalous.
+- Price parsing is word-boundary safe (`RM2,000/month` is RM2,000 per month), validates comma grouping/currency/frequencies/rental terms, and uses rental-specific disagreement tolerances. Whole-unit rental status requires positive structured fields, not mere absence of room keywords; long-term tenancy is reported as unconfirmed unless the advertisement provides it.
+- Added true pilot isolation (`--pilot` with separate databases/output, configured areas, hard request budget, no paid AI, retained raw samples), bounded reference/rent caps (`--reference-max-pages`, `--max-rent-projects`), and CLI contradiction guards.
+- Verification now allocates to complete reachable segments before individual/QC fills; request budgets cover retries and extra IDs; actual requests and unique retained evidence are reported separately.
+- History records sale/rent observation-id hashes, source-data hash, collection generation/scope, completeness and new-observation state. Rescoring, rent-only and reference-only runs cannot create historical months. Resume validates search parameters, parser/schema version, purpose, generation and area identity; purges use a stable generation watermark.
+- Size bands are half-open continuous `[0,500)`, `[500,750)`, … with gap/overlap validation. Financial invariants and safe spreadsheet text export are enforced.
+- Added `test_v311_release.py` (26 regression tests) and `test_v311_e2e.py` (positive synthetic production-path fixture). Current suite: **268 tests passing**.
 
 ### v3.1 upgrade — evidence-qualified screening
 
@@ -97,6 +110,13 @@ python scraper.py --rescore-only --verify-shortlist
 
 # Resume/pick up incomplete areas without restarting completed ones
 python scraper.py --resume
+
+# Isolated, bounded live pilot (separate pilot/ DBs + output, no paid AI)
+python scraper.py --pilot --scrape-reference --refresh-rent
+
+# Full command with operator-bounded portal depth (records CAPPED honestly)
+python scraper.py --scrape-reference --refresh-rent \
+  --max-sale-pages-per-area 3 --reference-max-pages 2 --max-rent-projects 200
 
 # Retry one area (partial-name match) and refresh its stale rents
 python scraper.py --area "Bangsar"

@@ -14,6 +14,7 @@ import math
 from typing import Any, Mapping
 
 import score as score_mod
+import segments as segments_mod
 
 RENT_CONFIDENCE_LEVELS = {"none", "indicative", "low", "medium", "high"}
 TAX_MODELS = {"expected_collected_rent", "full_contract_rent_conservative"}
@@ -76,7 +77,7 @@ def validate_config(config: Mapping[str, Any]) -> None:
         "scraper", "loan", "costs", "acquisition", "net_worth_5y",
         "credibility", "ranking", "project_ranking", "verification",
         "history", "rent", "shortlist", "scoring", "market_reference",
-        "data_quality", "rent_matching",
+        "data_quality", "rent_matching", "pilot",
     ):
         _section(config, section)
 
@@ -89,6 +90,14 @@ def validate_config(config: Mapping[str, Any]) -> None:
     _non_negative(scraper.get("request_delay_seconds", 0), "scraper.request_delay_seconds")
     _positive(scraper.get("max_retries", 3), "scraper.max_retries")
     _positive(scraper.get("max_keyword_pages", 5), "scraper.max_keyword_pages")
+    _non_negative(
+        scraper.get("max_sale_pages_per_area", 0),
+        "scraper.max_sale_pages_per_area",
+    )
+    _non_negative(
+        scraper.get("max_rent_projects", 0),
+        "scraper.max_rent_projects",
+    )
     _positive(scraper.get("max_rent_pages", 1), "scraper.max_rent_pages")
     _positive(
         scraper.get("adaptive_rent_max_pages", 1),
@@ -99,6 +108,17 @@ def validate_config(config: Mapping[str, Any]) -> None:
         "scraper.adaptive_rent_request_budget",
     )
     _positive(scraper.get("rent_cache_ttl_days", 31), "scraper.rent_cache_ttl_days")
+    if scraper.get("max_requests_per_run") is not None:
+        _positive(
+            scraper.get("max_requests_per_run"),
+            "scraper.max_requests_per_run",
+        )
+    pilot = _section(config, "pilot")
+    _positive(pilot.get("max_areas", 3), "pilot.max_areas")
+    _positive(pilot.get("max_rent_projects", 20), "pilot.max_rent_projects")
+    _positive(pilot.get("request_budget", 120), "pilot.request_budget")
+    _positive(pilot.get("detail_budget", 40), "pilot.detail_budget")
+    _boolean(pilot.get("allow_ai", False), "pilot.allow_ai")
 
     loan = _section(config, "loan")
     _percent(loan.get("down_payment_percent"), "loan.down_payment_percent")
@@ -239,6 +259,10 @@ def validate_config(config: Mapping[str, Any]) -> None:
     _positive(market.get("min_transaction_comps", 3), "market_reference.min_transaction_comps")
     _positive(market.get("min_external_comps", 10), "market_reference.min_external_comps")
     _positive(
+        market.get("max_pages_per_area", 5),
+        "market_reference.max_pages_per_area",
+    )
+    _positive(
         market.get("min_external_projects", 3),
         "market_reference.min_external_projects",
     )
@@ -270,6 +294,18 @@ def validate_config(config: Mapping[str, Any]) -> None:
         market.get("cross_segment_review_ratio", 0.50),
         "market_reference.cross_segment_review_ratio",
     )
+    _percent(
+        market.get("material_low_price_discount_pct", 25),
+        "market_reference.material_low_price_discount_pct",
+    )
+    _positive(
+        market.get("material_anomaly_min_supporting_comps", 3),
+        "market_reference.material_anomaly_min_supporting_comps",
+    )
+    _positive(
+        market.get("material_anomaly_min_supporting_projects", 2),
+        "market_reference.material_anomaly_min_supporting_projects",
+    )
 
     dq = _section(config, "data_quality")
     for key in (
@@ -279,6 +315,14 @@ def validate_config(config: Mapping[str, Any]) -> None:
         _positive(dq.get(key), f"data_quality.{key}")
     _percent(dq.get("price_disagreement_pct", 1), "data_quality.price_disagreement_pct")
     _non_negative(dq.get("price_disagreement_min_rm", 1000), "data_quality.price_disagreement_min_rm")
+    _percent(
+        dq.get("rent_price_disagreement_pct", 5),
+        "data_quality.rent_price_disagreement_pct",
+    )
+    _non_negative(
+        dq.get("rent_price_disagreement_min_rm", 200),
+        "data_quality.rent_price_disagreement_min_rm",
+    )
 
     rent_matching = _section(config, "rent_matching")
     _percent(rent_matching.get("area_tolerance_pct"), "rent_matching.area_tolerance_pct")
@@ -321,6 +365,18 @@ def validate_config(config: Mapping[str, Any]) -> None:
     )
 
     project = _section(config, "project_ranking")
+    size_bands_cfg = project.get("segments", {}).get("size_bands")
+    if size_bands_cfg is not None:
+        if not isinstance(size_bands_cfg, list):
+            raise ValueError("project_ranking.segments.size_bands must be a list")
+        segments_mod.validate_size_bands([
+            (
+                float(band[0]) if isinstance(band, (list, tuple)) and len(band) == 2 else float("nan"),
+                None if isinstance(band, (list, tuple)) and len(band) == 2 and band[1] is None
+                else (float(band[1]) if isinstance(band, (list, tuple)) and len(band) == 2 else float("nan")),
+            )
+            for band in size_bands_cfg
+        ])
     score_mod.validate_project_weights(project.get("weights", {}))
     pt = _thresholds(config, "project_ranking")
     for key in (

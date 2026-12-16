@@ -989,6 +989,7 @@ def _historical_series(
         project.get("financial_model_version") or ""
     )
     current_quality_version = str(project.get("data_quality_version") or "")
+    current_configuration_hash = str(project.get("Configuration Hash") or "")
     for row in previous:
         if row.get("canonical_project_id") != project_id:
             continue
@@ -1017,6 +1018,18 @@ def _historical_series(
         if current_financial_version and previous_financial and previous_financial != current_financial_version:
             continue
         if current_quality_version and previous_quality and previous_quality != current_quality_version:
+            continue
+        previous_configuration_hash = str(
+            row.get("configuration_hash")
+            or metrics.get("Configuration Hash") or ""
+        )
+        if (
+            current_configuration_hash
+            and previous_configuration_hash
+            and previous_configuration_hash != current_configuration_hash
+        ):
+            # Changed configuration/model must not silently combine
+            # incompatible historical performance.
             continue
         value = _float(metrics.get("median_net_worth_5y"))
         if value is None:
