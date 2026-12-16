@@ -1,8 +1,9 @@
 {
-  "generated_at": "2026-12-16T11:01:11Z",
+  "generated_at": "2026-12-16T12:32:20Z",
   "scored_listings": 17443,
   "unscored_listings": 1817,
   "shortlist_eligible": 15201,
+  "default_shortlist_eligible": 15,
   "sale_scraped_at": {
     "min": "2026-05-18 16:16:05",
     "max": "2026-05-19 18:53:59"
@@ -19,38 +20,66 @@
   "rent_listings_in_cache": 12944,
   "rent_projects_with_data": 958,
   "live_verification": {
-    "inactive": 197,
-    "active": 20,
-    "price_changed": 6
+    "active": 42,
+    "inactive": 328
+  },
+  "v3": {
+    "run_id": "20261216T123125Z-4edabb26",
+    "snapshot_date": "2026-12-16",
+    "credibility_eligible": 18910,
+    "risk_levels": {
+      "LOW": 16736,
+      "MEDIUM": 1411,
+      "HIGH": 722,
+      "CRITICAL": 391
+    },
+    "detail_counts": {
+      "checked": 379,
+      "active": 44,
+      "inactive": 335,
+      "fetch_failed": 0
+    },
+    "suspicious_rows": 2884,
+    "project_rows": 941,
+    "project_ranked": 637,
+    "project_provisional": 637,
+    "history_database": "/Users/KAHWLEE/PProjects/RentalYield/market_history.db"
+  },
+  "analysis_columns": {
+    "prompt": "ChatGPT Verification Prompt",
+    "net_worth": "Estimated Monthly Net Worth Improvement (First 5 Years) \u2014 RM",
+    "net_worth_5y_assumptions": {
+      "owner_marginal_tax_percent": 25.0,
+      "sinking_fund_percent_of_maintenance": 10.0,
+      "renovation_cost_per_sqft": 30.0,
+      "months": 60,
+      "property_appreciation_percent": 0.0
+    }
   },
   "warnings": [
     "Sale listing snapshot is older than 30 days; run a full scrape before acting.",
-    "Only 47/154 state-qualified areas have sale data; run a full scrape to fill the gaps."
+    "Only 47/154 state-qualified areas have sale data; run a full scrape to fill the gaps.",
+    "Project ranking is provisional: historical consistency needs at least 3 independent completed monthly snapshots (6+ for stronger confidence)."
   ],
   "shortlist": {
-    "count": 20,
+    "count": 15,
     "live_verified": true,
     "listing_ids": [
-      42878945,
-      501073155,
-      501299666,
-      42901412,
-      42879120,
-      501340519,
-      60273336,
-      42160428,
-      500736466,
-      38787622,
       500110440,
-      37892194,
-      501178054,
-      500201718,
-      43151058,
+      60233566,
+      501073155,
+      501080141,
+      500414278,
+      500234899,
+      41832311,
+      60256960,
       43371204,
-      43117919,
-      39951354,
-      60035619,
-      501195567
+      60096175,
+      43151058,
+      500201718,
+      501340519,
+      42901412,
+      38787622
     ]
   },
   "market_data": {
@@ -114,6 +143,13 @@
       "legal_fee_sst_percent": 8.0,
       "valuation_fee": 1000,
       "misc_fees": 0
+    },
+    "net_worth_5y": {
+      "owner_marginal_tax_percent": 25.0,
+      "sinking_fund_percent_of_maintenance": 10.0,
+      "renovation_cost_per_sqft": 30.0,
+      "months": 60,
+      "property_appreciation_percent": 0.0
     },
     "rent": {
       "achieved_haircut_percent": 5.0,
@@ -270,23 +306,166 @@
         "Ulu Yam": 2
       }
     },
-    "net_worth_5y": {
-      "owner_marginal_tax_percent": 25.0,
-      "sinking_fund_percent_of_maintenance": 10.0,
-      "renovation_cost_per_sqft": 30.0,
-      "months": 60,
-      "property_appreciation_percent": 0.0
-    }
-  },
-  "analysis_columns": {
-    "prompt": "ChatGPT Verification Prompt",
-    "net_worth": "Estimated Monthly Net Worth Improvement (First 5 Years) \u2014 RM",
-    "net_worth_5y_assumptions": {
-      "owner_marginal_tax_percent": 25.0,
-      "sinking_fund_percent_of_maintenance": 10.0,
-      "renovation_cost_per_sqft": 30.0,
-      "months": 60,
-      "property_appreciation_percent": 0.0
+    "ranking": {
+      "weights": {
+        "net_worth_5y": 0.3,
+        "net_monthly_cash_flow": 0.2,
+        "net_rental_yield": 0.15,
+        "cash_on_cash": 0.1,
+        "rental_evidence": 0.1,
+        "stress_resilience": 0.1,
+        "connectivity_age": 0.05
+      },
+      "thresholds": {
+        "net_worth_perfect_monthly": 500,
+        "net_monthly_cash_flow_perfect": 500,
+        "net_rental_yield_perfect": 3.0,
+        "cash_on_cash_perfect": 10.0,
+        "stress_dscr_perfect": 1.25,
+        "stress_dscr_zero": 0.75,
+        "rental_evidence_full_count": 20,
+        "rental_evidence_confidence_scores": {
+          "high": 10.0,
+          "medium": 7.0,
+          "low": 3.0,
+          "none": 0.0
+        },
+        "rental_evidence_depth_weight": 0.6,
+        "rental_evidence_confidence_weight": 0.4,
+        "connectivity_weight": 0.6,
+        "building_age_weight": 0.4
+      },
+      "shortlist": {
+        "min_rent_confidence": "medium",
+        "require_credible": true,
+        "require_positive_net_worth": true,
+        "require_active": true,
+        "max_gross_yield_pct": 15.0
+      }
+    },
+    "credibility": {
+      "min_comparables": 5,
+      "area_band_pct": 20,
+      "min_area_per_bedroom_sqft": 150,
+      "min_rental_comparables": 5,
+      "stale_snapshot_days": 90,
+      "robust_z_threshold": 4.0,
+      "iqr_multiplier": 1.5,
+      "bait_price_min_discount_pct": 45,
+      "starting_price_min_discount_pct": 25,
+      "implausible_gross_yield_pct": 15.0,
+      "price_anomaly_bands": [
+        {
+          "min_discount_pct": 45,
+          "penalty": 60
+        },
+        {
+          "min_discount_pct": 35,
+          "penalty": 40
+        },
+        {
+          "min_discount_pct": 25,
+          "penalty": 25
+        },
+        {
+          "min_discount_pct": 15,
+          "penalty": 10
+        }
+      ],
+      "penalties": {
+        "auction_language": 25,
+        "clickbait": 15,
+        "project_title_advertisement": 25,
+        "stale_unverified": 10,
+        "rental_evidence_weak": 10,
+        "duplicate_advertisement": 10,
+        "data_inconsistency": 15,
+        "implausible_gross_yield": 20,
+        "insufficient_comparables": 5,
+        "hype_group_cap": 25,
+        "uncertainty_group_cap": 20,
+        "consistency_group_cap": 20
+      },
+      "risk_levels": {
+        "low_min": 85,
+        "medium_min": 70,
+        "high_min": 50
+      },
+      "excludes_from_default_shortlist": [
+        "auction_confirmed",
+        "room_or_partial",
+        "invalid_listing",
+        "inactive_listing",
+        "bait_price",
+        "material_misrepresentation"
+      ]
+    },
+    "project_ranking": {
+      "weights": {
+        "median_net_worth_5y": 0.3,
+        "median_net_monthly_cash_flow": 0.2,
+        "historical_consistency": 0.15,
+        "listing_credibility": 0.1,
+        "median_net_rental_yield": 0.1,
+        "rental_market_evidence": 0.1,
+        "stress_resilience": 0.05
+      },
+      "thresholds": {
+        "min_credible_sale_units": 5,
+        "min_rental_comparables": 5,
+        "min_unit_rent_confidence": "none",
+        "max_median_gross_yield_pct": 0.0,
+        "min_snapshots": 3,
+        "strong_snapshots": 6,
+        "positive_month_weight": 0.6,
+        "performance_stability_weight": 0.4
+      },
+      "max_units_per_agent": 5,
+      "require_positive_median_net_worth": false
+    },
+    "verification": {
+      "detail": {
+        "enabled": true,
+        "max_promising": 300,
+        "max_suspicious": 80,
+        "cache_ttl_days": 30,
+        "request_delay_seconds": 0.5,
+        "timeout_seconds": 30,
+        "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+      },
+      "ai": {
+        "enabled": true,
+        "provider": "deepseek",
+        "api_key_env": "DEEPSEEK_API_KEY",
+        "base_url": "https://api.deepseek.com",
+        "model": "deepseek-chat",
+        "prompt_version": "v3.0",
+        "ca_bundle": "",
+        "timeout_seconds": 60,
+        "max_retries": 2,
+        "max_calls_per_run": 20,
+        "max_candidates_per_run": 20,
+        "max_tokens": 1000,
+        "temperature": 0,
+        "min_revised_score": 55,
+        "classification_real_min_confidence": 0.8,
+        "classification_flag_min_confidence": 0.7,
+        "corrected_price_min_confidence": 0.85,
+        "ambiguous_risk_levels": [
+          "MEDIUM",
+          "HIGH",
+          "CRITICAL"
+        ],
+        "web_search": {
+          "enabled": false,
+          "provider": "brave",
+          "api_key_env": "BRAVE_SEARCH_API_KEY",
+          "max_results": 5
+        }
+      },
+      "audit": {
+        "include_all_listings": true
+      }
     }
   }
 }
