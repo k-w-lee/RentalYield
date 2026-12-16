@@ -180,10 +180,91 @@ No newly collected history observation was created: 15 existing production histo
   4. Project ranking is empty in the pilot partly because no segment had five independently detail-qualified units with positive median wealth creation; no quality gate was relaxed to fill it.
   5. The production final export must be rebuilt from the partial generation only after the follow-up command; it must not claim a completed full refresh.
 
-## Follow-up output fetch prompt
+## Follow-up output fetch prompt (portable across machines)
 
-Give the next agent this prompt:
+The repository is portable, but the production SQLite databases are
+`.gitignore`d (`*.db`) and the virtual environment is also ignored. A machine
+that only runs `git clone` will **not** have `scrape_state.db`, `rent_cache.db`
+or `market_history.db`. Copy those three production database files (and
+optionally the `output/` backup) separately before running this prompt.
 
-> In `/Users/KAHWLEE/PProjects/RentalYield`, run the final offline qualification and export on the current partial production data without any network access or paid AI calls:
-> `DEEPSEEK_API_KEY= .venv/bin/python backend/scraper.py --rescore-only`
-> Then verify the resulting `output/top_shortlist.csv`, `output/best_project_ranking.csv`, `output/project_segment_ranking.csv`, `output/opportunity_watchlist.csv`, `output/data_integrity_audit.csv`, `output/verification_audit.csv`, `output/rental_match_audit.csv`, `output/market_reference_comparables.csv`, `output/rental_yield_v3.xlsx` and `output/run_metadata.json` reflect the partial collection honestly. Confirm no qualifying history was fabricated, report the new counts and the final `evidence_coverage`/mode, and state in the release report that the status remains `FULL_REFRESH_PARTIAL` unless the reference and rent phases are later completed. Do not use `--resume`, do not fetch the portal again, and do not relax quality gates to populate the shortlist.
+Give the next agent this machine-independent prompt:
+
+```text
+You are continuing RentalYield v3.1.1 on a different machine. Work from the
+repository root (the directory containing backend/scraper.py and
+docs/V3_1_1_RELEASE_REPORT.md). Never hardcode /Users/... paths.
+
+The current code commit is fa7b354 (or a descendant). Inspect `git status`
+first and do not discard user changes.
+
+1. Environment
+   - Use the repository's .venv if present. Otherwise create it and install
+     requirements.txt (python3 -m venv .venv; then the venv pip from
+     requirements.txt). Use the venv's python consistently:
+     .venv/bin/python on macOS/Linux or .venv\Scripts\python.exe on Windows.
+   - Set DEEPSEEK_API_KEY to an empty string in the process environment so the
+     paid AI client cannot activate.
+
+2. Inputs (STOP and report if any are missing)
+   - The following local, gitignored files must be the transferred production
+     copies in the repository root (or pass their locations explicitly with
+     --state-db, --rent-db, --history-db and --output-dir):
+       scrape_state.db, rent_cache.db, market_history.db
+   - Sanity-check that scrape_state.db contains roughly 30,029 sale rows and
+     the latest collection generation starts with 20261216T170148Z. If it
+     looks like the older legacy 26,900-row database, stop and confirm which
+     copy the operator intended.
+   - Do NOT substitute the pilot/ or release_gate/ databases as production.
+   - Confirm no other scraper process is running. Optionally make timestamped
+     copies of the three databases and output/ before the rescore.
+
+3. Offline validation (no network)
+   - <venv-python> -m compileall -q backend
+   - <venv-python> -m unittest discover -s backend/tests
+     Expected: 268 tests, OK, 0 failures/errors.
+
+4. Final offline qualification/export (no network, no paid AI)
+   - Run exactly:
+       DEEPSEEK_API_KEY= <venv-python> backend/scraper.py --rescore-only
+     (on PowerShell: $env:DEEPSEEK_API_KEY=""; then the same command)
+   - This command must not print Phase A/B/C and must not create an HTTP
+     scraper. Do not use --resume. Do not fetch PropertyGuru. Do not bypass
+     any portal 403/blocking.
+
+5. Verify before/after
+   - Record pre/post counts from market_history.db:
+     SELECT COUNT(*), SUM(qualifying_history_observation) FROM runs;
+     Qualifying history must remain 0 months. The new run must be mode
+     RESCORE_ONLY / non-qualifying.
+   - Record acquisition/reference/rent row counts and the new
+     evidence_coverage/mode from run_metadata.json.
+   - Verify these files were regenerated:
+       output/top_shortlist.csv
+       output/best_project_ranking.csv
+       output/project_segment_ranking.csv
+       output/opportunity_watchlist.csv
+       output/market_reference_comparables.csv
+       output/data_integrity_audit.csv
+       output/rental_match_audit.csv
+       output/verification_audit.csv
+       output/rental_yield_v3.xlsx
+       output/run_metadata.json
+   - Check that reference/rent traceback is present for every row that
+     qualifies, financial identities reconcile, and no new qualifying history
+     or reference rows were fabricated.
+   - Inspect Sunway Geo, TRX and any unusually high-return rows; report their
+     outcome. Never relax quality gates to populate a shortlist.
+
+6. Report
+   - Update docs/V3_1_1_RELEASE_REPORT.md with the final counts, evidence
+     coverage, mode, and output freshness.
+   - Keep the release status as FULL_REFRESH_PARTIAL unless the reference and
+     rent phases are later completed by a real network collection.
+   - Do not commit/push generated databases or oversized output CSVs; commit
+     only the report/code change if the operator asks.
+
+Stop immediately and report if the databases are absent, tests fail, the
+rescore attempts network access, or any action would bypass portal access
+restrictions.
+```
