@@ -1,7 +1,7 @@
 source_path,source_kind,exists,size_bytes,rows,readable,has_original_raw_rent_payload,has_original_raw_sale_payload,evidence_value,notes
 scrape_state.db,production_sale_db,True,32428032,sale_listings=30029; sale_reference_listings=430; sale_rejected_listings=7; collection_generations=1,True,False,False,RETAINED_STRUCTURED_EVIDENCE,sale acquisition rows; raw card metadata only on 3.1.1 rows
 rent_cache.db,production_rent_db,True,16003072,rent_observations=13398,True,False,False,NO_RAW_PAYLOAD,"current rent cache; 12,944 legacy_v2_unverified observations"
-market_history.db,production_history_db,True,1952223232,listing_snapshots=492487; runs=20; listing_details=469; verification_cache=57,True,False,False,RETAINED_STRUCTURED_EVIDENCE,recovered production history + cached detail payload layer
+market_history.db,production_history_db,True,2124460032,listing_snapshots=522516; runs=21; listing_details=469; verification_cache=57,True,False,False,RETAINED_STRUCTURED_EVIDENCE,recovered production history + cached detail payload layer
 scrape_state.v1-backup-20261216T152235Z.db,original_sale_backup,True,11083776,sale_listings=26900,True,False,False,RETAINED_STRUCTURED_EVIDENCE,legacy sale rows; no raw card payload/listing_meta_json
 scrape_state.v311-backup-20261216T165910Z.db,original_sale_backup,True,11382784,sale_listings=26900; sale_reference_listings=0; sale_rejected_listings=0,True,False,False,RETAINED_STRUCTURED_EVIDENCE,pre-partial sale snapshot; no raw card payload
 scrape_state.v311-backup-20261216T174249Z.db,original_sale_backup,True,30564352,sale_listings=30029; sale_reference_listings=0; sale_rejected_listings=3; collection_generations=1,True,False,False,RETAINED_STRUCTURED_EVIDENCE,same row count as current; no new raw payload

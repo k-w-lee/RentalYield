@@ -1,0 +1,28 @@
+{
+  "created_at": "2026-12-17T12:26:10Z",
+  "method": "sqlite3.Connection.backup (SQLite online backup API)",
+  "purpose": "Pre-browser-full-market-attempt backup",
+  "databases": {
+    "scrape_state.db": {
+      "source": "scrape_state.db",
+      "backup": "scrape_state.v316-backup-20261217T120315Z.db",
+      "backup_size_bytes": 32428032,
+      "backup_integrity_check": "ok",
+      "backup_sha256": "117924889bc204857b6ca727e17e634bb8507949f50af29c0dcf863d61f3d60c"
+    },
+    "rent_cache.db": {
+      "source": "rent_cache.db",
+      "backup": "rent_cache.v316-backup-20261217T120315Z.db",
+      "backup_size_bytes": 16003072,
+      "backup_integrity_check": "ok",
+      "backup_sha256": "a7a0c4f9f28a7188c5b6549627ffea44a03b9a91d536aa71a0dd32505795a7c1"
+    },
+    "market_history.db": {
+      "source": "market_history.db",
+      "backup": "market_history.v316-backup-20261217T120315Z.db",
+      "backup_size_bytes": 1952223232,
+      "backup_integrity_check": "ok",
+      "backup_sha256": "01c77f61f5856447a1da1a3c29648af9901772acfb673db764643f9ebc4ce1ff"
+    }
+  }
+}

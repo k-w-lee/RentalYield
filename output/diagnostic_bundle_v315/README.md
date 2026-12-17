@@ -11,8 +11,11 @@ production attempt on 2026-12-17 was stopped by the shared portal circuit
 breaker after 3 consecutive HTTP 403 responses during district discovery.
 No acquisition, reference, rental or detail request followed that restriction.
 The v3.1.5 review made zero network requests. A later single-request access
-preflight on 2026-12-17T11:32:04Z also returned HTTP 403, so collection was
-not started; the acquisition checkpoint remains intact.
+preflight on 2026-12-17T11:32:04Z also returned HTTP 403. A normal headful
+Chrome fetcher then loaded one sale page successfully (HTTP 200, 27 listings),
+but the resumed discovery requests were HTTP 403 and the shared breaker stopped
+collection. No acquisition data changed; the acquisition checkpoint remains
+intact.
 
 ## Contents
 

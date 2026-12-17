@@ -3,12 +3,12 @@
 **Date:** 2026-12-17 (Asia/Kuala_Lumpur)  
 **Reviewed baseline commit:** `24742ff00af0f1730fd6c82361b3164b12d8a1fd`  
 **Final release status:** `FULL_REFRESH_PARTIAL`  
-**Portal outcome:** `ACCESS_RESTRICTED` (not lifted; no new network attempt)  
-**Latest calculation run:** `20261217T044348Z-4911277c` (`RESCORE_ONLY`, `CALCULATION_ONLY`)  
-**Run metadata generated:** `2026-12-17T04:57:40Z`  
-**Qualifying history observations:** **0** (20 runs total; 0 `qualifying_history_observation=1`; 0 `is_new_observation=1`)  
+**Portal outcome:** `ACCESS_RESTRICTED` (still restricted after two follow-up attempts)  
+**Latest run:** `20261217T120430Z-4b1592d1` (browser attempt; no new collection; `STALE_SALE_SNAPSHOT`)  
+**Previous offline rescore:** `20261217T044348Z-4911277c` (`RESCORE_ONLY`, `CALCULATION_ONLY`; generated `2026-12-17T04:57:40Z`)  
+**Qualifying history observations:** **0** (21 runs total; 0 `qualifying_history_observation=1`; 0 `is_new_observation=1`)  
 **Financial invariant failures:** **0 / 752** scored rows  
-**Test suite:** **315 tests, OK** (306-test v3.1.4 baseline preserved; 9 new regression tests)
+**Test suite:** **316 tests, OK** (306-test v3.1.4 baseline preserved; 10 new regression tests)
 
 ## 1. Bottom line
 
@@ -226,6 +226,38 @@ record is `output/v315_portal_access.json`. The terminal outcome remains
 **`ACCESS_RESTRICTED`** and **`FULL_REFRESH_PARTIAL`**; the compatible
 checkpoint `20261216T170148Z-acquisition-1774c717` is unchanged.
 
+### 5.2 Browser fetcher attempt (same-Mac normal Chrome)
+
+After the operator confirmed that Chrome on the same Mac could open the portal
+normally, a visible-Chrome CDP fetcher was added (`backend/browser_fetcher.py`
+and `backend/browser_fetch_worker.mjs`) with a normal browser session only — no
+stealth plugin, proxy rotation, CAPTCHA solving or credential reuse. A
+single-page canary fetched the sale search page with **HTTP 200, 27 listings**
+parsed from `__NEXT_DATA__`.
+
+The resumed full-market driver (`backend/full_market_browser_run.py`) then
+started with an explicit request budget of 20,000 and the same 2-second delay.
+The first three district-discovery requests (pages 1–3) were all HTTP 403; the
+shared breaker tripped at `2026-12-17T12:04:24Z` and all collection stopped.
+No sale, reference, rent or detail request was made, the acquisition
+checkpoint is unchanged, and the run was followed by the normal offline
+rescore only. The run id is `20261217T120430Z-4b1592d1`
+(`FULL_REFRESH` mode, `STALE_SALE_SNAPSHOT`, qualifying history false).
+The record is `output/v315_browser_attempt.json`; `output/v315_portal_access.json`
+contains it too.
+
+The browser canary shows that a normal visible Chrome page can load, but the
+portal enforces its access limit again after a few automated page navigations
+at the configured pace. The terminal outcome remains **`ACCESS_RESTRICTED`**
+and **`FULL_REFRESH_PARTIAL`**. Do not restart collection immediately; wait
+for access to be restored and use smaller, slower batches.
+
+One instrumentation correction was made with this attempt: `BudgetedScraper`
+now counts only 2xx/3xx responses in ``budget.successes`` (previously every
+returned response, including HTTP 403, was counted as a success). The browser
+attempt metadata was corrected in place to **3 requests, 0 successful**; the
+portal breaker snapshot records **3 responses, 3 blocked**.
+
 When permitted access is obtained, resume the existing checkpoint
 `20261216T170148Z-acquisition-1774c717` (scope `max_areas=all`), continue the
 remaining acquisition areas with explicit bounded request budgets, run
@@ -237,7 +269,8 @@ research queue after acquisition expansion and re-evaluate completion.
 ## 6. Artifacts and backups
 
 - `output/run_metadata.json` — current run metadata (generated
-  `2026-12-17T04:57:40Z`, run `20261217T044348Z-4911277c`), with independent
+  `2026-12-17T12:23:28Z`, run `20261217T120430Z-4b1592d1`, browser attempt;
+  previous offline rescore run `20261217T044348Z-4911277c`), with independent
   `collection_completion`, `evidence_adequacy` and
   `investment_attractiveness` blocks, scope-wide freshness details, rental
   search coverage and compatible evidence sufficiency.

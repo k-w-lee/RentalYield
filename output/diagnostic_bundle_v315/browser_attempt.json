@@ -1,0 +1,55 @@
+{
+  "attempted_at": "2026-12-17T12:03:32Z",
+  "finished_at": "2026-12-17T12:23:28Z",
+  "driver": "backend/full_market_browser_run.py",
+  "method": "headful Google Chrome via CDP (normal visible browser session; no stealth plugin, proxy rotation, CAPTCHA solving or credential reuse)",
+  "browser_canary_before_run": {
+    "http_status": 200,
+    "listings_parsed": 27,
+    "note": "One page fetched through the new browser fetcher immediately before the resumed runner. This was a single-page canary, not collection."
+  },
+  "request_budget": {
+    "max_requests": 20000,
+    "requests": 3,
+    "successes": 0,
+    "by_phase": {
+      "district_discovery": {
+        "requests": 3,
+        "successes": 0
+      },
+      "sale_acquisition": {
+        "requests": 0,
+        "successes": 0
+      },
+      "rent_refresh": {
+        "requests": 0,
+        "successes": 0
+      },
+      "detail_verification": {
+        "requests": 0,
+        "successes": 0
+      }
+    },
+    "successes_note": "Corrected after the run: the pre-fix BudgetedScraper counted every returned response (including HTTP 403) as a success. Authoritative portal snapshot: 3 responses, 3 blocked, 0 successful."
+  },
+  "requested_phase_counts": {
+    "district_discovery": 3,
+    "sale_acquisition": 0,
+    "market_reference": 0,
+    "rent_refresh": 0,
+    "detail_verification": 0
+  },
+  "http_403_responses": 3,
+  "breaker_tripped_at": "2026-12-17T12:04:24Z",
+  "outcome": "ACCESS_RESTRICTED",
+  "release_status": "FULL_REFRESH_PARTIAL",
+  "run_id": "20261217T120430Z-4b1592d1",
+  "state_unchanged": {
+    "acquisition_observed": 56,
+    "acquisition_complete": 10,
+    "sale_rows": 30029,
+    "rent_observations": 13398,
+    "sale_reference_rows": 430
+  },
+  "notes": "The browser canary loaded one page, but the resumed runner then received HTTP 403 for the first three discovery-page requests and the shared 3-consecutive-403 breaker tripped. No sale, reference, rent or detail requests were made. The run budget counter in the metadata for this run counted returned responses (including 403s) as successes; the counter is corrected by this commit so only 2xx/3xx responses count as successes."
+}

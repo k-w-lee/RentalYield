@@ -1,7 +1,7 @@
 {
   "release_status": "FULL_REFRESH_PARTIAL",
-  "run_id": "20261217T044348Z-4911277c",
-  "generated_at": "2026-12-17T04:57:40Z",
+  "run_id": "20261217T120430Z-4b1592d1",
+  "generated_at": "2026-12-17T12:23:28Z",
   "configured_state_qualified_areas": 154,
   "areas_with_sale_data": 65,
   "sale_database_rows": 30029,

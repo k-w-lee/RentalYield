@@ -1,5 +1,18 @@
 # Changelog
 
+## v3.1.5 follow-up — 2026-12-17
+
+- Added an optional normal headful-Chrome fetch adapter
+  (`backend/browser_fetcher.py`, `backend/browser_fetch_worker.mjs`) after the
+  portal began challenging the plain HTTP client while normal Chrome on the
+  same Mac loaded the page. A one-page browser canary succeeded (HTTP 200, 27
+  listings), but the next three discovery-page requests were HTTP 403 and the
+  shared circuit breaker stopped collection. No database state changed.
+- `BudgetedScraper` now counts only 2xx/3xx responses as `successes`; HTTP
+  403 responses still consume the explicit request budget but are no longer
+  reported as successful requests.
+- Full suite: **316 tests, OK** (one additional regression).
+
 ## v3.1.5 — 2026-12-17
 
 ### Fixed (narrow completion-accounting review)

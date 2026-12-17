@@ -370,5 +370,27 @@ class LegacyHistoryQualificationTests(unittest.TestCase):
             self.assertEqual(flag, 0)
 
 
+class RequestBudgetSuccessAccountingTests(unittest.TestCase):
+    def test_403_response_counts_as_request_but_not_success(self):
+        class Response:
+            def __init__(self, status_code):
+                self.status_code = status_code
+
+        class Client:
+            def __init__(self):
+                self.responses = [Response(403), Response(200)]
+            def get(self, *args, **kwargs):
+                return self.responses.pop(0)
+
+        budget = scraper.RequestBudget(5)
+        wrapped = scraper.BudgetedScraper(Client(), budget)
+        wrapped.get("https://example.test/blocked")
+        self.assertEqual(budget.requests, 1)
+        self.assertEqual(budget.successes, 0)
+        wrapped.get("https://example.test/ok")
+        self.assertEqual(budget.requests, 2)
+        self.assertEqual(budget.successes, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-17T04:57:40Z",
+  "generated_at": "2026-12-17T12:23:28Z",
   "scored_listings": 752,
   "unscored_listings": 29277,
   "shortlist_eligible": 752,
@@ -21,7 +21,7 @@
     "active": 90
   },
   "v3": {
-    "run_id": "20261217T044348Z-4911277c",
+    "run_id": "20261217T120430Z-4b1592d1",
     "snapshot_date": "2026-12-17",
     "credibility_eligible": 29576,
     "risk_levels": {
@@ -41,9 +41,9 @@
     "project_ranked": 0,
     "project_provisional": 0,
     "segment_ranked": 0,
-    "evidence_coverage": "CALCULATION_ONLY",
+    "evidence_coverage": "STALE_SALE_SNAPSHOT",
     "qualifying_history_observation": false,
-    "configuration_hash": "9ba7d9106f6a5288",
+    "configuration_hash": "5c2711c2d13a605c",
     "accepted_price_corrections": 0,
     "evidence_states": {
       "data_integrity_valid": 4305,
@@ -58,7 +58,7 @@
   },
   "analysis_columns": {
     "prompt": "ChatGPT Verification Prompt",
-    "net_worth": "Estimated Monthly Net Worth Improvement (First 5 Years) \u2014 RM",
+    "net_worth": "Estimated Monthly Net Worth Improvement (First 5 Years) — RM",
     "net_worth_5y_assumptions": {
       "owner_marginal_tax_percent": 25.0,
       "sinking_fund_percent_of_maintenance": 10.0,
@@ -519,7 +519,7 @@
       "min_transaction_comps": 3,
       "min_external_comps": 10,
       "min_external_projects": 3,
-      "max_pages_per_area": 5,
+      "max_pages_per_area": 1000,
       "transaction_max_age_days": 365,
       "small_sample_review_discount_pct": 35,
       "low_cluster_reference_ratio": 0.6,
@@ -550,9 +550,32 @@
       "require_long_term_monthly_rent": true
     }
   },
-  "request_budget": null,
+  "request_budget": {
+    "max_requests": 20000,
+    "requests": 3,
+    "successes": 0,
+    "by_phase": {
+      "district_discovery": {
+        "requests": 3,
+        "successes": 0
+      },
+      "sale_acquisition": {
+        "requests": 0,
+        "successes": 0
+      },
+      "rent_refresh": {
+        "requests": 0,
+        "successes": 0
+      },
+      "detail_verification": {
+        "requests": 0,
+        "successes": 0
+      }
+    },
+    "successes_note": "Corrected after the run: the pre-fix BudgetedScraper counted every returned response (including HTTP 403) as a success. Authoritative portal snapshot: 3 responses, 3 blocked, 0 successful."
+  },
   "freshness": {
-    "as_of": "2026-12-17T04:57:40Z",
+    "as_of": "2026-12-17T12:23:28Z",
     "sale": {
       "raw_observation_age_days_distribution": {
         "0-7d": 4591,
@@ -738,15 +761,15 @@
     ]
   },
   "evidence_adequacy": {
-    "status": "CALCULATION_ONLY",
+    "status": "STALE_SALE_SNAPSHOT",
     "sale_fresh": false,
     "rent_fresh": true,
     "sale_watermark": "2026-12-16T17:16:48Z",
     "rent_watermark": "2026-12-17T03:13:37Z",
     "sale_oldest_observation": "2026-05-18 16:16:29",
     "rent_oldest_observation": "2026-12-17T02:54:04Z",
-    "sale_age_days": 212.5273049696759,
-    "rent_age_days": 0.08453886809027777,
+    "sale_age_days": 212.83679111239582,
+    "rent_age_days": 0.39402497197916664,
     "sale_freshness_limit_days": 30.0,
     "rent_freshness_limit_days": 30.0,
     "sale_freshness": {
@@ -760,8 +783,8 @@
       "invalid_timestamp_count": 0,
       "oldest_observation": "2026-05-18 16:16:29",
       "newest_observation": "2026-12-16T17:16:48Z",
-      "oldest_age_days": 212.5273049696759,
-      "newest_age_days": 0.4854171705092593,
+      "oldest_age_days": 212.83679111239582,
+      "newest_age_days": 0.7949038986226852,
       "freshness_limit_days": 30.0
     },
     "rent_freshness": {
@@ -775,8 +798,8 @@
       "invalid_timestamp_count": 0,
       "oldest_observation": "2026-12-17T02:54:04Z",
       "newest_observation": "2026-12-17T03:13:37Z",
-      "oldest_age_days": 0.08453886809027777,
-      "newest_age_days": 0.07096242519675926,
+      "oldest_age_days": 0.39402497197916664,
+      "newest_age_days": 0.38044855561342594,
       "freshness_limit_days": 30.0
     },
     "rental_search_coverage": {
@@ -869,20 +892,20 @@
   },
   "release_status": "FULL_REFRESH_PARTIAL",
   "portal_access": {
-    "status": "OFFLINE_RESCORE_NO_NETWORK_REQUESTS",
-    "tripped": false,
-    "tripped_at": "",
-    "trip_reason": "",
-    "consecutive_blocked_responses": 0,
-    "total_blocked_responses": 0,
-    "total_responses": 0,
+    "status": "ACCESS_RESTRICTED",
+    "tripped": true,
+    "tripped_at": "2026-12-17T12:04:24Z",
+    "trip_reason": "3 consecutive HTTP 403 responses",
+    "consecutive_blocked_responses": 3,
+    "total_blocked_responses": 3,
+    "total_responses": 3,
     "threshold_consecutive": 3,
     "blocking_status_codes": [
       403
     ],
-    "last_status": null,
-    "last_url": "",
-    "network_client_created": false
+    "last_status": 403,
+    "last_url": "https://www.propertyguru.com.my/property-for-sale?listingType=sale&page=3&propertyTypeGroup=N&propertyTypeCode=APT&propertyTypeCode=CONDO&propertyTypeCode=FLAT&propertyTypeCode=SRES&isCommercial=false&minTopYear=2009&maxTopYear=2026",
+    "network_client_created": true
   },
   "research_queue": {
     "rows": 4308,

@@ -103,7 +103,15 @@ class BudgetedScraper:
         if not self.budget.consume():
             raise RequestBudgetExceeded("configured request budget exhausted")
         response = self._inner.get(*args, **kwargs)
-        self.budget.successes += 1
+        # A response that was returned is not a successful collection
+        # outcome: HTTP 403/429 responses consume budget too and must not be
+        # reported as successes in request-phase accounting.
+        status = getattr(response, "status_code", 0)
+        try:
+            if 200 <= int(status) < 400:
+                self.budget.successes += 1
+        except (TypeError, ValueError):
+            pass
         return response
 
     def __getattr__(self, name: str) -> Any:
@@ -3605,6 +3613,7 @@ def run_scraper(
     execute_targeted_plan: str | None = None,
     targeted_plan_limit: int | None = None,
     disable_ai: bool = False,
+    browser_fetch: bool = False,
 ) -> None:
     config = load_config()
     if disable_ai:
@@ -3744,9 +3753,17 @@ def run_scraper(
     )
 
     if not rescore_only or verify_shortlist:
-        scraper = cloudscraper.create_scraper(
-            browser={"browser": "chrome", "platform": "darwin", "desktop": True},
-        )
+        if browser_fetch:
+            # The normal HTTP client can be challenged by the portal even
+            # when the same public page opens in Chrome on the same machine.
+            # This optional adapter uses a normal visible Chrome window.
+            from browser_fetcher import BrowserFetcher
+            scraper = BrowserFetcher()
+            log.info("Using headful Chrome browser fetcher")
+        else:
+            scraper = cloudscraper.create_scraper(
+                browser={"browser": "chrome", "platform": "darwin", "desktop": True},
+            )
         agents = config.get("user_agents") or []
         if agents and hasattr(scraper, "headers"):
             try:
@@ -4546,6 +4563,10 @@ def main() -> None:
     parser.add_argument("--disable-ai", action="store_true",
                         help="Explicitly disable all paid AI classification and "
                              "price-correction calls for this run")
+    parser.add_argument("--browser-fetch", action="store_true",
+                        help="Fetch portal pages through a normal visible Chrome "
+                             "window (for pages rejected by the HTTP client); "
+                             "no stealth/CAPTCHA/proxy bypass is used")
     parser.add_argument("--verbose", "-v", action="store_true",
                         help="Verbose debug logging")
     args = parser.parse_args()
@@ -4630,6 +4651,7 @@ def main() -> None:
             execute_targeted_plan=args.execute_targeted_plan,
             targeted_plan_limit=args.targeted_plan_limit,
             disable_ai=args.disable_ai,
+            browser_fetch=args.browser_fetch,
         )
     except KeyboardInterrupt:
         log.info("Interrupted by user")

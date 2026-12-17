@@ -3,32 +3,36 @@
   "run_id": "20261217T044348Z-4911277c",
   "files": {
     "METRICS.json": {
-      "bytes": 18028,
-      "sha256": "8f6e89ea0e621b979b2cdb60a5d742557a58a7d56f9e288f6ef106db12ca945d"
+      "bytes": 20536,
+      "sha256": "70f02430abb31551938dc7d089338c1e0c09cf28e71ef9491078f3109e52591f"
     },
     "README.md": {
-      "bytes": 3272,
-      "sha256": "6d3eb1c4b3d07524a683745f7d3560f54dc160e0dee55df185c722d56f6c5936"
+      "bytes": 3458,
+      "sha256": "46629a662eff54f548fa44f7b8268d620e8313283b6de25e15d78f42e2cfd019"
     },
     "access_probe.json": {
       "bytes": 1037,
       "sha256": "c5bcabd7e71d882afc63549184ada4e4764160010edfba0fe0de0995234c18ca"
+    },
+    "browser_attempt.json": {
+      "bytes": 2171,
+      "sha256": "0026a4b95fde97dc0087d617e3fc8d413909819ee876c55bc15b301c0b375728"
     },
     "db_backups.json": {
       "bytes": 2807,
       "sha256": "993307270fe3a038d13634aadae31108d411164d635286c38e5740ff6f723e5f"
     },
     "portal_access.json": {
-      "bytes": 2271,
-      "sha256": "b4fc71562551087ba301252b5231badd5d17a37f287b01b5dfeceff28e987542"
+      "bytes": 4356,
+      "sha256": "b539322a39640fe4144d6b4ec0af61442fe3ad733686139f7d4f5f4cb9de6cbb"
     },
     "production_refresh_report.md": {
-      "bytes": 15534,
-      "sha256": "73c962b02848f1a1fd72be896d349c58c8260826716dce7b554354df7045f3c4"
+      "bytes": 17609,
+      "sha256": "e591c32adce857852bf689b7971a020978081c19a8e833f7ce87f951acdffacd"
     },
     "production_test_results.txt": {
-      "bytes": 5829,
-      "sha256": "f807f63ecd21a1c1c83a6ff0b705d6a7433a5a492d095105fdfd31b79ddac6ad"
+      "bytes": 5830,
+      "sha256": "f24dbdaaa3379164547557f760afb8c424be94879ec9151d5431aada82746c44"
     },
     "project_summaries.csv": {
       "bytes": 264004,
@@ -36,15 +40,15 @@
     },
     "qualification_counts.json": {
       "bytes": 5735,
-      "sha256": "ca69a063b2fbafeea40a59f1e4e555a5f221340cc970d9d568430957e5fa672c"
+      "sha256": "b74d19a0d076c0a2864fd204fb0ffcd985cff0f6370eae4823db5e9595098322"
     },
     "representative_scored_properties.csv": {
       "bytes": 28604,
       "sha256": "c146abbb06dcc91a676bb7a48d65662ce08d0e1a60d88687344b5d80b9abefcd"
     },
     "run_metadata.json": {
-      "bytes": 31032,
-      "sha256": "87a1d4e6af42005b4fa30c28797596c23bb821197c77b37b3ea8c93d2b2e450f"
+      "bytes": 31941,
+      "sha256": "b2f321bd94731980ec4b0c37ae2884dc126279902acb0945efe292dbac6e6d8d"
     },
     "shortlist_exclusion_report.csv": {
       "bytes": 17572,
