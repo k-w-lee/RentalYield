@@ -527,7 +527,11 @@ research_queue:
     acquisition_budget_suitability: 0.05
   target_segment_count: 20
   minimum_advertisements: 1
-  request_budget_per_segment: 8
+  # 2 rental + 2 dedicated unrestricted reference + 5 detail requests.
+  # The plan reserves rental/reference requests before detail requests so a
+  # segment with no usable sale/rent/reference coverage never consumes its
+  # whole budget on detail-only work.
+  request_budget_per_segment: 9
   max_detail_pages_per_segment: 5
 
 market:

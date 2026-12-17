@@ -38,6 +38,21 @@
     # DeepSeek about ambiguous, attractive candidates (requires API key)
     python scraper.py --rescore-only --verify-shortlist
 
+    # EXECUTABLE TARGETED COLLECTION (v3.1.3): consume the canonical
+    # targeted_collection_plan.csv, collect only the planned canonical
+    # project/segment targets.  It performs no global district discovery and
+    # no full acquisition scrape; rental/reference search comes before detail
+    # page work; the shared request budget counts retries and all extra pages.
+    # Paid AI is disabled.  --targeted-plan-limit is optional (e.g. the first
+    # five-row batch); --request-budget is mandatory.
+    python scraper.py --execute-targeted-plan output/targeted_collection_plan.csv \
+      --request-budget 45 --targeted-plan-limit 5
+
+    # After the first batch, continue the remaining canonical plan rows under
+    # the aggregate 180-request ceiling (allocate 45 + 135 run budgets).
+    python scraper.py --execute-targeted-plan output/targeted_collection_plan.csv \
+      --request-budget 135
+
     # Test with a few sale areas
     python scraper.py --max-areas 3 --verbose
 
@@ -60,6 +75,13 @@
                        run selective DeepSeek review when a key is configured
     --scrape-reference  Collect separate market-reference observations without
                         the RM100k-1m acquisition budget filter
+    --execute-targeted-plan PATH
+                        Standalone targeted collection from the canonical plan
+                        CSV: no global discovery/full acquisition, AI disabled,
+                        stops immediately on portal access denial or budget stop
+    --targeted-plan-limit N
+                        Use only the first N plan ranks (initial 5-segment batch)
+    --request-budget N  Mandatory hard request ceiling for targeted collection
     --proxy URL       HTTP/HTTPS proxy
     --verbose / -v    Debug logging
     --help            Full help

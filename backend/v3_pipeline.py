@@ -553,6 +553,8 @@ def _evidence_coverage(
         return "CALCULATION_ONLY"
     if str(mode).upper() == "PILOT":
         return "PILOT_ONLY"
+    if str(mode).upper() in {"TARGETED_REFRESH", "TARGETED"}:
+        return "TARGETED_SEGMENT_ONLY"
     dq = config.get("data_quality", {})
     sale_watermark = _max_field(all_rows, "sale_scraped_at", "source_observed_at")
     rent_watermark = _max_field(
@@ -951,9 +953,25 @@ def process_v3(
     # and exports all use the same canonical project identity in this run.
     # Unit IDs are intentionally left stable; project grouping is what the
     # legacy vs source-ID split broke.
-    identity.conservative_source_aliases(all_rows)
+    alias_mapping, _alias_audit = identity.conservative_source_aliases(all_rows)
     log.info("v3.1: resolved %s units", len(all_rows))
     reference_rows = _load_reference_rows(state_db)
+    # Separate dedicated-reference rows must use the same canonical identity
+    # as the subjects they support.  Reuse the audited sale-row mapping, then
+    # resolve any reference-only source-ID groups conservatively.
+    if reference_rows:
+        if alias_mapping:
+            for row in reference_rows:
+                target = alias_mapping.get(str(row.get("canonical_project_id") or ""))
+                if target:
+                    row["canonical_project_id"] = target
+                    row["canonical_unit_id"] = identity.canonical_unit_id(
+                        target, row.get("bedrooms"), row.get("bathrooms"),
+                        row.get("area_sqft"), row.get("price"),
+                        listing_id=row.get("listing_id"),
+                        unit_token=row.get("unit_token"),
+                    )
+        identity.conservative_source_aliases(reference_rows)
 
     # Restore fresh cached detail evidence before any network call.  This is
     # what makes --rescore-only deterministic and offline: original evidence
@@ -1252,6 +1270,7 @@ def process_v3(
         and evidence_coverage not in {
             "STALE_SALE_SNAPSHOT", "STALE_RENT_SNAPSHOT",
             "INSUFFICIENT_QUALIFIED_EVIDENCE", "CALCULATION_ONLY", "PILOT_ONLY",
+            "TARGETED_SEGMENT_ONLY",
         }
         and (completeness.startswith("COMPLETE") or all_started_areas_complete)
         and sale_evidence_changed
@@ -1261,7 +1280,8 @@ def process_v3(
     # A repeated full refresh that reuses the same collected sale evidence
     # must not manufacture a new historical observation.
     if mode_upper in {"PARTIAL_REFRESH", "RENT_ONLY", "REFERENCE_ONLY",
-                      "RESCORE_ONLY", "PILOT", "RESCORE"}:
+                      "RESCORE_ONLY", "PILOT", "RESCORE",
+                      "TARGETED_REFRESH", "TARGETED"}:
         qualifying_history_observation = False
     history_mod.save_run(
         history_db, run_id=run_id, snapshot_date=snapshot_date,

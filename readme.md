@@ -104,6 +104,18 @@ python scraper.py --rescore-only
 # acquisition budget filter (opt-in; bounded pages/budget)
 python scraper.py --scrape-reference
 
+# Executable targeted collection (v3.1.3): read the canonical plan CSV and
+# collect ONLY its planned canonical project/segment targets.  No global
+# district discovery, no full acquisition scrape, paid AI disabled.  Rental
+# and dedicated unrestricted reference search run before detail-page requests;
+# the mandatory request budget counts every retry and extra page.  The first
+# run can be limited to the top five plans with --targeted-plan-limit 5.
+python scraper.py --execute-targeted-plan output/targeted_collection_plan.csv \
+  --request-budget 45 --targeted-plan-limit 5
+# Continue the remaining plan rows with the remaining aggregate budget.
+python scraper.py --execute-targeted-plan output/targeted_collection_plan.csv \
+  --request-budget 135
+
 # Recompute, inspect cached/selected detail pages and run selective DeepSeek
 # review when DEEPSEEK_API_KEY is available (no network if everything is cached)
 python scraper.py --rescore-only --verify-shortlist

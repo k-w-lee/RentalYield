@@ -58,6 +58,7 @@ import rent_proxy as rp
 import research_queue
 import score as score_mod
 import segments
+import targeted_collection
 import v3_pipeline
 
 log = logging.getLogger(__name__)
@@ -431,6 +432,14 @@ def create_state_schema(db_path: str) -> None:
         for column, definition in sale_migrations.items():
             if column not in _table_columns(conn, "sale_listings"):
                 conn.execute(f"ALTER TABLE sale_listings ADD COLUMN {column} {definition}")
+            # The separate reference table shares the listing-row upsert
+            # columns.  v3.1.2 production created it before the price
+            # correction columns existed and never wrote a reference row, so
+            # the missing-column error only appeared at first real use.
+            if column not in _table_columns(conn, "sale_reference_listings"):
+                conn.execute(
+                    f"ALTER TABLE sale_reference_listings ADD COLUMN {column} {definition}"
+                )
 
         state_migrations = {
             "coverage_status": "TEXT DEFAULT ''",
@@ -449,6 +458,17 @@ def create_state_schema(db_path: str) -> None:
         for column, definition in state_migrations.items():
             if column not in _table_columns(conn, "scrape_state"):
                 conn.execute(f"ALTER TABLE scrape_state ADD COLUMN {column} {definition}")
+
+        generation_migrations = {
+            "outcome": "TEXT DEFAULT ''",
+            "outcome_detail_json": "TEXT DEFAULT '{}'",
+            "completed_at": "TEXT DEFAULT ''",
+        }
+        for column, definition in generation_migrations.items():
+            if column not in _table_columns(conn, "collection_generations"):
+                conn.execute(
+                    f"ALTER TABLE collection_generations ADD COLUMN {column} {definition}"
+                )
 
         if old_state:
             old_rows = conn.execute(
@@ -604,17 +624,25 @@ def register_collection_generation(
         conn.close()
 
 
+GENERATION_OUTCOMES = (
+    "COMPLETE", "PARTIAL", "CAPPED", "FAILED", "BUDGET_EXHAUSTED",
+    "ACCESS_RESTRICTED",
+)
+
+
 def latest_collection_generation(
     db_path: str, purpose: str,
 ) -> dict[str, Any] | None:
     conn = sqlite3.connect(db_path)
     try:
         row = conn.execute(
-            "SELECT generation_id, started_at, scope, completed "
+            "SELECT generation_id, started_at, scope, completed, outcome "
             "FROM collection_generations WHERE purpose = ? "
             "ORDER BY started_at DESC LIMIT 1",
             (purpose,),
         ).fetchone()
+    except sqlite3.OperationalError:
+        row = None
     finally:
         conn.close()
     if not row:
@@ -622,6 +650,7 @@ def latest_collection_generation(
     return {
         "generation_id": row[0], "started_at": row[1],
         "scope": row[2] or "", "completed": bool(row[3]),
+        "outcome": row[4] or "",
     }
 
 
@@ -635,6 +664,117 @@ def mark_collection_generation_complete(
                 "UPDATE collection_generations SET completed = ? "
                 "WHERE generation_id = ?",
                 (int(completed), generation_id),
+            )
+    finally:
+        conn.close()
+
+
+def collection_generation_outcome(
+    db_path: str, generation_id: str, listing_type: str,
+    expected_targets: Any = None, *,
+    access_restricted: bool = False,
+    budget_exhausted: bool = False,
+) -> dict[str, Any]:
+    """Classify one collection generation from its actual target outcomes.
+
+    A generation is COMPLETE only when every target in the planned collection
+    scope has a terminal successful coverage row for this exact generation.
+    A run-level access denial or exhausted request budget is never reported as
+    completion.  The old ``not candidates`` test looked successful only by
+    accident because the processed list had been filtered in place.
+    """
+    expected = {
+        (str(state or "").strip(), str(area or "").strip())
+        for state, area in (expected_targets or [])
+    }
+    try:
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = [dict(row) for row in conn.execute(
+                "SELECT state, area_name, coverage_status, completed, "
+                "parsed_count FROM scrape_state "
+                "WHERE listing_type = ? AND collection_generation = ?",
+                (listing_type, generation_id),
+            )]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        rows = []
+    by_target = {
+        (str(row.get("state") or "").strip(), str(row.get("area_name") or "").strip()): row
+        for row in rows
+    }
+    missing = sorted(expected - set(by_target)) if expected else []
+    statuses = [
+        str(by_target[key].get("coverage_status") or "").upper()
+        for key in sorted(expected) if key in by_target
+    ] if expected else [
+        str(row.get("coverage_status") or "").upper() for row in rows
+    ]
+    success = {"COMPLETE", "CONFIRMED_ZERO_RESULT"}
+    counts = {
+        "expected_targets": len(expected),
+        "observed_targets": len(by_target),
+        "missing_targets": len(missing),
+        "complete_targets": sum(1 for value in statuses if value in success),
+        "capped_targets": sum(1 for value in statuses if value == "CAPPED"),
+        "failed_targets": sum(1 for value in statuses if value == "FAILED"),
+        "in_progress_targets": sum(
+            1 for value in statuses if value in {"", "IN_PROGRESS", "PARTIAL"}
+        ),
+    }
+    if access_restricted:
+        outcome = "ACCESS_RESTRICTED"
+    elif expected and not missing and statuses and all(
+        value in success for value in statuses
+    ):
+        outcome = "COMPLETE"
+    elif budget_exhausted:
+        outcome = "BUDGET_EXHAUSTED"
+    elif not expected or missing:
+        outcome = "PARTIAL"
+    elif counts["failed_targets"]:
+        outcome = "FAILED"
+    elif counts["capped_targets"]:
+        outcome = "CAPPED"
+    elif counts["in_progress_targets"]:
+        outcome = "PARTIAL"
+    else:
+        outcome = "COMPLETE" if statuses else "PARTIAL"
+    return {
+        "outcome": outcome,
+        "counts": counts,
+        "missing_targets": [
+            f"{state}::{area}" for state, area in missing
+        ],
+        "expected_targets": len(expected),
+        "listing_type": listing_type,
+        "generation_id": generation_id,
+    }
+
+
+def record_collection_generation_outcome(
+    db_path: str, generation_id: str, outcome: str,
+    detail: Mapping[str, Any] | None = None,
+) -> None:
+    """Persist an explicit outcome; only COMPLETE marks the generation done."""
+    outcome = str(outcome or "").upper()
+    if outcome not in GENERATION_OUTCOMES:
+        raise ValueError(f"unknown collection generation outcome: {outcome}")
+    conn = sqlite3.connect(db_path)
+    try:
+        with conn:
+            conn.execute(
+                "UPDATE collection_generations SET completed = ?, outcome = ?, "
+                "outcome_detail_json = ?, completed_at = ? "
+                "WHERE generation_id = ?",
+                (
+                    1 if outcome == "COMPLETE" else 0, outcome,
+                    json.dumps(dict(detail or {}), sort_keys=True, default=str),
+                    utc_now_iso() if outcome == "COMPLETE" else "",
+                    generation_id,
+                ),
             )
     finally:
         conn.close()
@@ -1038,6 +1178,10 @@ def parse_sale_listing_detailed(
         ).strip()
         identity_info = identity.project_identity({
             "project_name": project_name, "state": state,
+            # The portal's own listing_region is authoritative; the search
+            # scope state may be wrong for keyword areas configured in the
+            # other state (e.g. Sunway Geo Residence under Kuala_Lumpur).
+            "listing_region": region,
             "source_project_id": source_project_id,
         })
         layout_type = _sale_layout(title, bedrooms)
@@ -1609,34 +1753,92 @@ def scrape_sale_area(
 
 # ── Rent scraping ───────────────────────────────────────────────────────────
 
+def identity_reconciled_sale_rows(db_path: str) -> list[dict]:
+    """Load sale rows with authoritative geography and audited source aliases.
+
+    Collection target selection must use exactly the same canonical identity
+    as the pipeline (not the stale pre-alias IDs stored in the sale table).
+    ``conservative_source_aliases`` only merges one-to-one, single-name,
+    single-geography source groups; ambiguous IDs stay unresolved and
+    same-name projects in different states remain distinct.
+    """
+    rows = get_all_sale_listings(db_path)
+    for row in rows:
+        row["geographic_state"] = identity.geographic_state(row)
+        canonical = str(row.get("canonical_project_id") or "")
+        if row.get("source_project_id"):
+            # Keep lookup in the audited source-ID namespace so the mapping
+            # below can apply its one-to-one decision.
+            if not canonical.startswith("source::"):
+                row["canonical_project_id"] = identity.canonical_project_id(
+                    str(row.get("project_name") or ""),
+                    str(row.get("geographic_state") or ""),
+                    source_project_id=row.get("source_project_id"),
+                )
+        else:
+            desired = identity.canonical_project_id(
+                str(row.get("project_name") or ""),
+                str(row.get("geographic_state") or ""),
+            )
+            if desired != canonical:
+                if canonical:
+                    row["_identity_original_canonical_id"] = canonical
+                row["canonical_project_id"] = desired
+    identity.conservative_source_aliases(rows)
+    return rows
+
+
 def collect_unique_projects(db_path: str) -> list[dict]:
-    """Canonical sale projects, excluding marketing-copy 'titles'."""
-    conn = sqlite3.connect(db_path)
-    try:
-        rows = conn.execute(
-            "SELECT canonical_project_id, project_name, state, COUNT(*) AS n "
-            "FROM sale_listings WHERE TRIM(project_name) != '' "
-            "GROUP BY canonical_project_id, project_name, state ORDER BY n DESC"
-        ).fetchall()
-    finally:
-        conn.close()
-    projects = []
+    """Canonical sale projects, excluding marketing-copy 'titles'.
+
+    Identity is reconciled (authoritative portal geography + audited source-ID
+    aliases) *before* choosing rent-search targets.  This prevents a source-ID
+    and legacy alias of the same development from causing two network
+    collections, and prevents a wrong search-scope state from overriding the
+    portal's own listing_region.
+    """
+    rows = identity_reconciled_sale_rows(db_path)
+    grouped: dict[str, list[dict]] = {}
     skipped = 0
-    seen: set[str] = set()
-    for project_id, project_name, state, count in rows:
+    for row in rows:
+        project_name = str(row.get("project_name") or "").strip()
+        if not project_name:
+            continue
         if pgb.is_marketing_title(project_name):
             skipped += 1
             continue
-        canonical = project_id or identity.canonical_project_id(project_name, state)
-        if canonical in seen:
-            continue
-        seen.add(canonical)
+        canonical = str(row.get("canonical_project_id") or "")
+        if not canonical:
+            canonical = identity.canonical_project_id(
+                project_name, str(row.get("geographic_state") or ""),
+            )
+        grouped.setdefault(canonical, []).append(row)
+    projects: list[dict] = []
+    for canonical, group in grouped.items():
+        name_counts = Counter(
+            str(row.get("project_name") or "") for row in group
+        )
+        project_name = sorted(
+            name_counts.items(), key=lambda item: (-item[1], item[0]),
+        )[0][0]
+        state_counts = Counter(
+            str(row.get("geographic_state") or row.get("state") or "")
+            for row in group
+        )
+        state = sorted(
+            state_counts.items(), key=lambda item: (-item[1], item[0]),
+        )[0][0]
         projects.append({
             "project_name": project_name,
-            "state": state or "",
+            "state": state,
             "canonical_project_id": canonical,
-            "sale_listing_count": int(count or 0),
+            "sale_listing_count": len(group),
         })
+    projects.sort(key=lambda item: (
+        -int(item.get("sale_listing_count") or 0),
+        str(item.get("project_name") or ""),
+        str(item.get("canonical_project_id") or ""),
+    ))
     if skipped:
         log.info("Skipped %s marketing-title project names during rent search", skipped)
     return projects
@@ -1655,18 +1857,19 @@ def _project_rent_segment_shortage(
     if not canonical_project_id:
         return False
     try:
-        conn = sqlite3.connect(state_db)
-        conn.row_factory = sqlite3.Row
-        try:
-            rows = [dict(row) for row in conn.execute(
-                "SELECT * FROM sale_listings WHERE canonical_project_id = ? "
-                "OR project_name = ?",
-                (canonical_project_id, project_name),
-            )]
-        finally:
-            conn.close()
+        reconciled = identity_reconciled_sale_rows(state_db)
     except sqlite3.Error:
         return False
+    if canonical_project_id:
+        rows = [
+            row for row in reconciled
+            if str(row.get("canonical_project_id") or "") == str(canonical_project_id)
+        ]
+    else:
+        rows = [
+            row for row in reconciled
+            if str(row.get("project_name") or "") == str(project_name)
+        ]
     if not rows:
         return False
     groups: dict[str, list[dict[str, Any]]] = {}
@@ -3206,6 +3409,10 @@ def write_run_metadata(
         "qualified_properties": len(shortlist),
         "evidence_recovery": (v3_result or {}).get("evidence_recovery_summary") or {},
     }
+    if (v3_result or {}).get("targeted_collection") is not None:
+        metadata["targeted_collection"] = (
+            (v3_result or {}).get("targeted_collection") or {}
+        )
     metadata["evidence_recovery"] = (
         (v3_result or {}).get("evidence_recovery_summary") or {}
     )
@@ -3325,6 +3532,8 @@ def run_scraper(
     max_sale_pages_per_area: int | None = None,
     reference_max_pages: int | None = None,
     max_rent_projects: int | None = None,
+    execute_targeted_plan: str | None = None,
+    targeted_plan_limit: int | None = None,
 ) -> None:
     config = load_config()
     if (
@@ -3362,6 +3571,22 @@ def run_scraper(
         )
     if max_areas is not None and int(max_areas) <= 0:
         raise ValueError("--max-areas must be a positive integer")
+    targeted_mode = execute_targeted_plan is not None
+    if targeted_mode:
+        if rescore_only or dry_run or pilot or skip_sale or refresh_rent or \
+                scrape_reference or verify_shortlist or target_area or max_areas or \
+                max_sale_pages_per_area or reference_max_pages or max_rent_projects:
+            raise ValueError(
+                "--execute-targeted-plan is a standalone targeted collection "
+                "mode and cannot be combined with full-market, offline or "
+                "verification-only options"
+            )
+        if request_budget is None or int(request_budget) <= 0:
+            raise ValueError(
+                "--execute-targeted-plan requires a positive --request-budget"
+            )
+        if targeted_plan_limit is not None and int(targeted_plan_limit) <= 0:
+            raise ValueError("--targeted-plan-limit must be positive")
 
     if pilot:
         config = copy.deepcopy(config)
@@ -3406,6 +3631,15 @@ def run_scraper(
     )
     output_dir = output_dir or str(OUTPUT_DIR)
     output_path = Path(output_dir)
+    if targeted_mode:
+        # Targeted collection is deterministic acquisition only; no paid AI
+        # may be called even if a key is configured in the environment.
+        config = copy.deepcopy(config)
+        config.setdefault("verification", {}).setdefault("ai", {})[
+            "enabled"
+        ] = False
+        config["verification"]["ai"]["max_calls_per_run"] = 0
+        config["verification"]["ai"]["max_candidates_per_run"] = 0
     for database_path in (state_db, rent_db, history_db):
         Path(database_path).parent.mkdir(parents=True, exist_ok=True)
     output_path.mkdir(parents=True, exist_ok=True)
@@ -3459,7 +3693,33 @@ def run_scraper(
         and (budget is None or not budget.exhausted)
     )
     access_restricted = bool(portal_breaker.tripped)
-    sale_active = bool(not skip_sale and not rescore_only and network_allowed)
+    targeted_result: dict[str, Any] | None = None
+    if targeted_mode:
+        # Standalone targeted execution: no Phase A global district discovery,
+        # no Phase B full acquisition/reference scrape and no Phase C global
+        # rent refresh.  Only the canonical plan targets are processed.
+        # Migrate the existing schemas before the first write so legacy
+        # reference tables receive the shared listing-row columns.
+        create_state_schema(state_db)
+        rp.create_rent_cache_schema(rent_db)
+        targeted_result = targeted_collection.execute_targeted_plan(
+            execute_targeted_plan, config, scraper,
+            state_db=state_db, rent_db=rent_db, history_db=history_db,
+            breaker=portal_breaker, plan_limit=targeted_plan_limit,
+        )
+        access_restricted = bool(
+            access_restricted or targeted_result.get("access_restricted")
+        )
+        network_allowed = False
+        sale_active = False
+        log.info(
+            "Targeted collection finished: outcome=%s requests=%s/%s",
+            targeted_result.get("outcome"),
+            (targeted_result.get("request_budget") or {}).get("requests_used"),
+            (targeted_result.get("request_budget") or {}).get("max_requests"),
+        )
+    else:
+        sale_active = bool(not skip_sale and not rescore_only and network_allowed)
     if sale_active and not pilot:
         log.info("Phase A: discovering live district codes...")
         try:
@@ -3522,6 +3782,9 @@ def run_scraper(
         sale_generation = ""
         sale_generation_started = ""
         sale_scope = target_area or f"max_areas={max_areas or 'all'}"
+        # The actual planned scope is captured before the resume filter;
+        # ``candidates`` itself is not emptied during successful processing.
+        sale_planned_scope = list(candidates)
         if resume:
             generation_info = latest_collection_generation(state_db, "acquisition")
             if generation_info and str(generation_info.get("scope") or "") == sale_scope:
@@ -3592,8 +3855,18 @@ def run_scraper(
             log.info("  %s [%s]: %s listings parsed", area_name, state, count)
         progress.close()
         if sale_generation:
-            mark_collection_generation_complete(
-                state_db, sale_generation, not candidates and not access_restricted,
+            sale_outcome = collection_generation_outcome(
+                state_db, sale_generation, "sale", sale_planned_scope,
+                access_restricted=access_restricted,
+                budget_exhausted=bool(budget is not None and budget.exhausted),
+            )
+            record_collection_generation_outcome(
+                state_db, sale_generation, sale_outcome["outcome"], sale_outcome,
+            )
+            log.info(
+                "Sale collection generation %s outcome: %s (%s)",
+                sale_generation, sale_outcome["outcome"],
+                json.dumps(sale_outcome["counts"], sort_keys=True),
             )
     elif not rescore_only and not skip_sale:
         log.info("Sale scrape skipped: no network client or request budget.")
@@ -3626,6 +3899,7 @@ def run_scraper(
             reference_candidates = reference_candidates[:max_areas]
         reference_generation = ""
         reference_generation_started = ""
+        reference_planned_scope = list(reference_candidates)
         if resume:
             generation_info = latest_collection_generation(
                 state_db, "market_reference",
@@ -3675,8 +3949,20 @@ def run_scraper(
                 )
                 break
         if reference_generation:
-            mark_collection_generation_complete(
-                state_db, reference_generation, not access_restricted,
+            reference_outcome = collection_generation_outcome(
+                state_db, reference_generation, "sale_reference",
+                reference_planned_scope,
+                access_restricted=access_restricted,
+                budget_exhausted=bool(budget is not None and budget.exhausted),
+            )
+            record_collection_generation_outcome(
+                state_db, reference_generation, reference_outcome["outcome"],
+                reference_outcome,
+            )
+            log.info(
+                "Reference collection generation %s outcome: %s (%s)",
+                reference_generation, reference_outcome["outcome"],
+                json.dumps(reference_outcome["counts"], sort_keys=True),
             )
 
     create_state_schema(state_db)
@@ -3733,19 +4019,26 @@ def run_scraper(
 
     log.info("Phase D/E: scoring, ranking and writing outputs...")
     scored, unscored = calculate_all_metrics(state_db, config, rent_db=rent_db)
-    execution_mode = "RESCORE_ONLY" if rescore_only else (
-        "PILOT" if pilot else (
-            "RENT_ONLY" if skip_sale else (
-                "PARTIAL_REFRESH" if (target_area or max_areas) else "FULL_REFRESH"
+    if targeted_mode:
+        execution_mode = "TARGETED_REFRESH"
+    else:
+        execution_mode = "RESCORE_ONLY" if rescore_only else (
+            "PILOT" if pilot else (
+                "RENT_ONLY" if skip_sale else (
+                    "PARTIAL_REFRESH" if (target_area or max_areas) else "FULL_REFRESH"
+                )
             )
         )
-    )
     run_started_at = utc_now_iso()
     v3_result = v3_pipeline.process_v3(
         scored, unscored, config,
         state_db=state_db, rent_db=rent_db,
-        history_db=history_db, scraper=scraper,
-        verify_shortlist=verify_shortlist, rescore_only=rescore_only,
+        history_db=history_db,
+        # Targeted collection is complete before this deterministic pass; it
+        # must not spend any more network requests or reach the paid-AI path.
+        scraper=None if targeted_mode else scraper,
+        verify_shortlist=False if targeted_mode else verify_shortlist,
+        rescore_only=rescore_only,
         run_id=history_mod.new_run_id(),
         snapshot_date=history_mod.snapshot_date_today(),
         started_at=run_started_at,
@@ -3755,9 +4048,20 @@ def run_scraper(
             else ""
         ),
         collection_scope=(
-            target_area or (f"max_areas={max_areas}" if max_areas else "all")
+            f"targeted:{Path(str(execute_targeted_plan)).name}"
+            if targeted_mode else (
+                target_area or (f"max_areas={max_areas}" if max_areas else "all")
+            )
         ),
     )
+    if targeted_result is not None:
+        targeted_collection.apply_queue_gaps(
+            targeted_result, v3_result.get("research_queue_rows") or [],
+        )
+        v3_result["targeted_collection"] = targeted_result
+        targeted_collection.write_targeted_collection_artifacts(
+            output_path, targeted_result,
+        )
     shortlist = v3_result["shortlist"]
     all_final_rows = v3_result["scored"] + v3_result["unscored"]
     recovery_artifacts = evidence_recovery.write_recovery_artifacts(
@@ -4034,6 +4338,7 @@ def run_scraper(
     release_status = "FULL_REFRESH_PARTIAL"
     if (
         not rescore_only
+        and not targeted_mode
         and not access_restricted
         and str(v3_result.get("evidence_completeness") or "").startswith("COMPLETE")
         and v3_result.get("evidence_coverage") == "ADEQUATE"
@@ -4096,6 +4401,14 @@ def main() -> None:
                         help="Bound reference pages per area")
     parser.add_argument("--max-rent-projects", type=int, default=None,
                         help="Bound the number of projects refreshed for rent")
+    parser.add_argument("--execute-targeted-plan", type=str, default=None,
+                        metavar="PATH",
+                        help="Execute only the canonical targeted collection "
+                             "plan CSV (no global discovery/full acquisition); "
+                             "requires --request-budget")
+    parser.add_argument("--targeted-plan-limit", type=int, default=None,
+                        help="Execute only the first N ranked rows of the "
+                             "targeted plan (used for the initial 5-segment batch)")
     parser.add_argument("--verbose", "-v", action="store_true",
                         help="Verbose debug logging")
     args = parser.parse_args()
@@ -4122,6 +4435,32 @@ def main() -> None:
             parser.error(f"{name} must be positive")
     if args.pilot and args.request_budget is not None and args.request_budget <= 0:
         parser.error("pilot --request-budget must be positive")
+    if args.targeted_plan_limit is not None and args.targeted_plan_limit <= 0:
+        parser.error("--targeted-plan-limit must be positive")
+    if args.execute_targeted_plan:
+        conflict_names = [
+            name for name, active in (
+                ("--rescore-only", args.rescore_only),
+                ("--dry-run", args.dry_run),
+                ("--pilot", args.pilot),
+                ("--skip-sale", args.skip_sale),
+                ("--refresh-rent", args.refresh_rent),
+                ("--scrape-reference", args.scrape_reference),
+                ("--verify-shortlist", args.verify_shortlist),
+                ("--area", args.area),
+                ("--max-areas", args.max_areas),
+                ("--max-sale-pages-per-area", args.max_sale_pages_per_area),
+                ("--reference-max-pages", args.reference_max_pages),
+                ("--max-rent-projects", args.max_rent_projects),
+            ) if active
+        ]
+        if conflict_names:
+            parser.error(
+                "--execute-targeted-plan cannot be combined with "
+                + ", ".join(conflict_names)
+            )
+        if args.request_budget is None or args.request_budget <= 0:
+            parser.error("--execute-targeted-plan requires positive --request-budget")
 
     env_utils.load_dotenv(PROJECT_ROOT / ".env")
     logging.basicConfig(
@@ -4151,6 +4490,8 @@ def main() -> None:
             max_sale_pages_per_area=args.max_sale_pages_per_area,
             reference_max_pages=args.reference_max_pages,
             max_rent_projects=args.max_rent_projects,
+            execute_targeted_plan=args.execute_targeted_plan,
+            targeted_plan_limit=args.targeted_plan_limit,
         )
     except KeyboardInterrupt:
         log.info("Interrupted by user")

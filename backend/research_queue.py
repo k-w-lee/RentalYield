@@ -38,6 +38,10 @@ QUEUE_COLUMNS = [
     "Independent Sale Unit Count",
     "Data-Integrity-Valid Sale Units",
     "Supported Reference Count",
+    "Dedicated Unrestricted Reference Count",
+    "Transaction Reference Count",
+    "Unrestricted Reference Count",
+    "Unrestricted Reference Gap",
     "Compatible Rental Evidence Count",
     "Matched Detail Evidence Count",
     "Evidence Missing",
@@ -122,6 +126,33 @@ def _supported_reference_units(rows: list[Mapping[str, Any]]) -> set[str]:
         _unit_key(row) for row in rows
         if str(row.get("price_reference_status") or "").upper() == "SUPPORTED"
     }
+
+
+def _dedicated_unrestricted_reference_units(rows: list[Mapping[str, Any]]) -> set[str]:
+    """Units whose independent reference pool includes dedicated unrestricted asking."""
+    out: set[str] = set()
+    for row in rows:
+        if str(row.get("price_reference_status") or "").upper() != "SUPPORTED":
+            continue
+        if str(row.get("reference_evidence_kind") or "").lower() == "transaction":
+            continue
+        dedicated = _num(row.get("reference_source_dedicated_count")) or 0
+        unrestricted = bool(row.get("reference_source_unrestricted_coverage"))
+        if dedicated > 0 or unrestricted:
+            out.add(_unit_key(row))
+    return out
+
+
+def _transaction_reference_units(rows: list[Mapping[str, Any]]) -> set[str]:
+    """Units backed by an actual (retained) transaction reference population."""
+    out: set[str] = set()
+    for row in rows:
+        if str(row.get("price_reference_status") or "").upper() != "SUPPORTED":
+            continue
+        transactions = _num(row.get("reference_source_transaction_count")) or 0
+        if str(row.get("reference_evidence_kind") or "").lower() == "transaction" or transactions > 0:
+            out.add(_unit_key(row))
+    return out
 
 
 def _compatible_rental_units(rows: list[Mapping[str, Any]]) -> set[str]:
@@ -352,6 +383,7 @@ def required_monthly_rent(
 
 def _evidence_missing(
     *, total_units: int, valid_units: int, supported_reference_units: int,
+    unrestricted_reference_units: int,
     compatible_rent_units: int, matched_detail_units: int, min_units: int,
     min_rentals: int, min_unit_rent_comps: int,
 ) -> str:
@@ -367,6 +399,11 @@ def _evidence_missing(
             f"units with supported independent price reference "
             f"{supported_reference_units}/{min_units}"
         )
+    if unrestricted_reference_units < min_units:
+        parts.append(
+            "units with dedicated unrestricted asking-price or actual "
+            f"transaction reference {unrestricted_reference_units}/{min_units}"
+        )
     if matched_detail_units < min_units:
         parts.append(
             f"units with mandatory detail evidence {matched_detail_units}/{min_units}"
@@ -378,6 +415,7 @@ def _evidence_missing(
 
 def _next_action(
     *, compatible_rent_units: int, supported_reference_units: int,
+    unrestricted_reference_units: int,
     matched_detail_units: int, valid_units: int, total_units: int,
     min_units: int, min_rentals: int, row_count: int,
 ) -> str:
@@ -387,11 +425,11 @@ def _next_action(
             f"collect {max(0, min_rentals - compatible_rent_units)} more independent "
             "compatible whole-unit explicit-monthly rental observation(s) for this segment"
         )
-    if supported_reference_units < min_units:
+    if unrestricted_reference_units < min_units:
         actions.append(
-            f"collect {max(0, min_units - supported_reference_units)} more unit-level "
-            "supported independent asking-price reference(s); only dedicated unrestricted "
-            "reference observations can close the source-population gap"
+            f"collect {max(0, min_units - unrestricted_reference_units)} more unit-level "
+            "dedicated unrestricted asking-price reference(s) or actual transaction "
+            "evidence; acquisition-budget-filtered references do not close this gap"
         )
     if matched_detail_units < min_units:
         actions.append(
@@ -463,6 +501,9 @@ def build_research_queue(
         fresh_units = _fresh_units(rows)
         identity_units = {_unit_key(row) for row in rows if _identity_ok(row)}
         supported_ref = _supported_reference_units(rows)
+        dedicated_unrestricted_ref = _dedicated_unrestricted_reference_units(rows)
+        transaction_ref = _transaction_reference_units(rows)
+        unrestricted_ref = dedicated_unrestricted_ref | transaction_ref
         compatible_rent = _compatible_rental_units(rows)
         detail_units = _matched_detail_units(rows)
         fresh_detail_units = _fresh_matched_detail_units(rows)
@@ -534,6 +575,7 @@ def build_research_queue(
         evidence_missing = _evidence_missing(
             total_units=total_units, valid_units=len(valid_units),
             supported_reference_units=len(supported_ref),
+            unrestricted_reference_units=len(unrestricted_ref),
             compatible_rent_units=len(compatible_rent),
             matched_detail_units=len(detail_units),
             min_units=min_units, min_rentals=min_rentals,
@@ -542,6 +584,7 @@ def build_research_queue(
         next_action = _next_action(
             compatible_rent_units=len(compatible_rent),
             supported_reference_units=len(supported_ref),
+            unrestricted_reference_units=len(unrestricted_ref),
             matched_detail_units=len(detail_units),
             valid_units=len(valid_units), total_units=total_units,
             min_units=min_units, min_rentals=min_rentals,
@@ -565,6 +608,10 @@ def build_research_queue(
             "Independent Sale Unit Count": total_units,
             "Data-Integrity-Valid Sale Units": len(valid_units),
             "Supported Reference Count": len(supported_ref),
+            "Dedicated Unrestricted Reference Count": len(dedicated_unrestricted_ref),
+            "Transaction Reference Count": len(transaction_ref),
+            "Unrestricted Reference Count": len(unrestricted_ref),
+            "Unrestricted Reference Gap": max(0, min_units - len(unrestricted_ref)),
             "Compatible Rental Evidence Count": len(compatible_rent),
             "Matched Detail Evidence Count": len(detail_units),
             "Evidence Missing": evidence_missing,
@@ -615,7 +662,7 @@ def build_research_queue(
             "_planning": {
                 "detail_gap": max(0, min_units - len(detail_units)),
                 "rental_gap": max(0, min_rentals - len(compatible_rent)),
-                "reference_gap": max(0, min_units - len(supported_ref)),
+                "reference_gap": max(0, min_units - len(unrestricted_ref)),
                 "request_budget_per_segment": request_budget,
                 "max_detail_pages_per_segment": max_detail,
             },
@@ -648,15 +695,19 @@ def build_targeted_collection_plan(
             continue
         planning = row.get("_planning") or {}
         budget = int(planning.get("request_budget_per_segment") or 8)
+        rental_requests = min(
+            2 if int(planning.get("rental_gap") or 0) else 0, budget,
+        )
+        remaining = max(0, budget - rental_requests)
+        reference_requests = min(
+            2 if int(planning.get("reference_gap") or 0) else 0, remaining,
+        )
+        remaining -= reference_requests
         detail_requests = min(
             int(planning.get("detail_gap") or 0),
             int(planning.get("max_detail_pages_per_segment") or 5),
-            budget,
+            remaining,
         )
-        remaining = max(0, budget - detail_requests)
-        reference_requests = min(2 if int(planning.get("reference_gap") or 0) else 0, remaining)
-        remaining -= reference_requests
-        rental_requests = min(2 if int(planning.get("rental_gap") or 0) else 0, remaining)
         plan.append({
             "Plan Rank": rank,
             "Canonical Project ID": row.get("Canonical Project ID"),
@@ -675,7 +726,7 @@ def build_targeted_collection_plan(
             "Collection Scope": "ONE_CANONICAL_SEGMENT_ONLY",
             "Network Permission Required": "yes",
             "Release Status Until Completion": "FULL_REFRESH_PARTIAL",
-            "Stop Rule": "stop on 3 consecutive HTTP 403 responses (ACCESS_RESTRICTED)",
+            "Stop Rule": "stop on a blocking access response (shared breaker trips after 3 consecutive HTTP 403 responses) and on budget exhaustion",
         })
     return plan
 
