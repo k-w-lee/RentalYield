@@ -323,6 +323,30 @@ def validate_config(config: Mapping[str, Any]) -> None:
         dq.get("rent_price_disagreement_min_rm", 200),
         "data_quality.rent_price_disagreement_min_rm",
     )
+    if float(scraper.get("rent_cache_ttl_days", 31)) > float(
+        dq.get("max_rent_age_days", 30)
+    ):
+        raise ValueError(
+            "scraper.rent_cache_ttl_days cannot exceed "
+            "data_quality.max_rent_age_days"
+        )
+    breaker = scraper.get("portal_access_circuit_breaker") or {}
+    if not isinstance(breaker, Mapping):
+        raise ValueError("scraper.portal_access_circuit_breaker must be a mapping")
+    _positive(
+        breaker.get("consecutive_403_threshold", 3),
+        "scraper.portal_access_circuit_breaker.consecutive_403_threshold",
+    )
+    status_codes = breaker.get("status_codes", [403])
+    if not isinstance(status_codes, list) or not status_codes:
+        raise ValueError(
+            "scraper.portal_access_circuit_breaker.status_codes must be a non-empty list"
+        )
+    for code in status_codes:
+        if not isinstance(code, int) or not 100 <= code <= 599:
+            raise ValueError(
+                "scraper.portal_access_circuit_breaker.status_codes must be HTTP codes"
+            )
 
     rent_matching = _section(config, "rent_matching")
     _percent(rent_matching.get("area_tolerance_pct"), "rent_matching.area_tolerance_pct")
@@ -457,6 +481,30 @@ def validate_config(config: Mapping[str, Any]) -> None:
         score_thresholds["building_quality_max_year"]
     ):
         raise ValueError("scoring building quality year bounds are contradictory")
+
+    research_queue = _section(config, "research_queue")
+    rq_weights = research_queue.get("weights", {})
+    if not isinstance(rq_weights, Mapping):
+        raise ValueError("research_queue.weights must be a mapping")
+    required_weights = {
+        "evidence_readiness",
+        "independent_usable_sale_unit_coverage",
+        "existing_compatible_evidence_availability",
+        "freshness_identity_quality",
+        "acquisition_budget_suitability",
+    }
+    if set(rq_weights) != required_weights:
+        raise ValueError(
+            "research_queue.weights must define exactly the five documented components"
+        )
+    total_weight = sum(_non_negative(v, f"research_queue.weights.{k}")
+                       for k, v in rq_weights.items())
+    if abs(total_weight - 1.0) > 1e-6:
+        raise ValueError("research_queue.weights must sum to 1.0")
+    _positive(
+        research_queue.get("target_segment_count", 20),
+        "research_queue.target_segment_count",
+    )
 
 
 def configuration_hash(config: Mapping[str, Any]) -> str:

@@ -1,60 +1,60 @@
 area_name,state,district_code,qualified_sale_listings,completed,last_page,total_pages,scraped_at,coverage_status,expected_pages,pages_fetched,reported_result_count,parsed_count,rejected_count_json,search_param_hash,observation_at
-Ampang,Kuala_Lumpur,zbpv1,505,yes,26,26,2026-05-18 16:16:27,,0,0,0,0,{},,
-Bandar Menjalara,Kuala_Lumpur,4e6kw,205,yes,11,11,2026-05-18 16:16:37,,0,0,0,0,{},,
-Bandar Tasik Selatan,Kuala_Lumpur,(keyword),0,no,,,,,,,,,{},,
-Bangsar,Kuala_Lumpur,av65k,158,yes,8,8,2026-05-19 18:31:44,,0,0,0,0,{},,
-Batu,Kuala_Lumpur,roix4,69,yes,4,4,2026-05-19 18:31:47,,0,0,0,0,{},,
-Batu Caves,Kuala_Lumpur,11rvn,344,yes,18,18,2026-05-19 18:31:59,,0,0,0,0,{},,
-Brickfields,Kuala_Lumpur,fh927,107,yes,6,6,2026-05-19 18:32:04,,0,0,0,0,{},,
-Bukit Jalil,Kuala_Lumpur,ijzo5,1730,yes,87,87,2026-05-19 18:33:07,,0,0,0,0,{},,
-Bukit Kiara,Kuala_Lumpur,d6i3r,13,yes,1,1,2026-05-19 18:33:08,,0,0,0,0,{},,
-Bukit Tunku (Kenny Hills),Kuala_Lumpur,(keyword),0,no,,,,,,,,,{},,
-Cheras,Kuala_Lumpur,ku7cq,2222,yes,112,112,2026-05-19 18:34:32,,0,0,0,0,{},,
-Damansara Heights,Kuala_Lumpur,f3k46,56,yes,3,3,2026-05-19 18:34:35,,0,0,0,0,{},,
-Desa Parkcity,Kuala_Lumpur,eqs5n,80,yes,5,5,2026-05-19 17:40:55,,0,0,0,0,{},,
-Desa Petaling,Kuala_Lumpur,(keyword),0,no,,,,,,,,,{},,
-Dutamas,Kuala_Lumpur,2k4qk,324,yes,17,17,2026-05-19 18:34:49,,0,0,0,0,{},,
-Gombak,Kuala_Lumpur,(keyword),0,no,,,,,,,,,{},,
-Hulu Kelang,Kuala_Lumpur,(keyword),0,no,,,,,,,,,{},,
-Jalan Ipoh,Kuala_Lumpur,28ruu,253,yes,13,13,2026-05-19 18:35:07,,0,0,0,0,{},,
-Jalan Klang Lama (Old Klang Road),Kuala_Lumpur,15jqp,1717,yes,87,87,2026-05-19 18:36:10,,0,0,0,0,{},,
-Jalan Kuching,Kuala_Lumpur,t49fq,261,yes,14,14,2026-05-19 18:36:20,,0,0,0,0,{},,
-Jinjang,Kuala_Lumpur,(keyword),0,no,,,,,,,,,{},,
-Kampung Kerinchi (Bangsar South),Kuala_Lumpur,3hrks,570,yes,29,29,2026-05-19 18:36:44,,0,0,0,0,{},,
-Kepong,Kuala_Lumpur,(keyword),0,no,,,,,,,,,{},,
-Keramat,Kuala_Lumpur,9vnxt,50,yes,3,3,2026-05-19 18:36:50,,0,0,0,0,{},,
-KL City Centre,Kuala_Lumpur,kpycl,1862,yes,94,94,2026-05-19 18:37:59,,0,0,0,0,{},,
-KL Eco City,Kuala_Lumpur,(keyword),0,no,,,,,,,,,{},,
-Kl Sentral,Kuala_Lumpur,zbs4q,95,yes,5,5,2026-05-19 18:38:06,,0,0,0,0,{},,
-Kuala Lumpur,Kuala_Lumpur,(keyword),0,no,,,,,,,,,{},,
-Kuchai Lama,Kuala_Lumpur,appqg,490,yes,25,25,2026-05-19 18:38:28,,0,0,0,0,{},,
-Mid Valley City,Kuala_Lumpur,(keyword),0,no,,,,,,,,,{},,
-Mont Kiara,Kuala_Lumpur,q9qzw,624,yes,32,32,2026-05-19 18:38:54,,0,0,0,0,{},,
-Pantai,Kuala_Lumpur,(keyword),0,no,,,,,,,,,{},,
-Salak Selatan,Kuala_Lumpur,(keyword),0,no,,,,,,,,,{},,
-Salak South,Kuala_Lumpur,(keyword),0,no,,,,,,,,,{},,
-Segambut,Kuala_Lumpur,tr890,659,yes,34,34,2026-05-19 18:39:28,,0,0,0,0,{},,
-Sentul,Kuala_Lumpur,evxyj,758,yes,38,38,2026-05-19 18:39:55,,0,0,0,0,{},,
-Seputeh,Kuala_Lumpur,u27eo,110,yes,6,6,2026-05-19 18:40:00,,0,0,0,0,{},,
-Setapak,Kuala_Lumpur,op878,1512,yes,76,76,2026-05-19 18:40:53,,0,0,0,0,{},,
-Setiawangsa,Kuala_Lumpur,(keyword),0,no,,,,,,,,,{},,
-Sri Hartamas,Kuala_Lumpur,(keyword),0,no,,,,,,,,,{},,
-Sri Petaling,Kuala_Lumpur,(keyword),0,no,,,,,,,,,{},,
-Sungai Besi,Kuala_Lumpur,(keyword),0,no,,,,,,,,,{},,
-Sungai Penchala,Kuala_Lumpur,(keyword),0,no,,,,,,,,,{},,
-Sunway Spk,Kuala_Lumpur,(keyword),0,no,,,,,,,,,{},,
-Taman Desa,Kuala_Lumpur,(keyword),0,no,,,,,,,,,{},,
-Taman Tun Dr Ismail,Kuala_Lumpur,(keyword),0,no,,,,,,,,,{},,
-Titiwangsa,Kuala_Lumpur,(keyword),0,no,,,,,,,,,{},,
-Ulu Kelang,Kuala_Lumpur,i747e,168,yes,9,9,2026-05-19 18:41:35,,0,0,0,0,{},,
-Wangsa Maju,Kuala_Lumpur,8810u,700,yes,36,36,2026-05-19 18:42:00,,0,0,0,0,{},,
-Ampang,Selangor,(keyword),0,no,,,,,,,,,{},,
-Ara Damansara,Selangor,662zm,502,yes,26,26,2026-05-19 18:42:19,,0,0,0,0,{},,
-Bagan Nakhoda Omar,Selangor,(keyword),0,no,,,,,,,,,{},,
-Balakong,Selangor,(keyword),0,no,,,,,,,,,{},,
-Bandar Baru Bangi,Selangor,(keyword),0,no,,,,,,,,,{},,
-Bandar Kinrara,Selangor,mlvqy,250,yes,13,13,2026-05-19 18:42:38,,0,0,0,0,{},,
-Bandar Sri Damansara,Selangor,muy33,256,yes,13,13,2026-05-19 18:42:48,,0,0,0,0,{},,
+Ampang,Kuala_Lumpur,zbpv1,528,yes,27,27,2026-12-16T17:03:08Z,COMPLETE,27,27,528,528,{},699f6e1af39ee2a3,2026-12-16T17:03:08Z
+Bandar Menjalara,Kuala_Lumpur,4e6kw,312,no,6,10,2026-12-16T17:12:06Z,CAPPED,10,1,183,20,{},f069094744aa2eb0,2026-12-16T17:12:06Z
+Bandar Tasik Selatan,Kuala_Lumpur,(keyword),3,yes,1,1,2026-12-16T17:03:25Z,COMPLETE,1,1,3,3,{},c3ee6df2d1746bd9,2026-12-16T17:03:25Z
+Bangsar,Kuala_Lumpur,av65k,254,yes,13,13,2026-12-16T17:04:03Z,COMPLETE,13,13,260,260,{},a21f81ccef716116,2026-12-16T17:04:03Z
+Batu,Kuala_Lumpur,roix4,167,yes,9,9,2026-12-16T17:04:28Z,COMPLETE,9,9,167,167,{},44a277a8dba7fe90,2026-12-16T17:04:28Z
+Batu Caves,Kuala_Lumpur,j16mu,195,yes,10,10,2026-12-16T17:04:58Z,COMPLETE,10,10,195,195,{},f49390cd4be0df21,2026-12-16T17:04:58Z
+Brickfields,Kuala_Lumpur,fh927,213,no,6,8,2026-12-16T17:12:06Z,CAPPED,8,1,145,20,{},2f9c52ae311d384a,2026-12-16T17:12:06Z
+Bukit Jalil,Kuala_Lumpur,ijzo5,2846,no,66,100,2026-12-16T17:12:06Z,CAPPED,100,57,1991,1139,{},32c603de5da0a4f9,2026-12-16T17:12:06Z
+Bukit Kiara,Kuala_Lumpur,d6i3r,68,no,3,19,2026-12-16T17:12:15Z,CAPPED,19,3,364,60,{},6f896001fa93dc04,2026-12-16T17:12:15Z
+Bukit Tunku (Kenny Hills),Kuala_Lumpur,(keyword),3,yes,1,1,2026-12-16T17:12:17Z,COMPLETE,1,1,3,3,{},fe6eb256c638dee1,2026-12-16T17:12:17Z
+Cheras,Kuala_Lumpur,ku7cq,2269,no,3,123,2026-12-16T17:12:26Z,CAPPED,123,3,2446,60,{},596d44df2255bca6,2026-12-16T17:12:26Z
+Damansara Heights,Kuala_Lumpur,f3k46,104,no,3,4,2026-12-16T17:12:34Z,CAPPED,4,3,62,60,{},82538b98dabaad52,2026-12-16T17:12:34Z
+Desa Parkcity,Kuala_Lumpur,eqs5n,139,no,3,5,2026-12-16T17:12:43Z,CAPPED,5,3,87,60,{},dcad88fe9b9ae522,2026-12-16T17:12:43Z
+Desa Petaling,Kuala_Lumpur,(keyword),1,yes,1,1,2026-12-16T17:12:45Z,COMPLETE,1,1,1,1,{},559bbf4dbfbb7f95,2026-12-16T17:12:45Z
+Dutamas,Kuala_Lumpur,2k4qk,376,no,3,13,2026-12-16T17:12:53Z,CAPPED,13,3,253,60,{},2fb8ed712d6efa86,2026-12-16T17:12:53Z
+Gombak,Kuala_Lumpur,(keyword),60,no,3,21,2026-12-16T17:13:02Z,CAPPED,21,3,413,60,{},947fc70dfb7b727e,2026-12-16T17:13:02Z
+Hulu Kelang,Kuala_Lumpur,i747e,59,no,3,12,2026-12-16T17:13:10Z,CAPPED,12,3,221,59,"{""area_missing"": 1}",273817a61fbd6f1c,2026-12-16T17:13:10Z
+Jalan Ipoh,Kuala_Lumpur,28ruu,306,no,3,37,2026-12-16T17:13:19Z,CAPPED,37,3,730,60,{},3b7fb7e73d4a0780,2026-12-16T17:13:19Z
+Jalan Klang Lama (Old Klang Road),Kuala_Lumpur,15jqp,1771,no,3,95,2026-12-16T17:13:28Z,CAPPED,95,3,1889,60,{},3e868ace8ec124ef,2026-12-16T17:13:28Z
+Jalan Kuching,Kuala_Lumpur,t49fq,306,no,3,16,2026-12-16T17:13:36Z,CAPPED,16,3,305,60,{},28d577d6ef197fa9,2026-12-16T17:13:36Z
+Jinjang,Kuala_Lumpur,(keyword),60,no,3,6,2026-12-16T17:13:44Z,CAPPED,6,3,118,60,{},76d4a302e30de171,2026-12-16T17:13:44Z
+Kampung Kerinchi (Bangsar South),Kuala_Lumpur,3hrks,623,no,3,36,2026-12-16T17:13:53Z,CAPPED,36,3,719,60,{},4bd188340f388b28,2026-12-16T17:13:53Z
+Kepong,Kuala_Lumpur,(keyword),60,no,3,90,2026-12-16T17:14:01Z,CAPPED,90,3,1791,60,{},4066b45134f87c02,2026-12-16T17:14:01Z
+Keramat,Kuala_Lumpur,9vnxt,109,no,3,4,2026-12-16T17:14:09Z,CAPPED,4,3,67,60,{},90842eb93c4739ee,2026-12-16T17:14:09Z
+KL City Centre,Kuala_Lumpur,kpycl,1908,no,3,111,2026-12-16T17:14:18Z,CAPPED,111,3,2220,60,{},05f989673c0d123d,2026-12-16T17:14:18Z
+KL Eco City,Kuala_Lumpur,jzhyc,40,yes,2,2,2026-12-16T17:14:24Z,COMPLETE,2,2,40,40,{},78164b587f4a9a6d,2026-12-16T17:14:24Z
+Kl Sentral,Kuala_Lumpur,zbs4q,146,no,3,8,2026-12-16T17:14:34Z,CAPPED,8,3,159,60,{},32941646dd5b2cb8,2026-12-16T17:14:34Z
+Kuala Lumpur,Kuala_Lumpur,s1kqz,60,no,3,7,2026-12-16T17:14:43Z,CAPPED,7,3,140,60,{},e5614c5a0f98af6b,2026-12-16T17:14:43Z
+Kuchai Lama,Kuala_Lumpur,appqg,537,no,3,49,2026-12-16T17:14:52Z,CAPPED,49,3,971,60,{},2687bd59873bac19,2026-12-16T17:14:52Z
+Mid Valley City,Kuala_Lumpur,20ada,1,yes,1,1,2026-12-16T17:14:54Z,COMPLETE,1,1,2,1,"{""price_semantics_not_whole_unit_sale_price"": 1}",21749b6fc8a2d3f1,2026-12-16T17:14:54Z
+Mont Kiara,Kuala_Lumpur,q9qzw,671,no,3,40,2026-12-16T17:15:04Z,CAPPED,40,3,789,59,"{""price_semantics_not_whole_unit_sale_price"": 1}",127a0d22274dc9e6,2026-12-16T17:15:04Z
+Pantai,Kuala_Lumpur,(keyword),60,no,3,49,2026-12-16T17:15:12Z,CAPPED,49,3,967,60,{},5d2efb5ea80abfe3,2026-12-16T17:15:12Z
+Salak Selatan,Kuala_Lumpur,(keyword),60,no,3,12,2026-12-16T17:15:21Z,CAPPED,12,3,231,60,{},6cfbd7db1bbde8dd,2026-12-16T17:15:21Z
+Salak South,Kuala_Lumpur,45vsg,60,no,3,7,2026-12-16T17:15:29Z,CAPPED,7,3,124,60,{},13ebfc9a5eaec25d,2026-12-16T17:15:29Z
+Segambut,Kuala_Lumpur,tr890,712,no,3,49,2026-12-16T17:15:38Z,CAPPED,49,3,971,60,{},deb85cbb70c2bac2,2026-12-16T17:15:38Z
+Sentul,Kuala_Lumpur,evxyj,808,no,3,40,2026-12-16T17:15:46Z,CAPPED,40,3,781,60,{},f509bf5af036b93f,2026-12-16T17:15:46Z
+Seputeh,Kuala_Lumpur,u27eo,164,no,3,10,2026-12-16T17:15:55Z,CAPPED,10,3,188,60,{},f4d88cfc79f6a129,2026-12-16T17:15:55Z
+Setapak,Kuala_Lumpur,op878,1566,no,3,67,2026-12-16T17:16:03Z,CAPPED,67,3,1322,60,{},9d51f4a6be6aef70,2026-12-16T17:16:03Z
+Setiawangsa,Kuala_Lumpur,(keyword),60,no,3,9,2026-12-16T17:16:11Z,CAPPED,9,3,161,60,{},743f24466a1fb632,2026-12-16T17:16:11Z
+Sri Hartamas,Kuala_Lumpur,(keyword),60,no,3,11,2026-12-16T17:16:20Z,CAPPED,11,3,212,60,{},c867294357086f0b,2026-12-16T17:16:20Z
+Sri Petaling,Kuala_Lumpur,(keyword),60,no,3,13,2026-12-16T17:16:28Z,CAPPED,13,3,256,60,{},69a1a84e0551de20,2026-12-16T17:16:28Z
+Sungai Besi,Kuala_Lumpur,zeaie,60,no,3,19,2026-12-16T17:16:37Z,CAPPED,19,3,372,60,{},23086bc598140511,2026-12-16T17:16:37Z
+Sungai Penchala,Kuala_Lumpur,(keyword),0,yes,1,0,2026-12-16T17:16:39Z,CONFIRMED_ZERO_RESULT,0,1,0,0,{},9643ca55736947e4,2026-12-16T17:16:39Z
+Sunway Spk,Kuala_Lumpur,05blf,60,no,3,12,2026-12-16T17:16:48Z,CAPPED,12,3,228,60,{},a96d72baba58427e,2026-12-16T17:16:48Z
+Taman Desa,Kuala_Lumpur,(keyword),0,no,1,0,2026-12-16T17:17:34Z,FAILED,0,0,0,0,{},ba2aee6493d477fd,2026-12-16T17:17:34Z
+Taman Tun Dr Ismail,Kuala_Lumpur,(keyword),0,no,1,0,2026-12-16T17:17:52Z,FAILED,0,0,0,0,{},c17e5792d3fd5265,2026-12-16T17:17:52Z
+Titiwangsa,Kuala_Lumpur,(keyword),0,no,1,0,2026-12-16T17:18:10Z,FAILED,0,0,0,0,{},760d87850523213d,2026-12-16T17:18:10Z
+Ulu Kelang,Kuala_Lumpur,i747e,159,no,1,0,2026-12-16T17:18:29Z,FAILED,0,0,0,0,{},273817a61fbd6f1c,2026-12-16T17:18:29Z
+Wangsa Maju,Kuala_Lumpur,8810u,700,no,1,0,2026-12-16T17:18:47Z,FAILED,0,0,0,0,{},346d57956ee64932,2026-12-16T17:18:47Z
+Ampang,Selangor,(keyword),0,no,1,0,2026-12-16T17:19:05Z,FAILED,0,0,0,0,{},699f6e1af39ee2a3,2026-12-16T17:19:05Z
+Ara Damansara,Selangor,662zm,502,no,1,0,2026-12-16T17:19:24Z,FAILED,0,0,0,0,{},91895b93492a89ad,2026-12-16T17:19:24Z
+Bagan Nakhoda Omar,Selangor,(keyword),0,no,1,0,2026-12-16T17:19:42Z,FAILED,0,0,0,0,{},990426cdf8549e0a,2026-12-16T17:19:42Z
+Balakong,Selangor,(keyword),0,no,1,0,2026-12-16T17:20:00Z,FAILED,0,0,0,0,{},19611873710061ee,2026-12-16T17:20:00Z
+Bandar Baru Bangi,Selangor,(keyword),0,no,1,0,2026-12-16T17:20:19Z,FAILED,0,0,0,0,{},2de8f08c1947138b,2026-12-16T17:20:19Z
+Bandar Kinrara,Selangor,mlvqy,250,no,1,0,2026-12-16T17:20:37Z,FAILED,0,0,0,0,{},e0f00f49eb14ce73,2026-12-16T17:20:37Z
+Bandar Sri Damansara,Selangor,muy33,256,no,1,0,2026-12-16T17:20:56Z,FAILED,0,0,0,0,{},1149405a3c43fc5b,2026-12-16T17:20:56Z
 Bandar Sungai Long,Selangor,(keyword),0,no,,,,,,,,,{},,
 Bandar Utama,Selangor,(keyword),0,no,,,,,,,,,{},,
 Bangi,Selangor,kwtcc,360,yes,19,19,2026-05-19 18:43:07,,0,0,0,0,{},,
@@ -139,7 +139,7 @@ Sungai Buloh,Selangor,(keyword),0,no,,,,,,,,,{},,
 Sungai Gumut,Selangor,(keyword),0,no,,,,,,,,,{},,
 Sungai Panjang,Selangor,(keyword),0,no,,,,,,,,,{},,
 Sungai Pelek,Selangor,(keyword),0,no,,,,,,,,,{},,
-Sunway,Selangor,05blf,275,yes,14,14,2026-05-19 18:53:24,,0,0,0,0,{},,
+Sunway,Selangor,05blf,270,yes,14,14,2026-05-19 18:53:24,,0,0,0,0,{},,
 Tanjong Duabelas,Selangor,(keyword),0,no,,,,,,,,,{},,
 Tanjong Karang,Selangor,(keyword),0,no,,,,,,,,,{},,
 Tanjong Sepat,Selangor,(keyword),0,no,,,,,,,,,{},,
@@ -151,5 +151,5 @@ Ulu Bernam,Selangor,(keyword),0,no,,,,,,,,,{},,
 Ulu Kelang,Selangor,(keyword),0,no,,,,,,,,,{},,
 Ulu Langat,Selangor,(keyword),0,no,,,,,,,,,{},,
 Ulu Semenyih,Selangor,(keyword),0,no,,,,,,,,,{},,
-Ulu Tinggi,Selangor,(keyword),100,yes,5,2695,2026-05-19 18:53:59,,0,0,0,0,{},,
+Ulu Tinggi,Selangor,(keyword),92,yes,5,2695,2026-05-19 18:53:59,,0,0,0,0,{},,
 Ulu Yam,Selangor,(keyword),0,no,,,,,,,,,{},,

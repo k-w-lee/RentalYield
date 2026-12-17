@@ -46,6 +46,7 @@ import cloudscraper
 import identity
 import pg_common as pgb
 import segments
+from portal_access import PortalAccessRestricted
 
 log = logging.getLogger(__name__)
 
@@ -60,6 +61,124 @@ MAX_RENT_PSF = 50.0
 CONFIDENCE_ORDER = {
     "none": 0, "indicative": 1, "low": 2, "medium": 3, "high": 4,
 }
+
+# v3.1.2 diagnostic reasons.  These replace the ambiguous ``not_whole_unit``
+# label which conflated confirmed room lets with missing legacy provenance.
+LEGACY_RENT_PROVENANCE_MISSING = "LEGACY_RENT_PROVENANCE_MISSING"
+WHOLE_UNIT_STATUS_UNKNOWN = "WHOLE_UNIT_STATUS_UNKNOWN"
+CONFIRMED_ROOM_OR_PARTIAL_RENT = "CONFIRMED_ROOM_OR_PARTIAL_RENT"
+RENTAL_TERM_UNKNOWN = "RENTAL_TERM_UNKNOWN"
+RENTAL_TERM_SHORT_TERM = "RENTAL_TERM_SHORT_TERM"
+RENT_FREQUENCY_UNKNOWN = "RENT_FREQUENCY_UNKNOWN"
+RENT_FREQUENCY_NOT_MONTHLY = "RENT_FREQUENCY_NOT_MONTHLY"
+AREA_UNIT_UNKNOWN = "AREA_UNIT_UNKNOWN"
+NO_PROJECT_RENT_OBSERVATIONS = "NO_PROJECT_RENT_OBSERVATIONS"
+NO_COMPATIBLE_SEGMENT_RENTS = "NO_COMPATIBLE_SEGMENT_RENTS"
+RENT_EVIDENCE_EXPIRED = "RENT_EVIDENCE_EXPIRED"
+
+_VALID_RENT_AREA_UNITS = {"sqft", "sqm_converted", "converted_sqm"}
+_LEGACY_RENT_STATUSES = {
+    "legacy_v2_unverified", "legacy_v1_unverified", "legacy_unverified",
+}
+
+
+def _stored_rental_term(item: Mapping[str, Any]) -> str:
+    """Persist advertisement-level monthly semantics without inventing a term.
+
+    ``standard_monthly_unconfirmed`` means a standard monthly advertisement
+    was observed; it is not a signed tenancy and no agreed duration is
+    asserted.  Older current-parser tests/payloads that omitted the field get
+    the same explicitly-unconfirmed label, while migrated legacy rows keep
+    ``unknown``.
+    """
+    term = str(item.get("rental_term_status") or "").strip().lower()
+    if term:
+        return term
+    if str(item.get("evidence_status") or "").lower() in _LEGACY_RENT_STATUSES:
+        return "unknown"
+    if str(item.get("rental_frequency") or "").lower() == "monthly":
+        return "standard_monthly_unconfirmed"
+    return "unknown"
+
+
+def _observation_exclusion_reasons(
+    obs: Mapping[str, Any], spec: Mapping[str, Any], *,
+    area_tol: float, max_rent_age: float, current: datetime,
+    require_whole: bool, require_monthly: bool,
+) -> list[str]:
+    """Return every applicable exclusion reason for one rent observation.
+
+    Unlike the previous first-failure loop, all applicable evidence gaps are
+    retained.  A legacy observation therefore reports provenance missing,
+    unknown whole-unit status, unknown term and unknown frequency together,
+    rather than mislabelling it as a confirmed room rental.
+    """
+    reasons: list[str] = []
+    evidence_status = str(obs.get("evidence_status") or "").strip().lower()
+    source_evidence = str(obs.get("source_evidence") or "").lower()
+    if (
+        evidence_status in _LEGACY_RENT_STATUSES
+        or "legacy" in source_evidence
+        or (not evidence_status and not obs.get("parser_version"))
+    ):
+        reasons.append(LEGACY_RENT_PROVENANCE_MISSING)
+    if str(obs.get("identity_ambiguous") or "0") in {"1", "True", "true"}:
+        reasons.append("project_identity_ambiguous")
+    whole = str(obs.get("whole_unit_status") or "unknown").strip().lower()
+    if require_whole:
+        if whole in {"room", "room_or_partial", "partial"}:
+            reasons.append(CONFIRMED_ROOM_OR_PARTIAL_RENT)
+        elif whole != "whole":
+            reasons.append(WHOLE_UNIT_STATUS_UNKNOWN)
+    term = str(obs.get("rental_term_status") or "unknown").strip().lower()
+    if term in {"", "unknown", "unconfirmed"}:
+        reasons.append(RENTAL_TERM_UNKNOWN)
+    elif term in {"short_term", "short-term", "short term", "nightly"}:
+        reasons.append(RENTAL_TERM_SHORT_TERM)
+    if require_monthly:
+        frequency = str(obs.get("rental_frequency") or "unknown").strip().lower()
+        if frequency in {"", "unknown", "none"}:
+            reasons.append(RENT_FREQUENCY_UNKNOWN)
+        elif frequency != "monthly":
+            reasons.append(RENT_FREQUENCY_NOT_MONTHLY)
+    area_unit = str(obs.get("area_unit_status") or "").strip().lower()
+    if area_unit not in _VALID_RENT_AREA_UNITS:
+        reasons.append(AREA_UNIT_UNKNOWN)
+    if spec.get("bedrooms") is None:
+        reasons.append("subject_bedrooms_unknown")
+    else:
+        obs_beds = _to_float(obs.get("bedrooms"))
+        if obs_beds is None or int(obs_beds) != int(spec["bedrooms"]):
+            reasons.append("bedroom_mismatch")
+    if spec.get("property_class") != "unknown":
+        obs_class = segments.property_class({
+            "property_type": obs.get("property_type") or "",
+        })
+        if obs_class not in {"unknown", spec["property_class"]}:
+            reasons.append("property_type_mismatch")
+    subject_layout = spec.get("layout_type")
+    obs_layout = str(obs.get("layout_type") or "standard")
+    if (
+        subject_layout in {"duplex", "dual_key", "penthouse"}
+        or spec.get("bedrooms") is not None and spec["bedrooms"] >= 4
+    ):
+        if obs_layout != subject_layout:
+            reasons.append("layout_mismatch")
+    elif subject_layout == "standard" and obs_layout in {
+        "duplex", "dual_key", "penthouse",
+    }:
+        reasons.append("layout_mismatch")
+    subject_area = spec.get("area_sqft")
+    obs_area = _to_float(obs.get("area_sqft"))
+    if not subject_area or not obs_area:
+        reasons.append("area_unresolved")
+    elif abs(obs_area - subject_area) > subject_area * area_tol + 1e-9:
+        reasons.append("area_outside_band")
+    age = _age_days(obs.get("observed_at"), current)
+    if age is None or age > max_rent_age:
+        reasons.append(RENT_EVIDENCE_EXPIRED)
+    return list(dict.fromkeys(reasons))
+
 
 _ROOM_TERMS = re.compile(
     r"(?i)\b(?:room\s+(?:for\s+rent|rental|only)|master\s+room\s+for\s+rent|"
@@ -841,6 +960,8 @@ def scrape_rent_by_project(
         url = build_rent_url(project_name, page=page, config=config)
         try:
             response = scraper.get(url, timeout=30)
+        except PortalAccessRestricted:
+            raise
         except Exception as exc:
             raise RentScrapeError(f"rent request failed for {project_name}: {exc}") from exc
         finally:
@@ -1070,7 +1191,7 @@ def replace_project_rents(
                         item.get("layout_type") or "standard",
                         item.get("whole_unit_status") or "unknown",
                         item.get("rental_frequency") or "unknown",
-                        item.get("rental_term_status") or "unknown",
+                        _stored_rental_term(item),
                         item.get("furnishing_status") or "unknown",
                         item.get("agent_identifier") or "",
                         item.get("address") or "", item.get("district") or "",
@@ -1141,7 +1262,7 @@ def replace_project_rents(
                         item.get("url") or "", item.get("source_query") or project_name,
                         observed, item.get("whole_unit_status") or "unknown",
                         item.get("rental_frequency") or "unknown",
-                        item.get("rental_term_status") or "unknown",
+                        _stored_rental_term(item),
                         canonical_rent_unit_id, item.get("property_type") or "",
                         item.get("layout_type") or "standard",
                     ),
@@ -1211,6 +1332,73 @@ def get_project_search(
         conn.close()
 
 
+def project_rent_evidence_summary(
+    db_path: str, canonical_project_id: str, *,
+    config: Mapping[str, Any] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Summarise whether a project's rent cache contains usable evidence.
+
+    A recent ``rent_project_searches`` timestamp is not evidence that the
+    cached observations are usable.  This counts observations that are
+    current (not legacy), whole-unit, explicitly monthly, not short-term,
+    have a validated area unit, are not identity-ambiguous and are within the
+    configured maximum rent age.  Used observations were previously
+    indistinguishable from fresh observations because only the search
+    timestamp was checked.
+    """
+    current = now or datetime.now(timezone.utc)
+    max_age = float((config or {}).get("data_quality", {}).get("max_rent_age_days", 30))
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = [dict(row) for row in conn.execute(
+            "SELECT o.* FROM rent_observations o JOIN rent_listing_projects a "
+            "ON a.listing_id = o.listing_id WHERE a.canonical_project_id = ?",
+            (canonical_project_id,),
+        )]
+    except sqlite3.Error:
+        rows = []
+    finally:
+        conn.close()
+    total = len(rows)
+    legacy = 0
+    usable = 0
+    expired = 0
+    usable_units: set[str] = set()
+    for row in rows:
+        status = str(row.get("evidence_status") or "").lower()
+        source = str(row.get("source_evidence") or "").lower()
+        if status in _LEGACY_RENT_STATUSES or "legacy" in source:
+            legacy += 1
+        age = _age_days(row.get("observed_at"), current)
+        if age is None or age > max_age:
+            expired += 1
+        if (
+            status not in _LEGACY_RENT_STATUSES
+            and "legacy" not in source
+            and str(row.get("whole_unit_status") or "").lower() == "whole"
+            and str(row.get("rental_frequency") or "").lower() == "monthly"
+            and str(row.get("rental_term_status") or "").lower()
+            not in {"short_term", "short-term", "unknown", ""}
+            and str(row.get("area_unit_status") or "").lower()
+            in _VALID_RENT_AREA_UNITS
+            and str(row.get("identity_ambiguous") or "0") not in {"1", "true", "True"}
+            and age is not None and age <= max_age
+        ):
+            usable += 1
+            usable_units.add(
+                str(row.get("canonical_rent_unit_id") or row.get("listing_id"))
+            )
+    return {
+        "total_observations": total,
+        "legacy_unverified_observations": legacy,
+        "usable_observations": usable,
+        "usable_units": len(usable_units),
+        "expired_observations": expired,
+    }
+
+
 def is_project_rent_fresh(
     db_path: str,
     project_name: str,
@@ -1218,7 +1406,17 @@ def is_project_rent_fresh(
     *,
     now: datetime | None = None,
     canonical_project_id: str | None = None,
+    config: Mapping[str, Any] | None = None,
+    state_db: str | None = None,
 ) -> bool:
+    """True only when a recent search is backed by usable evidence.
+
+    The search timestamp alone cannot prove that cached rent observations
+    still qualify: a ``legacy_v2_unverified`` cache can be seconds old and be
+    wholly unusable.  The TTL is additionally clamped to
+    ``data_quality.max_rent_age_days`` so the 31-day cache TTL can never
+    outlive a 30-day evidence age.
+    """
     search = get_project_search(
         db_path, project_name, canonical_project_id=canonical_project_id,
     )
@@ -1228,7 +1426,36 @@ def is_project_rent_fresh(
     if not searched_at:
         return False
     now = now or datetime.now(timezone.utc)
-    return now - searched_at <= timedelta(days=ttl_days)
+    if now - searched_at < timedelta(0):
+        return False
+    max_age = float((config or {}).get("data_quality", {}).get("max_rent_age_days", 30))
+    effective_ttl = min(float(ttl_days), max_age) if config is not None else float(ttl_days)
+    if now - searched_at > timedelta(days=effective_ttl):
+        return False
+    project_id = str(
+        search.get("canonical_project_id") or canonical_project_id or ""
+    )
+    if not project_id:
+        return False
+    evidence = project_rent_evidence_summary(
+        db_path, project_id, config=config, now=now,
+    )
+    observations = int(evidence["total_observations"])
+    usable = int(evidence["usable_observations"])
+    if observations == 0:
+        # A confirmable zero-result search is still fresh.  A search whose
+        # recorded matched_count says there were observations but none can be
+        # found is not (corrupt/missing evidence).
+        return int(search.get("matched_count") or 0) == 0
+    if usable == 0:
+        return False
+    if state_db and config is not None:
+        # A project can have usable observations in one segment while the
+        # promising sale segment still lacks compatible coverage.  Coverage
+        # is evaluated by the caller's segment-shortage helper because it
+        # needs the sale snapshot; see scraper._project_rent_segment_shortage.
+        pass
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -1427,67 +1654,33 @@ class RentLookup:
             return empty
         observations = self.by_project.get(project_id, [])
         if not observations:
-            empty["rent_exclusion_reason"] = "no_rental_observations_for_project"
+            empty["rent_exclusion_reason"] = NO_PROJECT_RENT_OBSERVATIONS
+            empty["rent_exclusion_codes"] = [NO_PROJECT_RENT_OBSERVATIONS]
+            empty["rent_evidence_gap_codes"] = [NO_PROJECT_RENT_OBSERVATIONS]
+            empty["rent_evidence_gaps"] = f"{NO_PROJECT_RENT_OBSERVATIONS}:1"
             return empty
 
         exclusion_counts: dict[str, int] = {}
+        evidence_gap_counts: dict[str, int] = {}
+        nonblocking_gaps = {RENTAL_TERM_UNKNOWN, AREA_UNIT_UNKNOWN}
 
-        def _exclude(reason: str) -> None:
-            exclusion_counts[reason] = exclusion_counts.get(reason, 0) + 1
+        def _exclude(reasons: Iterable[str]) -> None:
+            for reason in reasons:
+                exclusion_counts[reason] = exclusion_counts.get(reason, 0) + 1
+                evidence_gap_counts[reason] = evidence_gap_counts.get(reason, 0) + 1
 
         matched_ads: list[dict[str, Any]] = []
         for obs in observations:
-            if str(obs.get("identity_ambiguous") or "0") in {"1", "True", "true"}:
-                _exclude("project_identity_ambiguous")
-                continue
-            if require_whole and str(obs.get("whole_unit_status") or "unknown") != "whole":
-                _exclude("not_whole_unit")
-                continue
-            if require_monthly and str(obs.get("rental_frequency") or "unknown") != "monthly":
-                _exclude("not_long_term_monthly_rent")
-                continue
-            if str(obs.get("rental_term_status") or "").lower() == "short_term":
-                _exclude("short_term_tenancy")
-                continue
-            if spec["bedrooms"] is None:
-                _exclude("subject_bedrooms_unknown")
-                continue
-            obs_beds = _to_float(obs.get("bedrooms"))
-            if obs_beds is None or int(obs_beds) != int(spec["bedrooms"]):
-                _exclude("bedroom_mismatch")
-                continue
-            if spec["property_class"] != "unknown":
-                obs_class = segments.property_class({
-                    "property_type": obs.get("property_type") or "",
-                })
-                if obs_class not in {"unknown", spec["property_class"]}:
-                    _exclude("property_type_mismatch")
-                    continue
-            subject_layout = spec["layout_type"]
-            obs_layout = str(obs.get("layout_type") or "standard")
-            if (
-                subject_layout in {"duplex", "dual_key", "penthouse"}
-                or spec["bedrooms"] is not None and spec["bedrooms"] >= 4
-            ):
-                if obs_layout != subject_layout:
-                    _exclude("layout_mismatch")
-                    continue
-            elif subject_layout == "standard" and obs_layout in {
-                "duplex", "dual_key", "penthouse",
-            }:
-                _exclude("layout_mismatch")
-                continue
-            subject_area = spec["area_sqft"]
-            obs_area = _to_float(obs.get("area_sqft"))
-            if not subject_area or not obs_area:
-                _exclude("area_unresolved")
-                continue
-            if abs(obs_area - subject_area) > subject_area * area_tol + 1e-9:
-                _exclude("area_outside_band")
-                continue
-            age = _age_days(obs.get("observed_at"), current)
-            if age is None or age > max_rent_age:
-                _exclude("stale_observation")
+            reasons = _observation_exclusion_reasons(
+                obs, spec, area_tol=area_tol, max_rent_age=max_rent_age,
+                current=current, require_whole=require_whole,
+                require_monthly=require_monthly,
+            )
+            for reason in reasons:
+                evidence_gap_counts[reason] = evidence_gap_counts.get(reason, 0) + 1
+            blocking = [reason for reason in reasons if reason not in nonblocking_gaps]
+            if blocking:
+                _exclude(blocking)
                 continue
             matched_ads.append(obs)
 
@@ -1596,6 +1789,15 @@ class RentLookup:
             1 for item in independent
             if not str(item.get("property_type") or "").strip()
         )
+        exclusion_codes = sorted(exclusion_counts)
+        if not matched_ads:
+            exclusion_counts[NO_COMPATIBLE_SEGMENT_RENTS] = max(
+                1, exclusion_counts.get(NO_COMPATIBLE_SEGMENT_RENTS, 0),
+            )
+            evidence_gap_counts[NO_COMPATIBLE_SEGMENT_RENTS] = max(
+                1, evidence_gap_counts.get(NO_COMPATIBLE_SEGMENT_RENTS, 0),
+            )
+            exclusion_codes = sorted(exclusion_counts)
         result = {
             "canonical_project_id": project_id,
             "monthly_rent": estimated_contract if eligible else None,
@@ -1632,6 +1834,12 @@ class RentLookup:
             "rent_estimate_eligible": eligible,
             "rent_exclusion_reason": "; ".join(
                 f"{key}:{value}" for key, value in sorted(exclusion_counts.items())
+            ),
+            "rent_exclusion_codes": exclusion_codes,
+            "rent_evidence_gap_codes": sorted(evidence_gap_counts),
+            "rent_evidence_gaps": "; ".join(
+                f"{key}:{value}"
+                for key, value in sorted(evidence_gap_counts.items())
             ),
             "matched_rent_listing_ids": sorted(
                 str(item.get("listing_id") or "") for item in independent
@@ -1750,6 +1958,18 @@ class RentLookup:
             "estimator_disagreement_pct": None,
             "rent_estimate_eligible": False,
             "rent_exclusion_reason": identity_reason or "no_compatible_rental_evidence",
+            "rent_exclusion_codes": (
+                [identity_reason] if identity_reason
+                else [NO_COMPATIBLE_SEGMENT_RENTS]
+            ),
+            "rent_evidence_gap_codes": (
+                [identity_reason] if identity_reason
+                else [NO_COMPATIBLE_SEGMENT_RENTS]
+            ),
+            "rent_evidence_gaps": (
+                f"{identity_reason}:1" if identity_reason
+                else f"{NO_COMPATIBLE_SEGMENT_RENTS}:1"
+            ),
             "matched_rent_listing_ids": [],
             "matched_rent_unit_ids": [],
             "matched_area_min": None,

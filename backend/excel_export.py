@@ -37,6 +37,7 @@ def export_workbook(
     sheets: Iterable[tuple[str, list[dict[str, Any]], list[str]]],
     *,
     notes: list[str] | None = None,
+    sheet_notes: Mapping[str, str] | None = None,
 ) -> bool:
     """Write a multi-sheet workbook. Returns False if openpyxl is unavailable."""
     try:
@@ -57,6 +58,7 @@ def export_workbook(
     readme.column_dimensions["A"].width = 120
     readme.freeze_panes = "A2"
 
+    notes_by_sheet = dict(sheet_notes or {})
     for title, rows, fields in sheets:
         sheet = workbook.create_sheet(title=title[:31])
         sheet.append(fields)
@@ -66,9 +68,29 @@ def export_workbook(
             cell.fill = header_fill
             cell.alignment = Alignment(vertical="top", wrap_text=True)
         sheet.freeze_panes = "A2"
+        first_data_row = 2
+        sheet_note = notes_by_sheet.get(title) or notes_by_sheet.get(title[:31])
+        if sheet_note:
+            # A visible qualification notice is required when a qualified
+            # sheet is empty (or to state why zero rows are shown).  It is a
+            # merged note row, never a fake property/project record.
+            sheet.cell(row=2, column=1, value=str(sheet_note))
+            sheet.cell(row=2, column=1).font = Font(bold=True, color="9C0006")
+            sheet.cell(row=2, column=1).alignment = Alignment(wrap_text=True)
+            if len(fields) > 1:
+                sheet.merge_cells(
+                    start_row=2, start_column=1,
+                    end_row=2, end_column=len(fields),
+                )
+            sheet.row_dimensions[2].height = 42
+            first_data_row = 3
+            sheet.freeze_panes = "A3"
         if rows:
-            sheet.auto_filter.ref = f"A1:{get_column_letter(len(fields))}{len(rows) + 1}"
-        for row_number, row in enumerate(rows, 2):
+            sheet.auto_filter.ref = (
+                f"A1:{get_column_letter(len(fields))}"
+                f"{first_data_row + len(rows) - 1}"
+            )
+        for row_number, row in enumerate(rows, first_data_row):
             values = [_clean_cell(row.get(field)) for field in fields]
             # Avoid sheet.max_row here: openpyxl scans every cell to compute
             # it, making a large workbook loop quadratic.  Row 1 is the header.

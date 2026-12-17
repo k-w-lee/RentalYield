@@ -41,6 +41,157 @@ def canonical_project_id(
     return f"{state_part}::{project_part}"
 
 
+def geographic_state(listing: dict[str, Any]) -> str:
+    """Return the listing-row geographic state, never an area search scope.
+
+    Newly scraped rows retain the portal's own ``listing_region``.  That is
+    stronger geographic evidence than the configured search area's ``state``
+    (a keyword area such as "Sunway Spk" can be configured under KL while its
+    results are Selangor listings).  Legacy rows have no listing_region and
+    fall back to their state.
+    """
+    region = str(listing.get("listing_region") or "").strip()
+    return region or str(listing.get("state") or "").strip()
+
+
+def _geo_key(text: str) -> str:
+    return re.sub(r"[^a-z]", "", str(text or "").lower())
+
+
+def conservative_source_aliases(
+    rows: list[dict[str, Any]],
+    *,
+    known_project_ids: Any = None,
+) -> tuple[dict[str, str], list[dict[str, Any]]]:
+    """Return auditable source-ID -> name/geography canonical ID aliases.
+
+    Legacy rows are keyed by state/project name, while the v3.1.1 parser
+    prefers a portal development ID (``source::<id>``).  That created two
+    canonical project IDs for the same development and split rental
+    compatibility.  This migration maps a source-ID group to the legacy
+    name/geography ID only when all of the following are supported by rows:
+
+    * one source project ID and one canonical source-ID group;
+    * one exact project name for that source ID;
+    * one geographic identity (portal ``listing_region`` first, otherwise
+      the state-qualified search state);
+    * the derived target is unique across all source-ID groups (one-to-one).
+
+    Display-name equality alone is never sufficient: the source-ID group
+    must be internally consistent and its geography is part of the target.
+    Rows with mixed names/geographies stay on their source-ID identity for
+    manual review.  The function mutates matching rows and returns the
+    mapping plus an audit list.
+    """
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        source_id = str(row.get("source_project_id") or "").strip()
+        canonical = str(row.get("canonical_project_id") or "")
+        if source_id and canonical.startswith("source::"):
+            groups.setdefault(source_id, []).append(row)
+
+    known = set(str(item) for item in (known_project_ids or ()))
+    proposed: dict[str, dict[str, Any]] = {}
+    for source_id, group in groups.items():
+        source_ids = {
+            str(row.get("canonical_project_id") or "")
+            for row in group
+        }
+        names = {
+            str(row.get("project_name") or "").strip()
+            for row in group
+            if str(row.get("project_name") or "").strip()
+        }
+        geographies = {
+            geographic_state(row)
+            for row in group
+            if str(geographic_state(row) or "").strip()
+        }
+        audit = {
+            "source_project_id": source_id,
+            "source_canonical_id": sorted(source_ids)[0] if source_ids else "",
+            "project_names": "; ".join(sorted(names)),
+            "geographic_identities": "; ".join(sorted(geographies)),
+            "row_count": len(group),
+            "sample_listing_ids": "; ".join(
+                str(row.get("listing_id") or "")
+                for row in group[:5]
+            ),
+            "resolved_project_id": "",
+            "decision": "SKIPPED_AMBIGUOUS",
+            "reason": "",
+            "rent_association_count": 0,
+            "rent_associations": "",
+        }
+        if len(source_ids) != 1:
+            audit["reason"] = "multiple_source_canonical_ids"
+            proposed[source_id] = audit
+            continue
+        if len(names) != 1:
+            audit["reason"] = "multiple_project_names_for_source_id"
+            proposed[source_id] = audit
+            continue
+        if len(geographies) != 1:
+            audit["reason"] = "multiple_geographies_for_source_id"
+            proposed[source_id] = audit
+            continue
+        name = next(iter(names))
+        geography = next(iter(geographies))
+        target = canonical_project_id(name, geography)
+        if target.startswith("unknown::") or target.endswith("::unknown"):
+            audit["reason"] = "incomplete_geographic_identity"
+            proposed[source_id] = audit
+            continue
+        if target == audit["source_canonical_id"]:
+            audit["reason"] = "already_name_geography_canonical"
+            proposed[source_id] = audit
+            continue
+        audit["resolved_project_id"] = target
+        audit["decision"] = "PROPOSED"
+        audit["reason"] = "single_name_single_geography_source_group"
+        if known:
+            associations = {
+                project_id for project_id in known
+                if project_id == target
+            }
+            audit["rent_association_count"] = len(associations)
+            audit["rent_associations"] = "; ".join(sorted(associations))
+        proposed[source_id] = audit
+
+    # The alias must be one-to-one.  If two independent source IDs derive the
+    # same name/geography target, neither is safe and both remain ambiguous.
+    targets: dict[str, list[str]] = {}
+    for source_id, audit in proposed.items():
+        if audit["decision"] == "PROPOSED":
+            targets.setdefault(audit["resolved_project_id"], []).append(source_id)
+    for target, source_ids in targets.items():
+        if len(source_ids) > 1:
+            for source_id in source_ids:
+                proposed[source_id]["decision"] = "SKIPPED_AMBIGUOUS"
+                proposed[source_id]["reason"] = "multiple_source_ids_share_target"
+
+    mapping: dict[str, str] = {}
+    for source_id, audit in proposed.items():
+        if audit["decision"] != "PROPOSED":
+            continue
+        source_canonical = audit["source_canonical_id"]
+        target = audit["resolved_project_id"]
+        mapping[source_canonical] = target
+        for row in groups[source_id]:
+            row["_identity_original_canonical_id"] = row.get("canonical_project_id")
+            row["_identity_alias_applied"] = True
+            row["_identity_alias_reason"] = audit["reason"]
+            row["canonical_project_id"] = target
+
+    audits = []
+    for source_id in sorted(proposed):
+        audit = proposed[source_id]
+        if audit["decision"] == "PROPOSED":
+            audit["decision"] = "APPLIED"
+        audits.append(audit)
+    return mapping, audits
+
+
 def project_identity(listing: dict[str, Any]) -> dict[str, Any]:
     """Return the conservative canonical project identity and its status.
 
@@ -61,7 +212,7 @@ def project_identity(listing: dict[str, Any]) -> dict[str, Any]:
         or listing.get("property_id")
     )
     project_name = listing.get("project_name", "")
-    state = listing.get("state", "")
+    state = geographic_state(listing)
     project_id = canonical_project_id(
         project_name, state, source_project_id=source_id,
     )
@@ -194,6 +345,8 @@ def project_and_unit_ids(listing: dict[str, Any]) -> tuple[str, str]:
 
 __all__ = [
     "canonical_project_id",
+    "geographic_state",
+    "conservative_source_aliases",
     "project_identity",
     "possible_duplicate_key",
     "unit_fingerprint",

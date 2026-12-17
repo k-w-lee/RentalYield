@@ -748,8 +748,9 @@ class RentMatchingV31Tests(unittest.TestCase):
         lookup, project_id = self._project(valid + excluded)
         result = self._lookup(project_id, 3, 900)
         self.assertEqual(result["independent_rent_count"], 4)
-        self.assertIn("not_whole_unit", result["rent_exclusion_reason"])
-        self.assertIn("not_long_term_monthly_rent", result["rent_exclusion_reason"])
+        self.assertIn("CONFIRMED_ROOM_OR_PARTIAL_RENT", result["rent_exclusion_reason"])
+        self.assertIn("RENT_FREQUENCY_UNKNOWN", result["rent_exclusion_reason"])
+        self.assertIn("RENT_FREQUENCY_NOT_MONTHLY", result["rent_exclusion_reason"])
 
     def test_t34_expired_rent_cache_remains_auditable_but_not_used(self):
         old = iso(days_ago=60)
@@ -1148,6 +1149,14 @@ class PipelineV31Tests(unittest.TestCase):
                 mock.patch.object(scraper, "write_rent_listings_csv", return_value=0), \
                 mock.patch.object(scraper, "write_area_progress_csv", return_value=None), \
                 mock.patch.object(scraper, "write_run_metadata", return_value=None), \
+                mock.patch.object(
+                    scraper.evidence_recovery, "write_recovery_artifacts",
+                    return_value={"summary": {}, "recovery_rows": []},
+                ), \
+                mock.patch.object(
+                    scraper.evidence_recovery, "write_reference_source_artifacts",
+                    return_value={"summary": {}, "rows": []},
+                ), \
                 mock.patch.object(scraper, "print_summary", return_value=None), \
                 mock.patch.object(scraper, "create_state_schema", return_value=None), \
                 mock.patch.object(

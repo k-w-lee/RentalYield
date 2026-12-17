@@ -1,0 +1,26 @@
+{
+  "rent_observations_total": 12944,
+  "rent_observations_recoverable": 0,
+  "rent_observations_unresolved_legacy_provenance": 12944,
+  "sale_observations_total": 30029,
+  "legacy_sale_observations_missing_provenance": 25438,
+  "sale_observations_recovered_from_cached_detail": 18,
+  "cached_detail_payloads_total": 379,
+  "cached_detail_payloads_recovered": 18,
+  "recovery_rows_total": 42973,
+  "recovered_rows_total": 18,
+  "recoverable_rows_total": 18,
+  "pilot_import_audit": {
+    "available": true,
+    "pilot_rent_observations": 434,
+    "pilot_history_runs_kept_separate": 6,
+    "production_history_touched": false,
+    "production_rows_imported": 0,
+    "verdicts": {
+      "ELIGIBLE_FOR_EXPLICIT_IMPORT_REVIEW": 252,
+      "NOT_ELIGIBLE": 182
+    },
+    "eligible_for_explicit_import_review": 252,
+    "note": "This is a verification audit only. No pilot observation was inserted into production and no pilot history run was copied."
+  }
+}

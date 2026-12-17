@@ -30,6 +30,7 @@ import sqlite3
 import statistics
 import sys
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -44,6 +45,7 @@ import config_validation
 import discover_districts as dd
 import env_utils
 import evidence as evidence_mod
+import evidence_recovery
 import excel_export
 import history as history_mod
 import identity
@@ -51,7 +53,9 @@ import loan as loan_mod
 import pg_common as pgb
 import price_semantics as price_sem
 import project_ranking
+import portal_access
 import rent_proxy as rp
+import research_queue
 import score as score_mod
 import segments
 import v3_pipeline
@@ -1162,6 +1166,8 @@ def verify_listing_live(
         return result
     try:
         response = scraper.get(url, timeout=30)
+    except portal_access.PortalAccessRestricted:
+        raise
     except Exception as exc:
         result["reason"] = f"request failed: {exc}"
         return result
@@ -1301,6 +1307,8 @@ def scrape_sale_page(
                 current_page = int(page_label) if str(page_label).isdigit() else 0
             return listings, total_pages, current_page, result_count
 
+        except portal_access.PortalAccessRestricted:
+            raise
         except Exception as exc:
             log.warning("Exception on attempt %s: %s", attempt, exc)
             time.sleep(delay * attempt)
@@ -1715,6 +1723,11 @@ def scrape_rent_for_projects(
     rp.create_rent_cache_schema(db_path)
     cfg = config.get("scraper", {})
     ttl = int(cfg.get("rent_cache_ttl_days", 31))
+    # A cache search timestamp may not outlive the evidence-age gate.  The
+    # old 31-day TTL exceeded data_quality.max_rent_age_days (30) by a day.
+    ttl = min(
+        ttl, int(config.get("data_quality", {}).get("max_rent_age_days", 30)),
+    )
     max_pages = int(cfg.get("max_rent_pages", 2))
     adaptive_max_pages = int(cfg.get("adaptive_rent_max_pages", max_pages))
     adaptive_budget = int(cfg.get("adaptive_rent_request_budget", 0))
@@ -1744,11 +1757,23 @@ def scrape_rent_for_projects(
         canonical_project_id = proj.get("canonical_project_id")
         state = proj.get("state")
         rent_pbar.set_postfix_str(project_name[:35], refresh=False)
+        promising = int(proj.get("sale_listing_count") or 0) >= min_promising_sale_units
         if not refresh and rp.is_project_rent_fresh(
             db_path, project_name, ttl, canonical_project_id=canonical_project_id,
+            config=config,
         ):
-            skipped += 1
-            continue
+            # Freshness also requires compatible segment coverage: a project
+            # can have a freshly timestamped cache that is unusable for its
+            # promising sale segment (or consists solely of legacy rows).
+            shortage = False
+            if promising:
+                shortage = _project_rent_segment_shortage(
+                    state_path, db_path, canonical_project_id, project_name,
+                    config, min_promising_sale_units, min_high_rent,
+                )
+            if not shortage:
+                skipped += 1
+                continue
 
         searched += 1
         try:
@@ -1766,7 +1791,6 @@ def scrape_rent_for_projects(
             # count.  The decision is driven by compatible *segment* evidence
             # shortages, not merely the total number of advertisements.
             expected_pages = int(meta.get("expected_pages") or 0)
-            promising = int(proj.get("sale_listing_count") or 0) >= min_promising_sale_units
             segment_shortage = False
             if promising:
                 segment_shortage = _project_rent_segment_shortage(
@@ -1801,6 +1825,8 @@ def scrape_rent_for_projects(
             refreshed += 1
             if listings:
                 log.debug("  rent %s: %s listings", project_name, len(listings))
+        except portal_access.PortalAccessRestricted:
+            raise
         except Exception as exc:
             failed += 1
             log.warning("Rent refresh failed for %s (old cache preserved): %s", project_name, exc)
@@ -1903,6 +1929,7 @@ def _base_unscored(item: dict, reason: str) -> dict:
         "state": item.get("state", ""),
         "area_name": item.get("area_name", ""),
         "listing_region": item.get("listing_region", ""),
+        "geographic_state": item.get("geographic_state", ""),
         "listing_district": item.get("listing_district", ""),
         "price": price,
         "psf": round(price / area, 2) if price and area else None,
@@ -1916,7 +1943,7 @@ def _base_unscored(item: dict, reason: str) -> dict:
         "url": item.get("listing_url", ""),
         "listing_agent": item.get("listing_agent", ""),
         "sale_scraped_at": item.get("scraped_at", ""),
-        "canonical_project_id": "",
+        "canonical_project_id": item.get("canonical_project_id") or "",
         "canonical_unit_id": "",
         "credibility_score": None,
         "risk_level": "",
@@ -2056,7 +2083,8 @@ RENT_RESULT_FIELDS = (
     "rent_sample_count", "compatible_rent_count", "independent_rent_count",
     "rent_psf", "area_adjusted_asking_rent", "estimator_disagreement",
     "estimator_disagreement_pct", "rent_estimate_eligible",
-    "rent_exclusion_reason", "matched_rent_listing_ids",
+    "rent_exclusion_reason", "rent_exclusion_codes", "rent_evidence_gaps",
+    "rent_evidence_gap_codes", "matched_rent_listing_ids",
     "matched_rent_unit_ids", "matched_area_min", "matched_area_max",
     "matched_bedrooms", "rent_dispersion", "rent_dispersion_basis",
     "rent_observation_age", "rent_data_as_of",
@@ -2121,11 +2149,18 @@ def calculate_all_metrics(
     all_sale = deduplicate_listings(get_all_sale_listings(state_db))
     for item in all_sale:
         _backfill_provenance(item, config)
+        item["geographic_state"] = identity.geographic_state(item)
     rent_lookup = rp.RentLookup(
         str(rent_db or RENT_CACHE_DB),
         min_psf_comparables=int(rent_cfg.get("min_psf_comparables", 3)),
         max_psf_fallback_bedrooms=int(rent_cfg.get("psf_fallback_max_bedrooms", 3)),
         config=config,
+    )
+    # Legacy rows use a state/name canonical ID; source-ID rows use the portal
+    # development ID.  Apply only the conservative, one-to-one, geography
+    # qualified crosswalk described by identity.conservative_source_aliases.
+    identity.conservative_source_aliases(
+        all_sale, known_project_ids=set(rent_lookup.by_project),
     )
 
     valid_sale: list[dict] = []
@@ -2312,6 +2347,7 @@ def calculate_all_metrics(
             "state": item.get("state", ""),
             "area_name": item.get("area_name", ""),
             "listing_region": item.get("listing_region", ""),
+            "geographic_state": item.get("geographic_state", ""),
             "listing_district": item.get("listing_district", ""),
             "price": price,
             "psf": psf,
@@ -2447,6 +2483,7 @@ def calculate_all_metrics(
             "material_review_reasons": "",
             "rent_estimate_eligible": bool(rent.get("rent_estimate_eligible")),
             "rent_exclusion_reason": rent.get("rent_exclusion_reason", ""),
+            "rent_exclusion_codes": rent.get("rent_exclusion_codes", ""),
             "rent_listing_count": rent_count,
         })
         result.update(_listing_meta_fields(item))
@@ -2856,6 +2893,8 @@ def write_run_metadata(
     history_db: str | None = None,
     output_path: Path | None = None,
     request_budget: RequestBudget | None = None,
+    release_status: str = "FULL_REFRESH_PARTIAL",
+    portal_access: dict | None = None,
 ) -> None:
     def _range(values: list[str]) -> dict:
         clean = sorted(value for value in values if value)
@@ -3023,13 +3062,183 @@ def write_run_metadata(
             else None
         ),
     }
-    if (metadata["sale_data_age_days"] or 0) > 30:
-        metadata["warnings"].append(
-            "Sale listing snapshot is older than 30 days; run a full scrape before acting."
+
+    # v3.1.2: a single max-timestamp age hid the fact that most sales were
+    # stale and every rent observation was legacy-unverified.  Replace those
+    # two scalars with distributions plus usable-evidence counts.
+    now_dt = datetime.now(timezone.utc)
+
+    def _freshness_bucket(age: float | None) -> str:
+        if age is None:
+            return "unknown_or_future"
+        if age <= 7:
+            return "0-7d"
+        if age <= 30:
+            return "8-30d"
+        if age <= 90:
+            return "31-90d"
+        if age <= 180:
+            return "91-180d"
+        if age <= 365:
+            return "181-365d"
+        return "over_365d"
+
+    sale_ages = [
+        evidence_mod.age_days(
+            str(row.get("sale_scraped_at") or row.get("source_observed_at") or ""),
+            now=now_dt,
         )
-    if (metadata["rent_data_age_days"] or 0) > 31:
+        for row in all_metric_rows
+    ]
+    max_sale_age = float(config.get("data_quality", {}).get("max_sale_age_days", 30))
+    max_rent_age = float(config.get("data_quality", {}).get("max_rent_age_days", 30))
+    fresh_integrity_rows = [
+        row for row, age in zip(all_metric_rows, sale_ages)
+        if bool(row.get("data_integrity_valid"))
+        and age is not None and age <= max_sale_age
+    ]
+    detail_fresh_rows = [
+        row for row in all_metric_rows
+        if bool(row.get("detail_fields_matched"))
+        and str(row.get("verification_freshness_status") or "").upper() == "ACTIVE"
+    ]
+    rent_rows_for_freshness: list[sqlite3.Row] = []
+    try:
+        rent_conn_fresh = sqlite3.connect(str(rent_db or RENT_CACHE_DB))
+        rent_conn_fresh.row_factory = sqlite3.Row
+        try:
+            rent_rows_for_freshness = rent_conn_fresh.execute(
+                "SELECT observed_at, evidence_status, source_evidence, "
+                "price_semantic_status, whole_unit_status, rental_frequency, "
+                "rental_term_status, area_unit_status, identity_ambiguous "
+                "FROM rent_observations"
+            ).fetchall()
+        finally:
+            rent_conn_fresh.close()
+    except sqlite3.Error:
+        rent_rows_for_freshness = []
+    rent_ages = [
+        evidence_mod.age_days(row["observed_at"], now=now_dt)
+        for row in rent_rows_for_freshness
+    ]
+    legacy_rent = sum(
+        1 for row in rent_rows_for_freshness
+        if str(row["evidence_status"] or "").lower().startswith("legacy")
+        or "legacy" in str(row["source_evidence"] or "").lower()
+    )
+    fresh_supported_rent = sum(
+        1 for row, age in zip(rent_rows_for_freshness, rent_ages)
+        if age is not None and age <= max_rent_age
+        and not str(row["evidence_status"] or "").lower().startswith("legacy")
+        and "legacy" not in str(row["source_evidence"] or "").lower()
+        and str(row["price_semantic_status"] or "").upper() == "SUPPORTED"
+        and str(row["whole_unit_status"] or "").lower() == "whole"
+        and str(row["rental_frequency"] or "").lower() == "monthly"
+        and str(row["rental_term_status"] or "").lower()
+        not in {"", "unknown", "short_term", "short-term"}
+        and str(row["area_unit_status"] or "").lower()
+        in {"sqft", "sqm_converted", "converted_sqm"}
+        and str(row["identity_ambiguous"] or "0") not in {"1", "true", "True"}
+    )
+    metadata["freshness"] = {
+        "as_of": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "sale": {
+            "raw_observation_age_days_distribution": dict(
+                sorted(Counter(_freshness_bucket(age) for age in sale_ages).items())
+            ),
+            "raw_observation_count": len(all_metric_rows),
+            "fresh_data_integrity_valid_sale_observations": len(fresh_integrity_rows),
+            "fresh_data_integrity_valid_sale_units": len({
+                str(row.get("canonical_unit_id") or row.get("listing_id"))
+                for row in fresh_integrity_rows
+            }),
+            "freshness_limit_days": max_sale_age,
+        },
+        "rent": {
+            "raw_observation_age_days_distribution": dict(
+                sorted(Counter(_freshness_bucket(age) for age in rent_ages).items())
+            ),
+            "raw_observation_count": len(rent_rows_for_freshness),
+            "fresh_supported_rental_observations": fresh_supported_rent,
+            "legacy_unverified_rental_observations": legacy_rent,
+            "freshness_limit_days": max_rent_age,
+        },
+        "detail": {
+            "fully_matched_fresh_detail_evidence_observations": len(detail_fresh_rows),
+            "fully_matched_fresh_detail_evidence_units": len({
+                str(row.get("canonical_unit_id") or row.get("listing_id"))
+                for row in detail_fresh_rows
+            }),
+        },
+        "qualified_financial_rows": sum(
+            1 for row in all_metric_rows if bool(row.get("investment_data_eligible"))
+        ),
+        "rows_with_gross_yield_financials": sum(
+            1 for row in all_metric_rows
+            if row.get("gross_yield_pct") not in (None, "")
+        ),
+        "reference_coverage_by_source_population": (
+            (v3_result or {}).get("reference_source_summary") or {}
+        ),
+    }
+    metadata["coverage_scope"] = (v3_result or {}).get("coverage_scope") or {}
+    metadata["evidence_completeness"] = (v3_result or {}).get("evidence_completeness")
+    metadata["suspicious_classes"] = (
+        (v3_result or {}).get("suspicious_class_counts") or {}
+    )
+    metadata["suspicious_categories_multilabel"] = (
+        (v3_result or {}).get("suspicious_category_counts") or {}
+    )
+    metadata["release_status"] = release_status
+    metadata["portal_access"] = portal_access or {
+        "status": "NOT_APPLICABLE_OFFLINE_RESCORE",
+        "tripped": False,
+    }
+    metadata["research_queue"] = {
+        "rows": len((v3_result or {}).get("research_queue_rows") or []),
+        "targeted_plan_rows": len(
+            (v3_result or {}).get("targeted_collection_plan_rows") or []
+        ),
+        "record_type": "RESEARCH_PRIORITY_DIAGNOSTIC_NOT_INVESTMENT_RANKING",
+        "qualified_projects": len(
+            (v3_result or {}).get("qualified_project_rows") or []
+        ),
+        "qualified_properties": len(shortlist),
+        "evidence_recovery": (v3_result or {}).get("evidence_recovery_summary") or {},
+    }
+    metadata["evidence_recovery"] = (
+        (v3_result or {}).get("evidence_recovery_summary") or {}
+    )
+    metadata["qualified_outputs"] = {
+        "best_projects_qualified_rows": len(
+            (v3_result or {}).get("qualified_project_rows") or []
+        ),
+        "qualified_properties_rows": len(shortlist),
+        "qualified_property_definition": (
+            "default_shortlist_eligible=yes / investment_data_eligible and "
+            "all existing evidence gates passed"
+        ),
+    }
+    # The old max-timestamp scalars were misleading; freshness is now only
+    # reported through the distribution/usable-evidence block above.
+    metadata.pop("sale_data_age_days", None)
+    metadata.pop("rent_data_age_days", None)
+
+    sale_over_limit = sum(
+        1 for age in sale_ages
+        if age is None or age > max_sale_age
+    )
+    if sale_over_limit:
         metadata["warnings"].append(
-            "Rent cache is older than its TTL; refresh with --refresh-rent."
+            f"{sale_over_limit}/{len(sale_ages)} raw sale observations are older "
+            f"than {max_sale_age:g} days (or have an unknown timestamp); the "
+            "distribution is in freshness.sale."
+        )
+    if legacy_rent and not fresh_supported_rent:
+        metadata["warnings"].append(
+            f"{legacy_rent}/{len(rent_rows_for_freshness)} rent observations are "
+            "legacy-unverified and zero are fresh supported evidence; a refresh "
+            "is required."
         )
     if areas_with_sale_data < defined_areas:
         metadata["warnings"].append(
@@ -3214,6 +3423,13 @@ def run_scraper(
     scraper: cloudscraper.CloudScraper | None = None
     district_map: dict[str, str] = {}
     city_codes: dict[str, str] = {}
+    breaker_cfg = config.get("scraper", {}).get(
+        "portal_access_circuit_breaker", {}
+    ) or {}
+    portal_breaker = portal_access.PortalAccessBreaker(
+        int(breaker_cfg.get("consecutive_403_threshold", 3)),
+        breaker_cfg.get("status_codes") or [403],
+    )
 
     if not rescore_only or verify_shortlist:
         scraper = cloudscraper.create_scraper(
@@ -3233,19 +3449,34 @@ def run_scraper(
             scraper = BudgetedScraper(scraper, budget)
         if budget is not None and budget.max_requests <= 0:
             scraper = None
+        if scraper is not None:
+            scraper = portal_access.CircuitBreakerScraper(
+                scraper, portal_breaker,
+            )
 
     network_allowed = bool(
         scraper is not None
         and (budget is None or not budget.exhausted)
     )
+    access_restricted = bool(portal_breaker.tripped)
     sale_active = bool(not skip_sale and not rescore_only and network_allowed)
     if sale_active and not pilot:
         log.info("Phase A: discovering live district codes...")
-        discovered = dd.discover_all_districts(
-            str(CITIES_FILE), scraper,
-            delay=float(config.get("scraper", {}).get("request_delay_seconds", 2)),
-            pages_to_scrape=20,
-        )
+        try:
+            discovered = dd.discover_all_districts(
+                str(CITIES_FILE), scraper,
+                delay=float(config.get("scraper", {}).get("request_delay_seconds", 2)),
+                pages_to_scrape=20,
+            )
+        except portal_access.PortalAccessRestricted as exc:
+            access_restricted = True
+            network_allowed = False
+            sale_active = False
+            log.error(
+                "ACCESS_RESTRICTED during district discovery: %s; stopping "
+                "portal collection and preserving checkpoints", exc,
+            )
+            discovered = {}
         for key, info in discovered.items():
             if isinstance(info, dict):
                 district_map[key] = info.get("code") or ""
@@ -3340,20 +3571,29 @@ def run_scraper(
                 break
             progress.set_postfix_str(area_name[:30], refresh=False)
             code = district_map.get(pgb.area_key(state, area_name)) or None
-            count = scrape_sale_area(
-                state, area_name, code, config, scraper,
-                state_db, resume=resume,
-                collection_generation=sale_generation,
-                generation_started_at=sale_generation_started,
-                raw_sample_dir=(
-                    str(output("raw_samples")) if pilot else None
-                ),
-            )
+            try:
+                count = scrape_sale_area(
+                    state, area_name, code, config, scraper,
+                    state_db, resume=resume,
+                    collection_generation=sale_generation,
+                    generation_started_at=sale_generation_started,
+                    raw_sample_dir=(
+                        str(output("raw_samples")) if pilot else None
+                    ),
+                )
+            except portal_access.PortalAccessRestricted as exc:
+                access_restricted = True
+                network_allowed = False
+                log.error(
+                    "ACCESS_RESTRICTED during sale acquisition (%s [%s]): %s; "
+                    "stopping all portal collection", area_name, state, exc,
+                )
+                break
             log.info("  %s [%s]: %s listings parsed", area_name, state, count)
         progress.close()
         if sale_generation:
             mark_collection_generation_complete(
-                state_db, sale_generation, not candidates,
+                state_db, sale_generation, not candidates and not access_restricted,
             )
     elif not rescore_only and not skip_sale:
         log.info("Sale scrape skipped: no network client or request budget.")
@@ -3413,19 +3653,30 @@ def run_scraper(
             if budget is not None and budget.exhausted:
                 log.warning("Request budget exhausted; stopping reference phase")
                 break
+            if access_restricted:
+                break
             code = district_map.get(pgb.area_key(state, area_name)) or None
-            scrape_sale_area(
-                state, area_name, code, config, scraper, state_db,
-                resume=resume, purpose="market_reference",
-                collection_generation=reference_generation,
-                generation_started_at=reference_generation_started,
-                raw_sample_dir=(
-                    str(output("raw_samples")) if pilot else None
-                ),
-            )
+            try:
+                scrape_sale_area(
+                    state, area_name, code, config, scraper, state_db,
+                    resume=resume, purpose="market_reference",
+                    collection_generation=reference_generation,
+                    generation_started_at=reference_generation_started,
+                    raw_sample_dir=(
+                        str(output("raw_samples")) if pilot else None
+                    ),
+                )
+            except portal_access.PortalAccessRestricted as exc:
+                access_restricted = True
+                network_allowed = False
+                log.error(
+                    "ACCESS_RESTRICTED during reference collection (%s [%s]): %s; "
+                    "stopping all portal collection", area_name, state, exc,
+                )
+                break
         if reference_generation:
             mark_collection_generation_complete(
-                state_db, reference_generation, True,
+                state_db, reference_generation, not access_restricted,
             )
 
     create_state_schema(state_db)
@@ -3467,10 +3718,18 @@ def run_scraper(
                 "DB%s", len(projects),
                 f" (capped to {max_projects})" if restricted else "",
             )
-        scrape_rent_for_projects(
-            projects, config, scraper, refresh=refresh_rent,
-            state_db=state_db, rent_db=rent_db,
-        )
+        try:
+            scrape_rent_for_projects(
+                projects, config, scraper, refresh=refresh_rent,
+                state_db=state_db, rent_db=rent_db,
+            )
+        except portal_access.PortalAccessRestricted as exc:
+            access_restricted = True
+            network_allowed = False
+            log.error(
+                "ACCESS_RESTRICTED during rent refresh: %s; stopping portal "
+                "collection and keeping all checkpoints", exc,
+            )
 
     log.info("Phase D/E: scoring, ranking and writing outputs...")
     scored, unscored = calculate_all_metrics(state_db, config, rent_db=rent_db)
@@ -3492,7 +3751,7 @@ def run_scraper(
         started_at=run_started_at,
         mode=execution_mode,
         collection_generation=(
-            sale_generation if sale_active and "sale_generation" in locals()
+            sale_generation if "sale_generation" in locals() and sale_generation
             else ""
         ),
         collection_scope=(
@@ -3500,6 +3759,18 @@ def run_scraper(
         ),
     )
     shortlist = v3_result["shortlist"]
+    all_final_rows = v3_result["scored"] + v3_result["unscored"]
+    recovery_artifacts = evidence_recovery.write_recovery_artifacts(
+        PROJECT_ROOT, output_path, all_final_rows,
+        state_db=state_db, rent_db=rent_db, history_db=history_db,
+        config=config,
+    )
+    reference_artifacts = evidence_recovery.write_reference_source_artifacts(
+        all_final_rows, output_path,
+    )
+    v3_result["evidence_recovery_summary"] = recovery_artifacts["summary"]
+    v3_result["reference_source_summary"] = reference_artifacts["summary"]
+    v3_result["reference_source_population_rows"] = reference_artifacts["rows"]
     scored.sort(key=lambda row: (
         float(row.get("_adjusted_score_raw") or 0.0),
         float(row.get("_revised_investment_score_raw") or 0.0),
@@ -3518,6 +3789,25 @@ def run_scraper(
     write_csv(
         v3_result.get("segment_rows", []), output("project_segment_ranking.csv"),
         project_ranking.SEGMENT_COLUMNS,
+    )
+    write_csv(
+        v3_result.get("qualified_project_rows", []),
+        output("best_projects_qualified.csv"),
+        project_ranking.PROJECT_COLUMNS,
+    )
+    write_csv(
+        v3_result.get("segment_rows", []),
+        output("project_eligibility_audit.csv"),
+        project_ranking.SEGMENT_COLUMNS,
+    )
+    write_csv(
+        v3_result.get("research_queue_rows", []),
+        output("project_research_queue.csv"), research_queue.QUEUE_COLUMNS,
+    )
+    write_csv(
+        v3_result.get("targeted_collection_plan_rows", []),
+        output("targeted_collection_plan.csv"),
+        research_queue.TARGETED_PLAN_COLUMNS,
     )
     write_csv(
         v3_result.get("opportunity_watchlist_rows", []),
@@ -3574,34 +3864,145 @@ def run_scraper(
     verification_preview = _workbook_audit_preview(
         v3_result.get("verification_audit_rows", []), workbook_audit_limit,
     )
+    segment_reason_counts = Counter(
+        reason.strip()
+        for row in v3_result.get("segment_rows", [])
+        for reason in str(row.get("Qualification Reasons") or "").split(";")
+        if reason.strip()
+    )
+    eligibility_reason_counts = Counter(
+        str(reason).strip()
+        for row in all_final_rows
+        for reason in (
+            row.get("_eligibility_reason_list")
+            or str(row.get("eligibility_reasons") or "").split(";")
+        )
+        if str(reason).strip()
+    )
+    top_project_reasons = "; ".join(
+        f"{reason} ({count})"
+        for reason, count in segment_reason_counts.most_common(6)
+    ) or "no qualification reasons recorded"
+    top_property_reasons = "; ".join(
+        f"{reason} ({count})"
+        for reason, count in eligibility_reason_counts.most_common(6)
+    ) or "no qualification reasons recorded"
+    qualified_projects = v3_result.get("qualified_project_rows", [])
+    qualified_property_rows = shortlist
+    qualified_project_sheet_rows = [
+        {
+            **row,
+            "Rank": row.get("Rank")
+            if isinstance(row.get("Rank"), int) else "—",
+        }
+        for row in qualified_projects
+    ]
+    qualified_property_sheet_rows = list(qualified_property_rows)
+    project_qualification_note = (
+        f"QUALIFIED PROJECTS: {len(qualified_projects)}. "
+        "Only a project whose strongest segment passes every current evidence gate "
+        "is ranked here; zero rows means no investment recommendation is being "
+        "made. "
+        f"{len(v3_result.get('segment_rows', []))} unranked project/segment "
+        "evidence rows are retained in 'Project Eligibility Audit' for diagnosis. "
+        f"Top qualification blockers: {top_project_reasons}."
+    )
+    property_qualification_note = (
+        f"QUALIFIED PROPERTIES: {len(qualified_property_rows)}. "
+        "Only individual rows with investment_data_eligible=yes under all current "
+        "evidence gates are listed here; zero means no investment recommendation. "
+        f"Top eligibility blockers: {top_property_reasons}."
+    )
+    recovery_summary = recovery_artifacts["summary"]
+    evidence_recovery_note = (
+        "Evidence recovery audit: "
+        f"{recovery_summary.get('rent_observations_total', 0)} rent observations "
+        f"({recovery_summary.get('rent_observations_recoverable', 0)} recoverable); "
+        f"{recovery_summary.get('cached_detail_payloads_total', 0)} cached detail "
+        f"payloads ({recovery_summary.get('cached_detail_payloads_recovered', 0)} "
+        "reparsed to matched detail evidence); "
+        f"{recovery_summary.get('legacy_sale_observations_missing_provenance', 0)} "
+        "legacy sale observations still missing provenance. The full report is "
+        "evidence_recovery_report.csv; nothing was inferred from price magnitude."
+    )
+    research_queue_note = (
+        "RESEARCH PRIORITY ONLY — NOT AN INVESTMENT RANKING. "
+        f"{len(v3_result.get('research_queue_rows', []))} canonical, non-marketing "
+        "segment rows ranked on evidence-readiness, usable sale-unit coverage, "
+        "existing compatible evidence, freshness/identity quality and acquisition-"
+        "budget suitability. No yield, net-worth, discount or provisional score is "
+        "used. The top "
+        f"{len(v3_result.get('targeted_collection_plan_rows', []))} rows are the "
+        "bounded targeted collection plan (targeted_collection_plan.csv)."
+    )
+    recovery_workbook_rows = sorted(
+        recovery_artifacts["recovery_rows"],
+        key=lambda row: (
+            0 if str(row.get("recovery_decision") or "").startswith("RECOVERED") else 1,
+            str(row.get("evidence_family") or ""),
+            str(row.get("listing_id") or ""),
+        ),
+    )[:workbook_audit_limit]
+    queue_preview = v3_result.get("research_queue_rows", [])[:workbook_audit_limit]
+    eligibility_preview = v3_result.get("segment_rows", [])
+    reference_preview = v3_result.get("reference_source_population_rows", [])
+    if not reference_preview:
+        # Rebuild the audit rows only for the workbook preview if the pipeline
+        # caller did not retain the exported list.
+        reference_preview = evidence_recovery.build_reference_source_audit(
+            all_final_rows
+        )[:workbook_audit_limit]
     wrote_workbook = excel_export.export_workbook(
         output("rental_yield_v3.xlsx"),
         [
-            ("Best Projects", best_project_rows,
-             project_ranking.BEST_PROJECT_VISIBLE_COLUMNS),
-            ("Project Segments", v3_result.get("segment_rows", []),
+            ("Best Projects — Qualified", qualified_project_sheet_rows,
+             project_ranking.PROJECT_COLUMNS),
+            ("Qualified Properties", qualified_property_sheet_rows,
+             SCORED_FIELDS),
+            ("Project Research Queue", queue_preview,
+             research_queue.QUEUE_COLUMNS),
+            ("Project Eligibility Audit", eligibility_preview,
              project_ranking.SEGMENT_COLUMNS),
-            ("Top Shortlist", shortlist, SCORED_FIELDS),
             ("Opportunity Watchlist",
              v3_result.get("opportunity_watchlist_rows", []), OPPORTUNITY_FIELDS),
-            ("Project History", v3_result["project_history_rows"],
-             ["Snapshot Month"] + project_ranking.PROJECT_COLUMNS),
+            ("Evidence Recovery", recovery_workbook_rows,
+             evidence_recovery.RECOVERY_COLUMNS),
             ("Data Quality", data_quality_preview,
              DATA_INTEGRITY_FIELDS),
-            ("Suspicious Listings", v3_result["suspicious_rows"], v3_pipeline.SUSPICIOUS_FIELDS),
+            ("Project History", v3_result["project_history_rows"],
+             ["Snapshot Month"] + project_ranking.PROJECT_COLUMNS),
+            ("Suspicious Listings", v3_result["suspicious_rows"],
+             v3_pipeline.SUSPICIOUS_FIELDS),
             ("Verification Audit", verification_preview, audit_fields),
+            ("Reference Source Audit", reference_preview[:workbook_audit_limit],
+             evidence_recovery.REFERENCE_SOURCE_AUDIT_COLUMNS),
         ],
         notes=[
-            "Asking prices and rents are not achieved transaction/tenancy data.",
-            "A live listing page is not proof that the unit is genuinely available at that price.",
-            "Best Projects reports each project's strongest qualifying segment; "
-            "segment economics are not the project average.",
-            "Project ranking confidence uses qualifying independent monthly observations "
-            "(3 minimum, 6+ stronger). Unknown history is not confirmed history.",
-            "Review suspicious_listings.csv and verification_audit.csv before contacting agents.",
-            f"Workbook audit sheets are capped at {workbook_audit_limit} "
-            "most relevant rows; complete audit data is in the CSV files.",
+            "Release status: FULL_REFRESH_PARTIAL. Asking prices and rents are "
+            "advertised observations, not achieved transactions or signed tenancies.",
+            "A live listing page is not proof that the unit is genuinely available "
+            "at that price. No paid-AI call was made during this offline rescue.",
+            "Best Projects — Qualified and Qualified Properties contain ONLY rows "
+            "that pass every existing quality gate. Zero qualified rows means no "
+            "investment recommendation is being made.",
+            "Project Research Queue is an evidence-collection priority list, NOT "
+            "an investment ranking. It uses no yield, net-worth or discount reward.",
+            "Required monthly rent fields are hypothetical break-even scenarios "
+            "using the configured model; they are NOT estimated achievable rents.",
+            "Observed prices are advertised asking prices, not market valuations. "
+            "Review Evidence Recovery, Project Eligibility Audit, suspicious_listings.csv "
+            "and verification_audit.csv before contacting agents.",
+            "Project ranking confidence uses qualifying independent monthly "
+            "observations (3 minimum, 6+ stronger). Unknown history is not confirmed.",
+            f"Workbook audit sheets are capped at {workbook_audit_limit} rows where "
+            "marked; complete data remains in the CSV files.",
         ],
+        sheet_notes={
+            "Best Projects — Qualified": project_qualification_note,
+            "Qualified Properties": property_qualification_note,
+            "Project Research Queue": research_queue_note,
+            "Evidence Recovery": evidence_recovery_note,
+        },
     )
     if wrote_workbook:
         log.info("Wrote Excel workbook to %s", output("rental_yield_v3.xlsx"))
@@ -3626,10 +4027,24 @@ def run_scraper(
         state_db, rent_db, str(CITIES_FILE), city_codes,
         output_path=output("area_progress.csv"),
     )
+    portal_snapshot = portal_breaker.snapshot()
+    portal_snapshot["network_client_created"] = scraper is not None
+    if rescore_only and scraper is None:
+        portal_snapshot["status"] = "OFFLINE_RESCORE_NO_NETWORK_REQUESTS"
+    release_status = "FULL_REFRESH_PARTIAL"
+    if (
+        not rescore_only
+        and not access_restricted
+        and str(v3_result.get("evidence_completeness") or "").startswith("COMPLETE")
+        and v3_result.get("evidence_coverage") == "ADEQUATE"
+        and int(v3_result.get("project_ranked") or 0) > 0
+    ):
+        release_status = "FULL_REFRESH_COMPLETED"
     write_run_metadata(
         config, scored, unscored, shortlist, v3_result,
         state_db=state_db, rent_db=rent_db, history_db=history_db,
         output_path=output("run_metadata.json"), request_budget=budget,
+        release_status=release_status, portal_access=portal_snapshot,
     )
     print_summary(scored, shortlist, unscored)
     log.info("Scraper run complete.")

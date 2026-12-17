@@ -29,6 +29,7 @@ from bs4 import BeautifulSoup
 import history as history_mod
 import pg_common as pgb
 import price_semantics as price_sem
+from portal_access import PortalAccessRestricted
 import segments
 
 log = logging.getLogger(__name__)
@@ -533,6 +534,8 @@ def fetch_listing_detail(
             listing_id=listing_id, http_status=int(getattr(response, "status_code", 0)),
             fetched_at=fetched_at, source=source,
         )
+    except PortalAccessRestricted:
+        raise
     except Exception as exc:
         log.warning("Detail fetch failed for %s: %s", listing_id, exc)
         return {
@@ -1238,6 +1241,13 @@ def apply_detail_results(
         detail = details.get(str(row.get("listing_id")))
         if not detail:
             continue
+        row.setdefault("_original_evidence_level", row.get("evidence_level") or "")
+        row["detail_reparsed_from_cached_payload"] = bool(
+            detail.get("_recovered_by")
+        )
+        row["detail_recovery_fields"] = "; ".join(
+            detail.get("_recovered_fields") or []
+        )
         # imported lazily to avoid a circular import at module load
         import credibility
         credibility._attach_detail(row, detail)
@@ -1418,7 +1428,7 @@ def detail_field_evidence(
         )
     else:
         import identity
-        card_state = str(row.get("state") or "")
+        card_state = str(row.get("geographic_state") or row.get("state") or "")
         detail_state_geo = str(detail.get("region_text") or "")
         card_canonical = identity.canonical_project_id(card_project, card_state)
         detail_canonical = (
@@ -1738,6 +1748,178 @@ def validate_price_correction(
     return True, "detail_fields_match_and_price_confirmed"
 
 
+def upgrade_legacy_cached_detail(
+    detail: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Reparse an older cached detail payload with current validated fields.
+
+    The original detail-page extraction predates the v3.1.1 field-level
+    evidence schema.  Its ``payload_json`` still carries the original page
+    facts (listing id, price text and price type, floor-area text, bedroom
+    count, listing type, region).  This adapter reuses the *current*
+    validated price/area/bedroom parsers on those retained facts and never
+    copies a value from the search card.  Original timestamps, content hashes
+    and raw fields are preserved.  A payload that already has the current
+    schema is returned unchanged.
+    """
+    out = dict(detail)
+    if out.get("observed_listing_id") not in (None, ""):
+        return out
+    listing_id = out.get("listing_id")
+    if listing_id in (None, ""):
+        return out
+    out["observed_listing_id"] = listing_id
+    out.setdefault("requested_listing_id", listing_id)
+    out["_recovered_by"] = "v3.1.2_cached_detail_reparse"
+    recovered: list[str] = []
+
+    # Price: feed the retained detail-page price fields to the current sale
+    # price parser.  No search-card value is used here.
+    listing_data = {
+        "id": listing_id,
+        "price": out.get("price"),
+        "pricePretty": out.get("price_pretty") or out.get("pricePretty"),
+        "listingType": out.get("listing_type"),
+        "typeCode": out.get("listing_type"),
+        "additionalData": {
+            "priceType": out.get("price_type") or "",
+            "regionText": out.get("region_text") or "",
+        },
+    }
+    try:
+        price_details = pgb.parse_price_details(
+            {"listingData": listing_data}, listing_purpose="sale",
+            observed_at=out.get("fetched_at"),
+        )
+    except Exception:
+        price_details = {}
+    if price_details:
+        out["price_details"] = price_details
+        for field, source in (
+            ("currency", "currency"),
+            ("payment_frequency", "payment_frequency"),
+            ("price_semantic_type", "price_semantic_type"),
+            ("price_semantic_status", "price_semantic_status"),
+            ("price_parser_reasons", "price_parser_reasons"),
+        ):
+            if price_details.get(source) not in (None, ""):
+                out[field] = price_details[source]
+                recovered.append(field)
+    listing_type = str(out.get("listing_type") or "").upper()
+    if listing_type in {"SALE", "NEW"}:
+        out["transaction_kind"] = "sale"
+        recovered.append("transaction_kind")
+    elif listing_type in {"RENT", "RENTAL"}:
+        out["transaction_kind"] = "rent"
+        recovered.append("transaction_kind")
+
+    # Floor area: only accept an explicitly unit-bearing text retained in the
+    # detail payload (metatable, amenities or listing features).  The
+    # structured numeric floor_area alone is not enough to assert sqft.
+    details_obj: dict[str, Any] = {}
+    try:
+        parsed_details = json.loads(str(out.get("details_json") or "{}"))
+        if isinstance(parsed_details, Mapping):
+            details_obj = dict(parsed_details)
+    except (TypeError, ValueError):
+        details_obj = {}
+
+    texts: list[str] = []
+    for item in details_obj.get("details") or []:
+        if isinstance(item, Mapping):
+            texts.append(str(item.get("value") or item.get("text") or ""))
+        else:
+            texts.append(str(item))
+    for container in (
+        (details_obj.get("detailsData") or {}).get("metatable", {}) or {},
+        details_obj.get("propertyOverview") or {},
+    ):
+        items = container.get("items") if isinstance(container, Mapping) else None
+        if isinstance(items, list):
+            texts.extend(
+                str(item.get("value") or item.get("text") or "")
+                for item in items if isinstance(item, Mapping)
+            )
+    try:
+        amenities = (
+            ((details_obj.get("propertyOverview") or {}).get("propertyInfo") or {})
+            .get("amenities") or []
+        )
+    except AttributeError:
+        amenities = []
+    for amenity in amenities:
+        if isinstance(amenity, Mapping) and str(amenity.get("unit") or "").lower().startswith("sq"):
+            texts.append(f"{amenity.get('value')} {amenity.get('unit')}")
+    # Legacy payload shape has a flat details list and the nested overview.
+    for item in details_obj.get("listingFeatures") or []:
+        if isinstance(item, Mapping):
+            texts.append(str(item.get("text") or item.get("value") or ""))
+
+    area_candidates: list[dict[str, Any]] = []
+    for text in texts:
+        if not re.search(r"(?i)floor\s*area|\bsq\.?\s*ft\b|\bsq\.?\s*m\b|\bSQFT\b", text):
+            continue
+        try:
+            parsed = pgb.parse_area_text(text)
+        except Exception:
+            continue
+        if parsed.get("area_sqft") is not None:
+            area_candidates.append(parsed)
+    if area_candidates:
+        raw_area = out.get("floor_area")
+        try:
+            raw_number = float(raw_area) if raw_area not in (None, "") else None
+        except (TypeError, ValueError):
+            raw_number = None
+        chosen = area_candidates[0]
+        if raw_number is not None:
+            for candidate in area_candidates:
+                try:
+                    source_value = float(candidate.get("area_source_value") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if abs(source_value - raw_number) <= max(1.0, raw_number * 0.02):
+                    chosen = candidate
+                    break
+        out["floor_area_sqft"] = chosen.get("area_sqft")
+        out["floor_area_unit_status"] = chosen.get("area_unit_status") or "unknown"
+        out["floor_area_source_value"] = chosen.get("area_source_value")
+        out["floor_area_source_unit"] = chosen.get("area_source_unit") or ""
+        recovered.extend(("floor_area_sqft", "floor_area_unit_status"))
+
+    bedrooms = out.get("bedrooms")
+    if bedrooms not in (None, ""):
+        try:
+            number = float(bedrooms)
+            if math.isfinite(number) and number.is_integer() and number >= 0:
+                out["bedrooms_status"] = "studio" if number == 0 else "known"
+                recovered.append("bedrooms_status")
+            else:
+                out["bedrooms_status"] = "non_integral"
+        except (TypeError, ValueError):
+            pass
+    layout_text = " ".join(str(out.get(k) or "") for k in ("title", "description")).lower()
+    if not out.get("detailed_layout_type"):
+        for token, label in (
+            ("dual key", "dual_key"), ("dual-key", "dual_key"),
+            ("duplex", "duplex"), ("penthouse", "penthouse"), ("soho", "soho"),
+        ):
+            if token in layout_text:
+                out["detailed_layout_type"] = label
+                recovered.append("detailed_layout_type")
+                break
+    property_text = " ".join(texts).lower()
+    if not out.get("property_type"):
+        for label in ("service residence", "serviced residence", "serviced apartment",
+                      "condominium", "condo", "apartment", "flat"):
+            if label in property_text:
+                out["property_type"] = label.title()
+                recovered.append("property_type")
+                break
+    out["_recovered_fields"] = sorted(set(recovered))
+    return out
+
+
 def restore_cached_details(
     rows: list[dict[str, Any]], history_db: str, config: Mapping[str, Any],
 ) -> dict[str, dict[str, Any]]:
@@ -1756,7 +1938,9 @@ def restore_cached_details(
             continue
         cached = history_mod.cached_detail(history_db, listing_id, ttl)
         if cached:
-            restored[str(listing_id)] = cached_detail_payload(cached)
+            restored[str(listing_id)] = upgrade_legacy_cached_detail(
+                cached_detail_payload(cached)
+            )
     if restored:
         apply_detail_results(rows, restored)
     return restored
@@ -1852,6 +2036,7 @@ __all__ = [
     "apply_detail_results",
     "detail_field_mismatches",
     "validate_price_correction",
+    "upgrade_legacy_cached_detail",
     "restore_cached_details",
     "AICallBudget",
     "DeepSeekClient",

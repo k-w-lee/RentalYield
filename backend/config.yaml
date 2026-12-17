@@ -21,7 +21,13 @@ scraper:
   # pages, stopping when the count is adequate or this budget is exhausted.
   adaptive_rent_max_pages: 3
   adaptive_rent_request_budget: 30
-  rent_cache_ttl_days: 31        # monthly runs refresh stale project rents
+  rent_cache_ttl_days: 30        # must not exceed data_quality.max_rent_age_days
+  # Stop all portal collection after this many consecutive HTTP 403s.  The
+  # breaker is shared by sale/reference/rent/detail requests; checkpoints and
+  # partial results are preserved and the release remains PARTIAL.
+  portal_access_circuit_breaker:
+    consecutive_403_threshold: 3
+    status_codes: [403]
 
 # User agents rotated per request
 user_agents:
@@ -510,6 +516,20 @@ scoring:
 # Market reference data captured for the report and run_metadata.json.
 # These values document the calibration; the live values used in formulas
 # are in loan / costs / scoring above.
+# v3.1.2 diagnostic-only research queue.  It is NOT an investment ranking and
+# its components never use yield, net worth or discount magnitude.
+research_queue:
+  weights:
+    evidence_readiness: 0.35
+    independent_usable_sale_unit_coverage: 0.25
+    existing_compatible_evidence_availability: 0.20
+    freshness_identity_quality: 0.15
+    acquisition_budget_suitability: 0.05
+  target_segment_count: 20
+  minimum_advertisements: 1
+  request_budget_per_segment: 8
+  max_detail_pages_per_segment: 5
+
 market:
   as_of: "2026-12-16"
   opr_percent: 2.75

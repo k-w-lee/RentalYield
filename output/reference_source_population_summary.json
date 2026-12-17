@@ -1,0 +1,25 @@
+{
+  "rows": 30029,
+  "verdicts": {
+    "CONTRADICTORY": 444,
+    "INDICATIVE": 327,
+    "INSUFFICIENT": 14475,
+    "SUPPORTED": 14783
+  },
+  "subject_source_population": {
+    "ACQUISITION_BUDGET_FILTERED_ONLY": 18450,
+    "NONE": 11579
+  },
+  "supported_rows": 14783,
+  "supported_by_source_population": {
+    "ACQUISITION_BUDGET_FILTERED_ONLY": 14783
+  },
+  "supported_distinct_comparable_ids": 4354,
+  "supported_with_unrestricted_reference_coverage": 0,
+  "dedicated_unrestricted_reference_observations_in_rows": 0,
+  "transaction_reference_observations_in_rows": 0,
+  "acquisition_reference_observations_in_rows": 3638569,
+  "historical_reference_observations_in_rows": 0,
+  "supported_with_acquisition_budget_filtered_only": 14783,
+  "supported_with_material_low_anomaly_flag": 1
+}

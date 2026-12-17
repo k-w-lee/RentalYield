@@ -28,6 +28,7 @@ import cloudscraper
 from bs4 import BeautifulSoup
 
 import pg_common as pgb
+from portal_access import PortalAccessRestricted
 
 log = logging.getLogger(__name__)
 
@@ -103,6 +104,8 @@ def extract_live_district_map(
         try:
             r = scraper.get(url, timeout=30)
             time.sleep(delay)
+        except PortalAccessRestricted:
+            raise
         except Exception as e:
             log.warning(f"  Page {page} fetch failed: {e}")
             attempts += 1
@@ -221,6 +224,8 @@ def discover_district_code(
     try:
         r = scraper.get(url, timeout=30, allow_redirects=True)
         time.sleep(delay)
+    except PortalAccessRestricted:
+        raise
     except Exception as e:
         log.warning(f"  Request failed: {e}")
         return None

@@ -137,6 +137,111 @@ def _reference_candidate_ok(
     return True
 
 
+def _reference_source_class(
+    row: Mapping[str, Any], config: Mapping[str, Any], now: datetime | None,
+) -> str:
+    """Classify one observation's role in a reference population.
+
+    Acquisition rows passed through the RM100k-1m budget filter; dedicated
+    reference rows came from a separate unrestricted search purpose; a
+    transaction would be an actual recorded sale (none exist in this
+    snapshot); stale legacy asking observations are historical context only.
+    """
+    if str(row.get("reference_source_type") or row.get("source_type") or "").lower() == "transaction":
+        return "transaction"
+    if row.get("_reference_only") or str(row.get("search_purpose") or "").lower() in {
+        "market_reference", "reference",
+    }:
+        return "dedicated_unrestricted_asking"
+    observed = evidence.effective_sale_observation(row, config, now=now)
+    age = evidence.age_days(observed, now=now)
+    max_age = float(config.get("data_quality", {}).get("max_sale_age_days", 30))
+    if age is not None and age > max_age:
+        return "historical_asking"
+    if str(row.get("search_purpose") or "").lower() == "acquisition" or not row.get("search_purpose"):
+        return "acquisition_budget_filtered"
+    return "other_asking"
+
+
+def _reference_source_metadata(
+    comp_ids: list[str], pool_by_id: Mapping[str, Mapping[str, Any]],
+    config: Mapping[str, Any], now: datetime | None,
+) -> dict[str, Any]:
+    """Summarise the source population and observation ages of comparable IDs."""
+    counts: Counter[str] = Counter()
+    purposes: Counter[str] = Counter()
+    ages: list[float] = []
+    outside_budget = 0
+    observed_times: list[str] = []
+    try:
+        min_price = float(config.get("scraper", {}).get("min_price", 100_000))
+        max_price = float(config.get("scraper", {}).get("max_price", 1_000_000))
+    except (TypeError, ValueError):
+        min_price, max_price = 100_000.0, 1_000_000.0
+    for listing_id in comp_ids:
+        candidate = pool_by_id.get(str(listing_id))
+        if not candidate:
+            continue
+        counts[_reference_source_class(candidate, config, now)] += 1
+        purposes[str(candidate.get("search_purpose") or "(legacy; absent)")] += 1
+        observed = evidence.effective_sale_observation(candidate, config, now=now)
+        age = evidence.age_days(observed, now=now)
+        if age is not None:
+            ages.append(age)
+        if observed:
+            observed_times.append(str(observed))
+        price = _num(candidate.get("price"))
+        if price is not None and not (min_price <= price <= max_price):
+            outside_budget += 1
+    if counts.get("transaction"):
+        population = "TRANSACTION"
+    elif counts.get("dedicated_unrestricted_asking"):
+        population = (
+            "DEDICATED_UNRESTRICTED_ASKING"
+            if set(counts) == {"dedicated_unrestricted_asking"}
+            else "MIXED_DEDICATED_AND_ACQUISITION"
+        )
+    elif counts.get("acquisition_budget_filtered") and counts.get("historical_asking"):
+        population = "MIXED_ACQUISITION_AND_HISTORICAL"
+    elif counts.get("acquisition_budget_filtered"):
+        population = "ACQUISITION_BUDGET_FILTERED_ONLY"
+    elif counts.get("historical_asking"):
+        population = "HISTORICAL_ASKING_ONLY"
+    elif counts.get("other_asking"):
+        population = "OTHER_ASKING"
+    else:
+        population = "NONE"
+    return {
+        "reference_source_population": population,
+        "reference_source_counts": dict(sorted(counts.items())),
+        "reference_source_search_purposes": dict(sorted(purposes.items())),
+        "reference_source_acquisition_count": counts.get("acquisition_budget_filtered", 0),
+        "reference_source_dedicated_count": counts.get("dedicated_unrestricted_asking", 0),
+        "reference_source_transaction_count": counts.get("transaction", 0),
+        "reference_source_historical_count": counts.get("historical_asking", 0),
+        "reference_source_outside_acquisition_budget_count": outside_budget,
+        "reference_source_unrestricted_coverage": bool(
+            counts.get("dedicated_unrestricted_asking") or counts.get("transaction")
+        ),
+        "reference_source_observation_age_min_days": round(min(ages), 2) if ages else None,
+        "reference_source_observation_age_max_days": round(max(ages), 2) if ages else None,
+        "reference_source_observation_oldest_at": min(observed_times) if observed_times else "",
+        "reference_source_observation_newest_at": max(observed_times) if observed_times else "",
+        "reference_source_budget_filter_status": (
+            "UNRESTRICTED_REFERENCE_POPULATION"
+            if counts.get("dedicated_unrestricted_asking") or counts.get("transaction")
+            else "ACQUISITION_BUDGET_FILTERED_ONLY"
+            if counts.get("acquisition_budget_filtered")
+            else "HISTORICAL_ASKING_UNVERIFIED"
+            if counts.get("historical_asking")
+            else "NONE"
+        ),
+        "reference_source_note": (
+            "Asking-price corroboration only; not a transaction or verified valuation."
+        ),
+    }
+
+
 def _price_disagreement_threshold(price: float, config: Mapping[str, Any]) -> float:
     dq = config.get("data_quality", {})
     return max(
@@ -664,6 +769,11 @@ def build_reference_evidence(
     """
     all_rows = list(rows)
     pool_rows = list(reference_rows) if reference_rows is not None else all_rows
+    pool_by_id: dict[str, dict[str, Any]] = {}
+    for item in pool_rows:
+        key = str(item.get("listing_id") or "")
+        if key:
+            pool_by_id[key] = item
     reps, unit_groups = build_unit_representatives(pool_rows, config)
     # Separate transaction rows from asking-price rows.  Transaction references
     # are used only when the configured minimum count is met.
@@ -877,6 +987,10 @@ def build_reference_evidence(
             reasons.append("unit_price_conflict")
             ref["material_review_reasons"] = list(dict.fromkeys(reasons))
             ref["reference_insufficient"] = True
+        ref.update(_reference_source_metadata(
+            [str(item) for item in (ref.get("comp_listing_ids") or [])],
+            pool_by_id, config, now,
+        ))
         reference_by_unit[unit_id] = ref
 
     # Attach evidence to every row (duplicates share unit evidence).
@@ -934,6 +1048,23 @@ def build_reference_evidence(
         row["comp_listing_ids"] = "; ".join(ref.get("comp_listing_ids") or [])
         row["transaction_comparable_count"] = ref.get("transaction_comparable_count", 0)
         row["reference_evidence_kind"] = ref.get("reference_evidence_kind", "asking_price")
+        for key in (
+            "reference_source_population", "reference_source_counts",
+            "reference_source_search_purposes",
+            "reference_source_acquisition_count",
+            "reference_source_dedicated_count",
+            "reference_source_transaction_count",
+            "reference_source_historical_count",
+            "reference_source_outside_acquisition_budget_count",
+            "reference_source_unrestricted_coverage",
+            "reference_source_observation_age_min_days",
+            "reference_source_observation_age_max_days",
+            "reference_source_observation_oldest_at",
+            "reference_source_observation_newest_at",
+            "reference_source_budget_filter_status",
+            "reference_source_note",
+        ):
+            row[key] = ref.get(key)
         if ref.get("material_review_reasons"):
             row["_reference_material_review_reasons"] = list(
                 ref["material_review_reasons"]

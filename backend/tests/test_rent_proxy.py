@@ -117,6 +117,7 @@ class CacheTests(unittest.TestCase):
              "project_title": "Ken Bangsar", "district": "Bangsar",
              "region": "Kuala Lumpur", "url": f"u{i}", "source_query": "Ken Bangsar",
              "whole_unit_status": "whole", "rental_frequency": "monthly",
+             "area_unit_status": "sqft",
              "layout_type": "standard", "property_type": "Condominium",
              "observed_at": "2026-12-16T00:00:00Z"}
             for i, (rent, area) in enumerate(

@@ -7,7 +7,9 @@ import json
 import logging
 import hashlib
 import sqlite3
+from collections import Counter
 from typing import Any, Mapping
+from pathlib import Path
 
 import analysis_columns as analysis
 import config_validation
@@ -16,8 +18,10 @@ import evidence as evidence_mod
 import history as history_mod
 import identity
 import loan as loan_mod
+import portal_access
 import project_ranking
 import ranking_v3
+import research_queue
 import verification
 
 log = logging.getLogger(__name__)
@@ -384,7 +388,93 @@ SUSPICIOUS_FIELDS = [
     "material_review_reasons", "evidence_level", "verification_freshness_status",
     "compatible_rent_count", "independent_rent_count", "rent_estimate_eligible",
     "proposed_price", "proposed_price_status", "source_payload_hash",
+    "suspicion_class", "suspicion_categories", "suspicion_is_confirmed_fraud",
+    "suspicion_definition", "suspicion_triggers",
 ]
+
+
+def _truthy(value: Any) -> bool:
+    return str(value or "").strip().lower() in {"1", "true", "yes", "y"}
+
+
+def classify_suspicion(row: Mapping[str, Any]) -> tuple[str, list[str]]:
+    """Classify why a row was flagged without calling it fraud.
+
+    ``suspicious_listings.csv`` is a review queue, not an accusation.  These
+    six classes separate confirmed-invalid evidence from contradictions,
+    unresolved semantics, ordinary missing evidence, inactivity and simply
+    unchecked pages.  One row may carry several categories; the first item
+    of the returned list is the deterministic primary class.
+    """
+    hard: set[str] = set()
+    raw_hard = row.get("hard_flags") or row.get("_hard_flags") or []
+    if isinstance(raw_hard, str):
+        hard = {part.strip() for part in raw_hard.split(";") if part.strip()}
+    else:
+        hard = {str(item) for item in raw_hard}
+    invalid_hard = hard - {"inactive_listing"}
+    categories: list[str] = []
+    if (
+        invalid_hard
+        or _truthy(row.get("verification_rejected"))
+        or str(row.get("verification_status") or "").upper() in {"REJECTED", "AI_FLAGGED"}
+        or str(row.get("credibility_eligible") or "yes").lower() not in {"yes", "true", "1"}
+        or str(row.get("semantic_price_status") or row.get("price_semantic_status") or "").upper()
+        == "INVALID"
+    ):
+        categories.append("CONFIRMED_INVALID")
+    if (
+        str(row.get("verification_freshness_status") or "").upper() == "INACTIVE"
+        or str(row.get("listing_status") or "").lower() in {"inactive", "removed", "not_found"}
+        or "inactive_listing" in hard
+    ):
+        categories.append("INACTIVE")
+    if (
+        _truthy(row.get("material_review_required"))
+        or _truthy(row.get("cluster_review"))
+        or _truthy(row.get("small_sample_review_triggered"))
+        or _truthy(row.get("reference_conflict"))
+    ):
+        categories.append("MATERIAL_CONTRADICTION")
+    semantic = str(
+        row.get("semantic_price_status") or row.get("price_semantic_status") or ""
+    ).upper()
+    identity = str(row.get("project_identity_status") or "").upper()
+    if (
+        semantic == "UNRESOLVED"
+        or identity in {"UNRESOLVED", "AMBIGUOUS", "INVALID"}
+        or str(row.get("price_reference_status") or "").upper() == "CONTRADICTORY"
+        or str(row.get("verification_freshness_status") or "").upper()
+        in {"PRICE_CHANGED", "CHECK_FAILED"}
+    ):
+        categories.append("UNRESOLVED_EVIDENCE")
+    if (
+        str(row.get("verification_freshness_status") or "").upper() == "NOT_CHECKED"
+        or (
+            str(row.get("evidence_level") or "").upper() == "SEARCH_CARD_ONLY"
+            and str(row.get("verification_freshness_status") or "").upper()
+            in {"", "NOT_CHECKED"}
+        )
+    ):
+        categories.append("UNCHECKED")
+    if not categories or (
+        not _truthy(row.get("investment_data_eligible"))
+        and not _truthy(row.get("project_rank_eligible"))
+    ):
+        categories.append("ORDINARY_MISSING_EVIDENCE")
+    if _truthy(row.get("investment_data_eligible")):
+        categories.append("QUALIFIED_INVESTMENT")
+    order = {
+        "CONFIRMED_INVALID": 0,
+        "INACTIVE": 1,
+        "MATERIAL_CONTRADICTION": 2,
+        "UNRESOLVED_EVIDENCE": 3,
+        "UNCHECKED": 4,
+        "ORDINARY_MISSING_EVIDENCE": 5,
+        "QUALIFIED_INVESTMENT": 6,
+    }
+    unique = sorted(set(categories), key=lambda item: order.get(item, 99))
+    return (unique[0] if unique else "ORDINARY_MISSING_EVIDENCE"), unique
 
 
 def _suspicious_rows(audit: list[dict[str, Any]], rows_by_id: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
@@ -412,6 +502,25 @@ def _suspicious_rows(audit: list[dict[str, Any]], rows_by_id: dict[str, dict[str
         item["risk_evidence"] = json.dumps(
             evidence, ensure_ascii=False, separators=(",", ":"),
         )
+        triggers: list[str] = []
+        if risk in {"MEDIUM", "HIGH", "CRITICAL"}:
+            triggers.append(f"risk_level_{risk.lower()}")
+        if row.get("credibility_eligible") != "yes":
+            triggers.append("credibility_not_eligible")
+        if anomaly is not None and float(anomaly) >= 15:
+            triggers.append("price_anomaly_ge_15_pct")
+        if int(row.get("_duplicate_group_size") or 0) > 1:
+            triggers.append("possible_duplicate_group")
+        primary, categories = classify_suspicion(row)
+        item["suspicion_class"] = primary
+        item["suspicion_categories"] = "; ".join(categories)
+        item["suspicion_is_confirmed_fraud"] = "no"
+        item["suspicion_definition"] = (
+            "Review signal only; not a fraud finding. See suspicion_class and "
+            "suspicion_categories; confirmed-invalid is an evidence state, not "
+            "a criminal determination."
+        )
+        item["suspicion_triggers"] = "; ".join(triggers)
         for key in ("hard_flags",):
             item[key] = audit_row.get(key) or ""
         suspicious.append(item)
@@ -511,35 +620,110 @@ def observation_identity(rows: list[dict[str, Any]]) -> dict[str, str]:
     }
 
 
-def collection_completeness(state_db: str) -> str:
-    """Summarise explicit coverage states rather than using one max timestamp."""
+def _configured_area_count() -> int:
+    """Return the number of state-qualified configured areas (cities.json)."""
+    try:
+        cities = json.loads(Path(__file__).with_name("cities.json").read_text(
+            encoding="utf-8",
+        ))
+        return sum(len(areas) for areas in cities.values())
+    except Exception:
+        return 0
+
+
+def collection_completeness_detail(state_db: str) -> dict[str, Any]:
+    """Exact coverage-scope reconciliation for the state-qualified snapshot.
+
+    v3.1.1 counted every ``scrape_state`` row (173) in the denominator even
+    though 100 of them are legacy unqualified rows with ``state=''``.  The
+    configured state-qualified universe is 154 areas; 73 of them have
+    explicit state-qualified scrape_state rows and 81 have no row at all.
+    """
+    configured = _configured_area_count()
+    detail: dict[str, Any] = {
+        "configured_state_qualified_areas": configured,
+        "scrape_state_rows_total": 0,
+        "state_qualified_scrape_state_rows": 0,
+        "legacy_state_blank_rows_excluded": 0,
+        "configured_areas_with_no_scrape_state_row": 0,
+        "completed_state_qualified_areas": 0,
+        "capped": 0, "failed": 0, "in_progress": 0, "status_blank": 0,
+    }
     try:
         conn = sqlite3.connect(state_db)
         try:
-            exists = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scrape_state'"
-            ).fetchone()
-            if not exists:
-                return "UNKNOWN"
             rows = conn.execute(
-                "SELECT coverage_status, COUNT(*) FROM scrape_state "
-                "WHERE listing_type = 'sale' GROUP BY coverage_status"
+                "SELECT state, area_name, coverage_status FROM scrape_state "
+                "WHERE listing_type = 'sale'"
             ).fetchall()
         finally:
             conn.close()
     except sqlite3.Error:
-        return "UNKNOWN"
-    counts = {str(status or "").upper(): int(count or 0) for status, count in rows}
-    total = sum(counts.values())
+        return detail
+    configured_pairs: set[tuple[str, str]] = set()
+    try:
+        cities = json.loads(Path(__file__).with_name("cities.json").read_text(
+            encoding="utf-8",
+        ))
+        configured_pairs = {
+            (str(state), str(area)) for state, areas in cities.items()
+            for area in areas
+        }
+    except Exception:
+        configured_pairs = set()
+    state_qualified = [row for row in rows if str(row[0] or "").strip()]
+    legacy = [row for row in rows if not str(row[0] or "").strip()]
+    detail.update({
+        "scrape_state_rows_total": len(rows),
+        "state_qualified_scrape_state_rows": len(state_qualified),
+        "legacy_state_blank_rows_excluded": len(legacy),
+        "configured_areas_with_no_scrape_state_row": max(
+            0, configured - len(configured_pairs & {
+                (str(row[0]), str(row[1])) for row in state_qualified
+            }),
+        ),
+    })
+    for state, area, status in state_qualified:
+        value = str(status or "").upper()
+        if value in {"COMPLETE", "CONFIRMED_ZERO_RESULT"}:
+            detail["completed_state_qualified_areas"] += 1
+        elif value == "CAPPED":
+            detail["capped"] += 1
+        elif value == "FAILED":
+            detail["failed"] += 1
+        elif value in {"IN_PROGRESS", "PARTIAL"}:
+            detail["in_progress"] += 1
+        else:
+            detail["status_blank"] += 1
+    return detail
+
+
+def collection_completeness(state_db: str) -> str:
+    """Summarise explicit coverage states with the correct configured scope."""
+    detail = collection_completeness_detail(state_db)
+    configured = int(detail.get("configured_state_qualified_areas") or 0)
+    total = int(detail.get("scrape_state_rows_total") or 0)
+    started = int(detail.get("state_qualified_scrape_state_rows") or 0)
     if total == 0:
         return "NO_SALE_COVERAGE"
-    complete = counts.get("COMPLETE", 0) + counts.get("CONFIRMED_ZERO_RESULT", 0)
-    if complete == total:
-        return "COMPLETE"
-    parts = [f"completed={complete}/{total}"]
-    for key in ("CAPPED", "FAILED", "PARTIAL", "IN_PROGRESS"):
-        if counts.get(key):
-            parts.append(f"{key.lower()}={counts[key]}")
+    if configured == 0:
+        # No configuration available: retain a conservative total fallback.
+        configured = started or total
+    complete = int(detail.get("completed_state_qualified_areas") or 0)
+    parts = [
+        f"configured={configured}",
+        f"completed={complete}/{configured}",
+        f"state_qualified_rows={started}",
+        f"not_started={max(0, configured - started)}",
+    ]
+    for key in ("capped", "failed", "in_progress", "status_blank"):
+        if detail.get(key):
+            parts.append(f"{key}={detail[key]}")
+    parts.append(
+        f"legacy_unqualified_rows_excluded={detail.get('legacy_state_blank_rows_excluded', 0)}"
+    )
+    if complete == configured and configured:
+        return "COMPLETE:" + ",".join(parts)
     return "PARTIAL:" + ",".join(parts)
 
 
@@ -563,6 +747,13 @@ REFERENCE_AUDIT_FIELDS = [
     "comp_unit_ids", "comp_listing_ids", "reference_excluded_ids",
     "reference_exclusion_reasons", "sale_scraped_at",
     "price_semantic_status", "price_reference_status", "evidence_level",
+    "reference_source_population", "reference_source_search_purposes",
+    "reference_source_acquisition_count", "reference_source_dedicated_count",
+    "reference_source_transaction_count", "reference_source_historical_count",
+    "reference_source_unrestricted_coverage",
+    "reference_source_budget_filter_status",
+    "reference_source_observation_age_min_days",
+    "reference_source_observation_age_max_days",
 ]
 
 
@@ -581,7 +772,8 @@ RENTAL_AUDIT_FIELDS = [
     "compatible_rent_count", "independent_rent_count", "rent_psf",
     "area_adjusted_asking_rent", "estimator_disagreement",
     "estimator_disagreement_pct", "rent_estimate_eligible",
-    "rent_exclusion_reason", "matched_rent_listing_ids",
+    "rent_exclusion_reason", "rent_exclusion_codes", "rent_evidence_gaps",
+    "rent_evidence_gap_codes", "matched_rent_listing_ids",
     "matched_rent_unit_ids", "matched_area_min", "matched_area_max",
     "matched_bedrooms", "rent_dispersion", "rent_dispersion_basis",
     "rental_term_status", "rental_frequency", "rental_tenancy_evidence",
@@ -713,6 +905,33 @@ def process_v3(
     run_id = run_id or history_mod.new_run_id()
     if rescore_only and str(mode).upper() not in {"RESCORE", "RESCORE_ONLY"}:
         mode = "RESCORE_ONLY"
+    # Recovery-safe re-entry: if the caller's lists still map to the current
+    # production sale snapshot, rebuild rent matching and financial metrics
+    # from the repositories before any evidence qualification.  A record that
+    # was "unscored" before new rent evidence arrived is therefore
+    # reconsidered; an obsolete _is_scored flag never decides final state.
+    # Smoke-test rows that are not persisted in the database keep the
+    # caller-supplied lists (identical-ID check below).
+    try:
+        import scraper as scraper_mod
+        refreshed_scored, refreshed_unscored = scraper_mod.calculate_all_metrics(
+            state_db, config, rent_db=rent_db,
+        )
+        original_ids = {str(row.get("listing_id")) for row in all_rows}
+        refreshed_ids = {
+            str(row.get("listing_id"))
+            for row in refreshed_scored + refreshed_unscored
+        }
+        if original_ids and original_ids == refreshed_ids:
+            scored[:] = refreshed_scored
+            unscored[:] = refreshed_unscored
+            all_rows = scored + unscored
+            log.info(
+                "v3.1.2: recomputed rent matching/financial inputs from the "
+                "current repositories for %s rows", len(all_rows),
+            )
+    except Exception as exc:  # caller-supplied in-memory rows remain valid input
+        log.debug("v3.1.2 metric refresh skipped: %s", exc)
     for row in scored:
         row["_is_scored"] = True
     for row in unscored:
@@ -725,6 +944,14 @@ def process_v3(
                 row.get("listing_description"), row.get("address"),
             )
     history_mod.resolve_units(history_db, all_rows, snapshot_date)
+    # The history unit map preserves the identity it was created with.  If a
+    # previous rescore persisted source-ID canonical projects, resolve_units
+    # restores that old ID after the conservative migration.  Re-apply the
+    # audited source-ID aliases here so rent matching, references, qualification
+    # and exports all use the same canonical project identity in this run.
+    # Unit IDs are intentionally left stable; project grouping is what the
+    # legacy vs source-ID split broke.
+    identity.conservative_source_aliases(all_rows)
     log.info("v3.1: resolved %s units", len(all_rows))
     reference_rows = _load_reference_rows(state_db)
 
@@ -774,11 +1001,26 @@ def process_v3(
             max_total=max(0, detail_budget),
         )
         log.info("Stage 2: inspecting %s promising/suspicious detail pages", len(candidates))
-        fetched = verification.fetch_details(
-            all_rows, candidates, scraper, config, history_db,
-            stats=detail_request_stats,
-            max_requests=max(0, detail_budget),
-        )
+        try:
+            fetched = verification.fetch_details(
+                all_rows, candidates, scraper, config, history_db,
+                stats=detail_request_stats,
+                max_requests=max(0, detail_budget),
+            )
+        except portal_access.PortalAccessRestricted as exc:
+            # Stop detail collection immediately, keep checkpoints and reload
+            # any details that were already persisted before the breaker
+            # tripped.  The caller reports ACCESS_RESTRICTED and the release
+            # remains FULL_REFRESH_PARTIAL.
+            log.error(
+                "ACCESS_RESTRICTED during detail verification: %s; stopping "
+                "portal collection", exc,
+            )
+            detail_request_stats["access_restricted"] = True
+            fetched = {}
+            details.update(verification.restore_cached_details(
+                all_rows, history_db, config,
+            ))
         details.update(fetched)
         verification.apply_detail_results(all_rows, details)
         detail_counts = {
@@ -798,7 +1040,9 @@ def process_v3(
         # Stage 3: DeepSeek only for ambiguous, financially attractive
         # candidates.  Its output is never automatically an effective price.
         ai_client = verification.DeepSeekClient(config, history_db)
-        if ai_client.available:
+        if ai_client.available and not detail_request_stats.get(
+            "access_restricted"
+        ):
             ai_candidates = verification.select_ai_candidates(
                 scored, config,
                 max_candidates=int(
@@ -859,7 +1103,10 @@ def process_v3(
                     row["proposed_price_status"] = "AI_PROPOSED_UNVERIFIED"
             ranking_v3.apply_v3_scores(scored, config)
         else:
-            log.info("Stage 3 skipped: DeepSeek API key not configured.")
+            log.info(
+                "Stage 3 skipped: DeepSeek API key not configured or portal "
+                "access is restricted (paid AI disabled)."
+            )
     elif verify_shortlist:
         log.warning(
             "Stage 2 skipped: no HTTP scraper available (rescore-only without network?)"
@@ -888,7 +1135,16 @@ def process_v3(
     # *before* qualification, ranking and project aggregation so all exports
     # use the same final calculation state.
     for row in all_rows:
-        if row.get("_is_scored"):
+        # Use the presence of the rent-derived financial inputs, not the
+        # obsolete initial score flag.  A recovered record that started in
+        # ``unscored`` but now has a qualified compatible rent is rebuilt by
+        # the same production analysis path as every other financial row.
+        financial_inputs = (
+            row.get("monthly_rent") is not None
+            and row.get("monthly_operating_costs") is not None
+        )
+        row["_is_scored"] = bool(financial_inputs)
+        if financial_inputs:
             analysis.add_analysis_columns(row, config)
         else:
             analysis.add_analysis_columns(
@@ -897,6 +1153,11 @@ def process_v3(
             )
     log.info("v3.1: final financial analysis columns rebuilt")
     evidence_mod.qualify_rows(all_rows, config)
+    # Re-partition after the final evidence state.  Previously unscored rows
+    # whose upstream evidence was recovered must not be hidden by the stale
+    # list they arrived in.
+    scored[:] = [row for row in all_rows if row.get("_is_scored")]
+    unscored[:] = [row for row in all_rows if not row.get("_is_scored")]
     ranking_v3.apply_v3_scores(scored, config)
     log.info("v3.1: evidence qualification and ranking complete")
     for row in unscored:
@@ -940,6 +1201,18 @@ def process_v3(
     )
     projects = project_ranking.rank_project_rows(projects)
     log.info("v3.1: project aggregation complete (%s projects)", len(projects))
+    qualified_project_rows = [
+        project for project in projects
+        if project.get("_qualified_current")
+        and project.get("Ranking Category") == "QUALIFIED_WEALTH_BUILDING"
+        and project.get("Rank") is not None
+    ]
+    # v3.1.2 diagnostic research queue: separate from qualified investment
+    # outputs.  It is built strictly from observed evidence coverage.
+    research_queue_rows = research_queue.build_research_queue(all_rows, config)
+    targeted_collection_rows = research_queue.build_targeted_collection_plan(
+        research_queue_rows, config,
+    )
 
     configuration_hash = config_validation.configuration_hash(config)
     evidence_coverage = _evidence_coverage(all_rows, config, mode)
@@ -952,6 +1225,16 @@ def process_v3(
     mode_upper = str(mode).upper()
     identity_hashes = observation_identity(all_rows)
     completeness = collection_completeness(state_db)
+    completeness_detail = collection_completeness_detail(state_db)
+    started_areas = int(
+        completeness_detail.get("state_qualified_scrape_state_rows") or 0
+    )
+    completed_started_areas = int(
+        completeness_detail.get("completed_state_qualified_areas") or 0
+    )
+    all_started_areas_complete = (
+        started_areas > 0 and completed_started_areas == started_areas
+    )
     latest_observation = history_mod.latest_observation_run(
         history_db, qualifying_only=True,
     )
@@ -970,7 +1253,7 @@ def process_v3(
             "STALE_SALE_SNAPSHOT", "STALE_RENT_SNAPSHOT",
             "INSUFFICIENT_QUALIFIED_EVIDENCE", "CALCULATION_ONLY", "PILOT_ONLY",
         }
-        and completeness == "COMPLETE"
+        and (completeness.startswith("COMPLETE") or all_started_areas_complete)
         and sale_evidence_changed
         and rent_evidence_present
         and any(row.get("project_rank_eligible") for row in all_rows)
@@ -1039,6 +1322,17 @@ def process_v3(
         ]
     rows_by_id = {str(row.get("listing_id")): row for row in all_rows}
     suspicious = _suspicious_rows(full_audit, rows_by_id)
+    suspicious_class_counts = dict(sorted(
+        Counter(str(item.get("suspicion_class") or "") for item in suspicious).items()
+    ))
+    suspicious_category_counts = dict(sorted(
+        Counter(
+            category.strip()
+            for item in suspicious
+            for category in str(item.get("suspicion_categories") or "").split(";")
+            if category.strip()
+        ).items()
+    ))
     data_integrity_rows = [evidence_mod.audit_fields(row) for row in all_rows]
     rejected = _rejected_sale_rows(state_db)
     for item in rejected:
@@ -1062,10 +1356,16 @@ def process_v3(
         "unscored": unscored,
         "shortlist": shortlist,
         "project_rows": projects,
+        "qualified_project_rows": qualified_project_rows,
         "segment_rows": segment_rows,
+        "project_eligibility_rows": segment_rows,
+        "research_queue_rows": research_queue_rows,
+        "targeted_collection_plan_rows": targeted_collection_rows,
         "project_history_rows": project_history_rows,
         "verification_audit_rows": audit,
         "suspicious_rows": suspicious,
+        "suspicious_class_counts": suspicious_class_counts,
+        "suspicious_category_counts": suspicious_category_counts,
         "data_integrity_rows": data_integrity_rows,
         "market_reference_rows": reference_rows,
         "rental_match_audit_rows": rental_match_rows,
@@ -1077,6 +1377,8 @@ def process_v3(
         "snapshot_date": snapshot_date,
         "evidence_coverage": evidence_coverage,
         "qualifying_history_observation": qualifying_history_observation,
+        "evidence_completeness": completeness,
+        "coverage_scope": completeness_detail,
         "configuration_hash": configuration_hash,
         "default_shortlist_eligible": len(eligible),
         "project_ranked": sum(1 for p in projects if p.get("Rank")),
