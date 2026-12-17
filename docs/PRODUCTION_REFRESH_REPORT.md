@@ -1,5 +1,8 @@
 # RentalYield — Production Market Refresh Report (v3.1.4)
 
+> **Superseded for final numbers — v3.1.5 review:** this report records the v3.1.4 run `20261217T034819Z-b5f21dce`. The final v3.1.5 completion-accounting review and current run `20261217T044348Z-4911277c` are in [docs/V3_1_5_COMPLETION_ACCOUNTING.md](V3_1_5_COMPLETION_ACCOUNTING.md). Where numbers differ, that report and `output/run_metadata.json` are authoritative.
+
+
 Date: 2026-12-17 (Asia/Kuala_Lumpur)
 Base reviewed commit: `dddd1f2ac80aa6d2b6f36fe35eced496836cf9ed`
 Release status: **`FULL_REFRESH_PARTIAL`**

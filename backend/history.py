@@ -321,19 +321,25 @@ def create_history_schema(db_path: str) -> None:
                         f"ALTER TABLE {table} ADD COLUMN {column} {definition}"
                     )
         if version < SCHEMA_VERSION:
-            # Existing completed full runs that predate the explicit flag are
-            # treated as market observations; rescore calculations are not.
+            # Never infer qualification for legacy runs from their old mode
+            # and completed flags.  Those runs predate the explicit
+            # full-market completion + scope-wide freshness gate; treating
+            # every completed non-rescore run as a market observation would
+            # promote partial-scope or stale historical snapshots.
+            #
+            # Only explicitly qualified rows can remain qualifying, and
+            # obviously stale/calculation-only rows are demoted defensively.
             conn.execute(
-                "UPDATE runs SET qualifying_history_observation = CASE "
-                "WHEN completed = 1 AND COALESCE(mode, 'full') != 'rescore' "
-                "AND COALESCE(run_kind, 'market_observation') != 'calculation_run' "
-                "THEN 1 ELSE 0 END "
-                "WHERE qualifying_history_observation = 0"
+                "UPDATE runs SET qualifying_history_observation = 0 "
+                "WHERE qualifying_history_observation = 1 AND ("
+                "COALESCE(completed, 0) = 0 OR COALESCE(evidence_coverage, '') "
+                "IN ('STALE_SALE_SNAPSHOT', 'STALE_RENT_SNAPSHOT', "
+                "'CALCULATION_ONLY', 'PILOT_ONLY', 'TARGETED_SEGMENT_ONLY'))"
             )
             conn.execute(
                 "UPDATE project_snapshots SET qualifying_history_observation = "
                 "(SELECT qualifying_history_observation FROM runs r "
-                " WHERE r.run_id = project_snapshots.run_id)"
+                 " WHERE r.run_id = project_snapshots.run_id)"
             )
         if version < SCHEMA_VERSION:
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")

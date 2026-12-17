@@ -1,5 +1,37 @@
 # Changelog
 
+## v3.1.5 — 2026-12-17
+
+### Fixed (narrow completion-accounting review)
+
+- Reference pagination caps are per-resume additional-page budgets instead of
+  a permanent page number: a `CAPPED` reference area can now resume from its
+  saved page and reach `COMPLETE`. Unknown total pages and unrecognised
+  coverage statuses can no longer be reported as exhaustive/complete.
+- Successful fresh rental search coverage (905/1,248 intended projects) is
+  separated from compatible rental evidence sufficiency (17/1,248), which is
+  reported independently and is not a collection-completion gate.
+- Sale/rent freshness is validated over every observation in the snapshot
+  scope, not only the newest watermark. `evidence_adequacy.sale_fresh` is now
+  false for the production snapshot (4,591 fresh / 25,438 stale sale rows).
+- Legacy completed `full` runs are no longer retroactively promoted to
+  qualifying history; explicitly stale/calculation-only flags are demoted.
+  The rescore records 0 qualifying history observations from 20 runs.
+- Added `backend/tests/test_v315_completion_accounting.py` (9 regressions).
+  Full suite: **315 tests, OK** (306-test baseline preserved).
+
+### Production outcome
+
+- Portal access remains `ACCESS_RESTRICTED` after 3 consecutive HTTP 403
+  responses in the last attempt; no network request was made by this pass.
+- Release remains `FULL_REFRESH_PARTIAL`; the preserved compatible checkpoint
+  is `20261216T170148Z-acquisition-1774c717` (scope `max_areas=all`). Current
+  offline run: `20261217T044348Z-4911277c`. 752 scored /
+  64 investment-data-eligible / 0 shortlist / 0 ranked projects /
+  0 financial invariant failures.
+- New verified SQLite backups: `*.v315-backup-20261217T044326Z.db`.
+- See `docs/V3_1_5_COMPLETION_ACCOUNTING.md`.
+
 ## v3.1.1 — 2026-12-17
 
 ### Added

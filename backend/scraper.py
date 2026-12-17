@@ -741,7 +741,10 @@ def collection_generation_outcome(
     elif counts["in_progress_targets"]:
         outcome = "PARTIAL"
     else:
-        outcome = "COMPLETE" if statuses else "PARTIAL"
+        # An unrecognised coverage status can never prove exhaustive
+        # collection.  COMPLETE is only returned by the all-success branch
+        # above.
+        outcome = "PARTIAL"
     return {
         "outcome": outcome,
         "counts": counts,
@@ -1529,17 +1532,27 @@ def scrape_sale_area(
         )
         if sale_page_cap > 0:
             max_pages = min(max_pages, sale_page_cap)
-    if purpose != "acquisition":
-        # Reference collection is intentionally bounded: a handful of pages
-        # per area is normally enough for the independent comparable
-        # population, and crawling every expensive reference property is not
-        # necessary.
-        reference_max_pages = int(
-            config.get("market_reference", {}).get("max_pages_per_area", 5)
+        if total_pages > 0:
+            max_pages = min(max_pages, total_pages)
+    else:
+        # Reference collection is intentionally bounded per invocation, not
+        # permanently capped at page N.  A cap of five formerly made every
+        # later resume stop at page 5 and re-record CAPPED forever, so a
+        # reference area with more than five pages could never complete.
+        # Treat the cap as the number of *additional* pages one resume may
+        # fetch; the cumulative coverage still ends only at the reported last
+        # page (or a confirmed zero result).
+        reference_page_cap = max(
+            int(
+                config.get("market_reference", {}).get(
+                    "max_pages_per_area", 5
+                )
+            ),
+            1,
         )
-        max_pages = min(max_pages, max(reference_max_pages, 1))
-    if total_pages > 0:
-        max_pages = min(max_pages, total_pages)
+        max_pages = last_page + reference_page_cap
+        if total_pages > 0:
+            max_pages = min(max_pages, total_pages)
     listings_count = (
         int(state_info.get("parsed_count") or 0) if state_compatible else 0
     )
@@ -1709,10 +1722,11 @@ def scrape_sale_area(
 
         if page >= max_pages:
             label = f" [{district_code}]" if district_code else ""
-            capped = bool(
-                (total_pages and page < total_pages)
-                or (total_pages == 0 and using_keyword)
-            )
+            # Unknown pagination is not proof of an exhaustive result.  If
+            # the reported last page is unavailable, a page-budget stop is a
+            # cap (never COMPLETE), regardless of district-code or keyword
+            # search mode.
+            capped = bool(total_pages == 0 or page < total_pages)
             if capped:
                 coverage_status = "CAPPED"
                 completed = False

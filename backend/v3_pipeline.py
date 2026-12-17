@@ -547,6 +547,80 @@ def _max_field(rows: list[dict[str, Any]], *keys: str) -> str:
     return max(values) if values else ""
 
 
+def _scope_freshness(
+    rows: list[dict[str, Any]], config: Mapping[str, Any], kind: str,
+) -> dict[str, Any]:
+    """Age-check *every* observation in the intended snapshot scope.
+
+    A newest-only watermark let one freshly scraped listing mark a snapshot
+    fresh while most of the intended market evidence was months old.  The
+    market-scope freshness flag therefore requires every observation to have
+    a parseable, non-future timestamp within the configured age limit.
+    Missing timestamps are not assumed fresh.
+    """
+    if kind == "sale":
+        keys = ("sale_scraped_at", "source_observed_at")
+        limit = float(
+            config.get("data_quality", {}).get("max_sale_age_days", 30)
+        )
+    else:
+        keys = ("rent_observed_at", "rent_data_as_of", "rent_scraped_at")
+        limit = float(
+            config.get("data_quality", {}).get("max_rent_age_days", 30)
+        )
+    ages: list[float] = []
+    timestamps: list[str] = []
+    missing = 0
+    invalid = 0
+    for row in rows:
+        timestamp = ""
+        for key in keys:
+            value = row.get(key)
+            if value:
+                timestamp = str(value)
+                break
+        if not timestamp:
+            # Sale rows always belong to the sale-observation scope, so a
+            # missing sale timestamp is missing evidence.  A sale row with no
+            # rent fields is not a rent observation at all; its rental
+            # evidence gap is reported by the separate sufficiency block.
+            missing += 1
+            continue
+        age = evidence_mod.age_days(timestamp)
+        if age is None:
+            # Future or malformed timestamps are never fresh evidence.
+            invalid += 1
+            continue
+        ages.append(age)
+        timestamps.append(timestamp)
+    stale = sum(1 for age in ages if age > limit)
+    fresh_count = len(ages) - stale
+    newest_index = min(range(len(ages)), key=ages.__getitem__) if ages else None
+    oldest_index = max(range(len(ages)), key=ages.__getitem__) if ages else None
+    return {
+        "fresh": bool(
+            ages and stale == 0 and invalid == 0
+            and (kind == "rent" or missing == 0)
+        ),
+        "basis": "ALL_SNAPSHOT_OBSERVATIONS_WITHIN_AGE_LIMIT",
+        "observation_count": len(ages) if kind == "rent" else len(rows),
+        "snapshot_rows": len(rows),
+        "fresh_observation_count": fresh_count,
+        "stale_observation_count": stale,
+        "missing_timestamp_count": missing,
+        "invalid_timestamp_count": invalid,
+        "oldest_observation": (
+            timestamps[oldest_index] if oldest_index is not None else ""
+        ),
+        "newest_observation": (
+            timestamps[newest_index] if newest_index is not None else ""
+        ),
+        "oldest_age_days": max(ages) if ages else None,
+        "newest_age_days": min(ages) if ages else None,
+        "freshness_limit_days": limit,
+    }
+
+
 def _evidence_coverage(
     all_rows: list[dict[str, Any]], config: Mapping[str, Any], mode: str,
 ) -> str:
@@ -556,16 +630,9 @@ def _evidence_coverage(
         return "PILOT_ONLY"
     if str(mode).upper() in {"TARGETED_REFRESH", "TARGETED"}:
         return "TARGETED_SEGMENT_ONLY"
-    dq = config.get("data_quality", {})
-    sale_watermark = _max_field(all_rows, "sale_scraped_at", "source_observed_at")
-    rent_watermark = _max_field(
-        all_rows, "rent_observed_at", "rent_data_as_of", "rent_scraped_at"
-    )
-    sale_age = evidence_mod.age_days(sale_watermark)
-    rent_age = evidence_mod.age_days(rent_watermark)
-    if sale_age is None or sale_age > float(dq.get("max_sale_age_days", 30)):
+    if not _scope_freshness(all_rows, config, "sale")["fresh"]:
         return "STALE_SALE_SNAPSHOT"
-    if rent_age is None or rent_age > float(dq.get("max_rent_age_days", 30)):
+    if not _scope_freshness(all_rows, config, "rent")["fresh"]:
         return "STALE_RENT_SNAPSHOT"
     if not any(row.get("investment_data_eligible") for row in all_rows):
         return "INSUFFICIENT_QUALIFIED_EVIDENCE"
@@ -837,16 +904,20 @@ def _area_phase_coverage(
 def _rental_coverage_detail(
     state_db: str, rent_db: str, config: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Fresh supported rent coverage for every intended sale project.
+    """Successful fresh rental *search* coverage for intended sale projects.
 
     The intended rental target set is the same identity-reconciled canonical
     project set used by the rent refresh (``collect_unique_projects``), so a
     stored search or observation for a renamed/duplicate legacy project ID
-    cannot mask a missing project.  Reusing fresh supported evidence is valid
-    coverage; a legacy-unverified, stale or insufficient cache is not.
+    cannot mask a missing project.  This is collection completion only: a
+    recent successful search is coverage even when it returned zero results
+    or only unusable advertisements.  Whether the collected evidence is
+    sufficient/compatible is a separate evidence-adequacy question reported
+    by ``_rental_evidence_sufficiency_detail``.
     """
     detail: dict[str, Any] = {
         "complete": False,
+        "basis": "FRESH_SUCCESSFUL_RENTAL_SEARCH",
         "intended_projects": 0,
         "covered_projects": 0,
         "uncovered_projects": 0,
@@ -866,7 +937,7 @@ def _rental_coverage_detail(
         canonical = str(project.get("canonical_project_id") or "")
         name = str(project.get("project_name") or "")
         try:
-            fresh = rp.is_project_rent_fresh(
+            fresh = rp.is_project_rent_search_fresh(
                 rent_db, name, ttl, canonical_project_id=canonical,
                 config=config,
             )
@@ -886,6 +957,65 @@ def _rental_coverage_detail(
     return detail
 
 
+def _rental_evidence_sufficiency_detail(
+    state_db: str, rent_db: str, config: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Whether fresh, compatible rental evidence covers intended projects.
+
+    This deliberately is *not* a collection-completion gate.  A project can
+    have a successfully completed rental search with zero results, legacy
+    observations or advertisements that cannot support a compatible estimate.
+    Those are evidence gaps, not incomplete collection.
+    """
+    detail: dict[str, Any] = {
+        "sufficient": False,
+        "basis": "FRESH_SUPPORTED_RENTAL_EVIDENCE_PER_INTENDED_PROJECT",
+        "intended_projects": 0,
+        "covered_projects": 0,
+        "uncovered_projects": 0,
+        "uncovered_examples": [],
+    }
+    try:
+        import scraper as scraper_mod
+        projects = scraper_mod.collect_unique_projects(state_db)
+    except Exception:
+        projects = []
+    if not projects:
+        return detail
+    ttl = int(config.get("scraper", {}).get("rent_cache_ttl_days", 31))
+    covered = 0
+    uncovered: list[str] = []
+    for project in projects:
+        canonical = str(project.get("canonical_project_id") or "")
+        name = str(project.get("project_name") or "")
+        try:
+            fresh_search = rp.is_project_rent_search_fresh(
+                rent_db, name, ttl, canonical_project_id=canonical,
+                config=config,
+            )
+            evidence = rp.project_rent_evidence_summary(
+                rent_db, canonical, config=config,
+            )
+            sufficient = bool(
+                fresh_search
+                and int(evidence.get("usable_observations") or 0) > 0
+            )
+        except Exception:
+            sufficient = False
+        if sufficient:
+            covered += 1
+        elif len(uncovered) < 20:
+            uncovered.append(canonical or name)
+    detail.update({
+        "intended_projects": len(projects),
+        "covered_projects": covered,
+        "uncovered_projects": len(projects) - covered,
+        "uncovered_examples": uncovered,
+        "sufficient": bool(projects and covered == len(projects)),
+    })
+    return detail
+
+
 def collection_completion_detail(
     state_db: str, rent_db: str, config: Mapping[str, Any],
 ) -> dict[str, Any]:
@@ -896,9 +1026,10 @@ def collection_completion_detail(
     any project profitable after the existing gates).  Completion means the
     intended full configured area scope had terminal successful acquisition
     and dedicated-reference collection, and every intended canonical sale
-    project had a fresh supported rental search in the same coverage
-    snapshot.  It is never established by completing only previously started
-    areas.
+    project had a successful fresh rental search in the same coverage
+    snapshot.  Compatible rental evidence sufficiency is reported separately
+    and is never part of this completion gate.  It is never established by
+    completing only previously started areas.
     """
     configured = configured_area_pairs()
     acquisition = _area_phase_coverage(
@@ -908,6 +1039,9 @@ def collection_completion_detail(
         state_db, "market_reference", "sale_reference", configured,
     )
     rental = _rental_coverage_detail(state_db, rent_db, config)
+    rental_evidence = _rental_evidence_sufficiency_detail(
+        state_db, rent_db, config,
+    )
     blocking: list[str] = []
     if not acquisition["complete"]:
         blocking.append(
@@ -921,7 +1055,8 @@ def collection_completion_detail(
         )
     if not rental["complete"]:
         blocking.append(
-            "rental coverage {}/{} projects have fresh supported evidence".format(
+            "rental search coverage {}/{} projects have a successful fresh "
+            "search".format(
                 rental["covered_projects"], rental["intended_projects"],
             )
         )
@@ -944,6 +1079,7 @@ def collection_completion_detail(
         "configured_areas": len(configured),
         "acquisition": acquisition,
         "rental": rental,
+        "rental_evidence_sufficiency": rental_evidence,
         "reference": reference,
         "blocking_reasons": blocking,
     }
@@ -1454,27 +1590,44 @@ def process_v3(
 
     configuration_hash = config_validation.configuration_hash(config)
     evidence_coverage = _evidence_coverage(all_rows, config, mode)
-    sale_watermark = _max_field(
-        all_rows, "sale_scraped_at", "source_observed_at"
-    )
-    rent_watermark = _max_field(
-        all_rows, "rent_observed_at", "rent_data_as_of", "rent_scraped_at"
-    )
+    sale_freshness = _scope_freshness(all_rows, config, "sale")
+    rent_freshness = _scope_freshness(all_rows, config, "rent")
+    sale_watermark = sale_freshness["newest_observation"]
+    rent_watermark = rent_freshness["newest_observation"]
     mode_upper = str(mode).upper()
     collection_completion = collection_completion_detail(
         state_db, rent_db, config,
     )
     dq = config.get("data_quality", {})
-    sale_age_days = evidence_mod.age_days(sale_watermark) if sale_watermark else None
-    rent_age_days = evidence_mod.age_days(rent_watermark) if rent_watermark else None
-    sale_fresh = bool(
-        sale_age_days is not None
-        and sale_age_days <= float(dq.get("max_sale_age_days", 30))
+    # The age fields below are the stale end of the distribution (oldest
+    # observation), not the newest watermark.  One fresh row cannot mark an
+    # otherwise stale market-scope snapshot fresh.
+    sale_age_days = sale_freshness["oldest_age_days"]
+    rent_age_days = rent_freshness["oldest_age_days"]
+    sale_fresh = bool(sale_freshness["fresh"])
+    rent_fresh = bool(rent_freshness["fresh"])
+    rental_evidence_sufficiency = collection_completion.get(
+        "rental_evidence_sufficiency", {},
     )
-    rent_fresh = bool(
-        rent_age_days is not None
-        and rent_age_days <= float(dq.get("max_rent_age_days", 30))
-    )
+    compatible_rent_rows = 0
+    for row in all_rows:
+        try:
+            if float(row.get("compatible_rent_count") or 0) > 0:
+                compatible_rent_rows += 1
+        except (TypeError, ValueError):
+            continue
+    compatible_rental_evidence = {
+        **rental_evidence_sufficiency,
+        "status": (
+            "SUFFICIENT" if rental_evidence_sufficiency.get("sufficient")
+            else "INSUFFICIENT"
+        ),
+        "sale_rows_total": len(all_rows),
+        "sale_rows_with_compatible_rent_evidence": compatible_rent_rows,
+        "rent_estimate_eligible_rows": sum(
+            1 for row in all_rows if row.get("rent_estimate_eligible")
+        ),
+    }
     # Evidence adequacy (fresh sale/rent evidence) and investment
     # attractiveness (qualified shortlist/project counts) are reported
     # separately from collection completion above.  In particular, a
@@ -1485,10 +1638,16 @@ def process_v3(
         "rent_fresh": rent_fresh,
         "sale_watermark": sale_watermark,
         "rent_watermark": rent_watermark,
+        "sale_oldest_observation": sale_freshness["oldest_observation"],
+        "rent_oldest_observation": rent_freshness["oldest_observation"],
         "sale_age_days": sale_age_days,
         "rent_age_days": rent_age_days,
         "sale_freshness_limit_days": float(dq.get("max_sale_age_days", 30)),
         "rent_freshness_limit_days": float(dq.get("max_rent_age_days", 30)),
+        "sale_freshness": sale_freshness,
+        "rent_freshness": rent_freshness,
+        "rental_search_coverage": collection_completion.get("rental", {}),
+        "compatible_rental_evidence": compatible_rental_evidence,
         "investment_data_eligible_rows": sum(
             1 for row in all_rows if row.get("investment_data_eligible")
         ),

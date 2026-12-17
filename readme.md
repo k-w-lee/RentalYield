@@ -8,6 +8,18 @@ This is a **screening tool**, not a valuation or financial-advice tool. Asking r
 
 > **v3.1.1 data note (17 December 2026).** The strict offline gate passed (268 tests). The isolated pilot passed and produced 298 parsed sale rows, 72 verified detail pages, 25 investment-eligible units and 1 flagged individual candidate, but no wealth-ranked project segment. The full KL/Selangor refresh was attempted and stopped after the portal returned persistent HTTP 403 responses: 56 of 154 areas were attempted, 34 capped, 12 failed, and reference/rent phases did not run. The release status is **`FULL_REFRESH_PARTIAL`**; final ranking/export on the partial production data is deliberately pending the offline `--rescore-only` command. Do not treat the partial generation as a completed full refresh. See [docs/V3_1_1_RELEASE_REPORT.md](docs/V3_1_1_RELEASE_REPORT.md).
 
+
+> **v3.1.5 final completion-accounting note (17 December 2026).** The last
+> production attempt remains `ACCESS_RESTRICTED` (3 consecutive HTTP 403
+> responses) and the release status remains `FULL_REFRESH_PARTIAL`. No network
+> collection was restarted. Four narrow v3.1.4 accounting defects were fixed
+> and 9 regressions added (315 tests, OK): resumable reference pagination,
+> separate rental-search coverage vs compatible-evidence sufficiency,
+> scope-wide freshness, and non-qualifying legacy/stale history. Final offline
+> run `20261217T044348Z-4911277c`: 752 scored, 64 investment-data-eligible,
+> 0 shortlist-qualified, 0 ranked projects, 0 financial invariant failures.
+> See [docs/V3_1_5_COMPLETION_ACCOUNTING.md](docs/V3_1_5_COMPLETION_ACCOUNTING.md).
+
 ## Latest changes (December 2026)
 
 ### v3.1.1 upgrade — final review remediation

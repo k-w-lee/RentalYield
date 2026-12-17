@@ -1399,6 +1399,48 @@ def project_rent_evidence_summary(
     }
 
 
+def is_project_rent_search_fresh(
+    db_path: str,
+    project_name: str,
+    ttl_days: int = 31,
+    *,
+    now: datetime | None = None,
+    canonical_project_id: str | None = None,
+    config: Mapping[str, Any] | None = None,
+) -> bool:
+    """True when a *successful fresh rental search* covers this project.
+
+    This is collection/search coverage only.  It deliberately says nothing
+    about whether the returned advertisements are usable or compatible
+    rental evidence: a successful search with zero results or only
+    low-quality advertisements completed the collection attempt, while its
+    evidence sufficiency is reported separately (``is_project_rent_fresh``).
+    """
+    search = get_project_search(
+        db_path, project_name, canonical_project_id=canonical_project_id,
+    )
+    if not search or search.get("status") != "ok":
+        return False
+    searched_at = _parse_iso(search.get("searched_at"))
+    if not searched_at:
+        return False
+    now = now or datetime.now(timezone.utc)
+    if now - searched_at < timedelta(0):
+        return False
+    max_age = float(
+        (config or {}).get("data_quality", {}).get("max_rent_age_days", 30)
+    )
+    effective_ttl = (
+        min(float(ttl_days), max_age) if config is not None else float(ttl_days)
+    )
+    if now - searched_at > timedelta(days=effective_ttl):
+        return False
+    project_id = str(
+        search.get("canonical_project_id") or canonical_project_id or ""
+    )
+    return bool(project_id)
+
+
 def is_project_rent_fresh(
     db_path: str,
     project_name: str,
@@ -2108,6 +2150,7 @@ __all__ = [
     "scrape_rent_by_project",
     "replace_project_rents",
     "get_project_search",
+    "is_project_rent_search_fresh",
     "is_project_rent_fresh",
     "get_rent_for_sale_listing",
 ]

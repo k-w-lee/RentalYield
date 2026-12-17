@@ -1,15 +1,15 @@
 compileall: OK
-....................................................................................................................Old rent cache schema (v0) backed up to /var/folders/0v/x5tnf_q15fzf7rp9mn71dsb80000gn/T/tmpredq640q/old.v1-backup-20261217T040426Z.db and reset; v1 data contained unvalidated cross-project rents.
-.......................Backed up legacy scrape state to /var/folders/0v/x5tnf_q15fzf7rp9mn71dsb80000gn/T/tmpencsp0ux/state.v1-backup-20261217T040426Z.db before v3.1 migration.
+....................................................................................................................Old rent cache schema (v0) backed up to /var/folders/0v/x5tnf_q15fzf7rp9mn71dsb80000gn/T/tmp0ftpm9zr/old.v1-backup-20261217T050926Z.db and reset; v1 data contained unvalidated cross-project rents.
+.......................Backed up legacy scrape state to /var/folders/0v/x5tnf_q15fzf7rp9mn71dsb80000gn/T/tmph6go7wo3/state.v1-backup-20261217T050926Z.db before v3.1 migration.
 Migrated scrape_state to state-qualified keys (1 legacy rows).
 .......................Phase B: 0/3 [00:00<?]Phase B: 3/3 [00:00<00:00]
 openpyxl unavailable; skipped workbook export (CSV outputs are complete).
 ..Stored resume state is incompatible for Test Area [Selangor] (search parameters, parser/schema version, generation or legacy state); restarting this area from page 1
-................Migrating rent cache schema v2 to v5 (backup: /var/folders/0v/x5tnf_q15fzf7rp9mn71dsb80000gn/T/tmp43acd3lw/legacy_v2.v2-backup-20261217T040443Z.db); legacy observations are retained for audit but not auto-qualified.
+................Migrating rent cache schema v2 to v5 (backup: /var/folders/0v/x5tnf_q15fzf7rp9mn71dsb80000gn/T/tmpv404y05u/legacy_v2.v2-backup-20261217T050943Z.db); legacy observations are retained for audit but not auto-qualified.
 ...Only 0/154 state-qualified areas have sale data; run a full scrape to fill the gaps.
 No live-active, credible, positive-net-worth default shortlist candidates were found. Review suspicious/audit outputs and consider deeper verification.
 No project met the v3.1 evidence-qualified segment thresholds. This can be the correct result for a stale or incomplete snapshot; do not relax data-quality gates merely to populate a ranking.
-..../Users/morrislee/anaconda3/lib/python3.11/tempfile.py:895: ResourceWarning: Implicitly cleaning up <TemporaryDirectory '/var/folders/0v/x5tnf_q15fzf7rp9mn71dsb80000gn/T/tmpyxsvh0jk'>
+..../Users/morrislee/anaconda3/lib/python3.11/tempfile.py:895: ResourceWarning: Implicitly cleaning up <TemporaryDirectory '/var/folders/0v/x5tnf_q15fzf7rp9mn71dsb80000gn/T/tmp9t6ht6cf'>
   _warnings.warn(warn_message, ResourceWarning)
 .............HTTP 500, retrying...
 HTTP 500, retrying...
@@ -19,12 +19,12 @@ Request budget exhausted before fetching https://example.test/search?page=4
 Failed to scrape page after 1 retries
 ..Only 1/154 state-qualified areas have sale data; run a full scrape to fill the gaps.
 Project ranking confidence reflects qualifying independent monthly observations (3 minimum, 6+ for stronger confidence).
-.......................................Migrating rent cache schema v2 to v5 (backup: /var/folders/0v/x5tnf_q15fzf7rp9mn71dsb80000gn/T/tmpluwxi56v/legacy-rent.v2-backup-20261217T040508Z.db); legacy observations are retained for audit but not auto-qualified.
+................................................Migrating rent cache schema v2 to v5 (backup: /var/folders/0v/x5tnf_q15fzf7rp9mn71dsb80000gn/T/tmp4rod2fh6/legacy-rent.v2-backup-20261217T051008Z.db); legacy observations are retained for audit but not auto-qualified.
 .........openpyxl unavailable; skipped workbook export (CSV outputs are complete).
 .............................................DeepSeek verification failed for listing 101: Expecting value: line 1 column 1 (char 0)
 ........
 ----------------------------------------------------------------------
-Ran 306 tests in 45.350s
+Ran 315 tests in 45.626s
 
 OK
 
@@ -52,7 +52,7 @@ OK
   v3 default eligible:     5
   Positive cash flow:      6
   Sale snapshot:           2026-12-16T00:00:00Z → 2026-12-16T00:00:00Z
-  Rent snapshot:           2026-12-17T04:04:56Z → 2026-12-17T04:04:56Z
+  Rent snapshot:           2026-12-17T05:09:56Z → 2026-12-17T05:09:56Z
 
 ──────────────────────────────────────────────────────────────────────────────
   TOP SHORTLIST

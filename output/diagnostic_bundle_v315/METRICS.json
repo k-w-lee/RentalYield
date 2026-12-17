@@ -1,0 +1,467 @@
+{
+  "generated_at": "2026-12-17T05:00:43Z",
+  "run": {
+    "run_id": "20261217T044348Z-4911277c",
+    "generated_at": "2026-12-17T04:57:40Z",
+    "release_status": "FULL_REFRESH_PARTIAL",
+    "evidence_coverage": "CALCULATION_ONLY",
+    "qualifying_history_observation": false,
+    "configuration_hash": "9ba7d9106f6a5288",
+    "mode": "RESCORE_ONLY"
+  },
+  "collection_completion": {
+    "complete": false,
+    "scope": "FULL_CONFIGURED_KL_SELANGOR_MARKET",
+    "configured_areas": 154,
+    "acquisition": {
+      "complete": false,
+      "expected_areas": 154,
+      "observed_areas": 56,
+      "complete_areas": 10,
+      "capped_areas": 34,
+      "failed_areas": 12,
+      "in_progress_areas": 0,
+      "blank_areas": 0,
+      "missing_areas": 98,
+      "missing_examples": [
+        "Selangor::Bandar Sungai Long",
+        "Selangor::Bandar Utama",
+        "Selangor::Bangi",
+        "Selangor::Banting",
+        "Selangor::Baru Hicom",
+        "Selangor::Batang Berjuntai",
+        "Selangor::Batang Kali",
+        "Selangor::Batu Arang",
+        "Selangor::Batu Caves",
+        "Selangor::Beranang"
+      ],
+      "generation_id": "20261216T170148Z-acquisition-1774c717",
+      "generation_scope": "max_areas=all",
+      "generation_outcome": "",
+      "generation_completed": false,
+      "status_counts": {
+        "CAPPED": 34,
+        "COMPLETE": 9,
+        "CONFIRMED_ZERO_RESULT": 1,
+        "FAILED": 12
+      }
+    },
+    "rental": {
+      "complete": false,
+      "basis": "FRESH_SUCCESSFUL_RENTAL_SEARCH",
+      "intended_projects": 1248,
+      "covered_projects": 905,
+      "uncovered_projects": 343,
+      "uncovered_examples": [
+        "kuala-lumpur::ayanna-resort-residences",
+        "kuala-lumpur::bloomsvale-menara-vista-petaling",
+        "kuala-lumpur::millerz-square",
+        "kuala-lumpur::ekocheras",
+        "kuala-lumpur::one-residence",
+        "selangor::trefoil",
+        "kuala-lumpur::stellaris-riana-dutamas",
+        "kuala-lumpur::river-park-bangsar-south",
+        "kuala-lumpur::serini-melawati",
+        "kuala-lumpur::the-link-2-bukit-jalil-serviced-residences",
+        "selangor::amara",
+        "kuala-lumpur::vogue-suites-one",
+        "kuala-lumpur::hampton-damansara",
+        "selangor::urban-360",
+        "kuala-lumpur::trinity-wellnessa",
+        "kuala-lumpur::unio-residence",
+        "selangor::sierra-residency",
+        "kuala-lumpur::centrio-pantai-hillpark",
+        "selangor::sri-bayu-apartments",
+        "kuala-lumpur::bayu-sentul"
+      ]
+    },
+    "rental_evidence_sufficiency": {
+      "sufficient": false,
+      "basis": "FRESH_SUPPORTED_RENTAL_EVIDENCE_PER_INTENDED_PROJECT",
+      "intended_projects": 1248,
+      "covered_projects": 17,
+      "uncovered_projects": 1231,
+      "uncovered_examples": [
+        "kuala-lumpur::the-park-sky-residence",
+        "kuala-lumpur::solaris-dutamas",
+        "kuala-lumpur::the-havre-bukit-jalil",
+        "kuala-lumpur::the-tropika",
+        "kuala-lumpur::the-z-residence",
+        "kuala-lumpur::arte-mont-kiara",
+        "kuala-lumpur::skyluxe-on-the-park-bukit-jalil",
+        "kuala-lumpur::oug-parklane",
+        "kuala-lumpur::twin-arkz",
+        "kuala-lumpur::united-point-residensi-berpadu",
+        "selangor::metropolitan-square",
+        "kuala-lumpur::residensi-bintang",
+        "kuala-lumpur::kiara-residence-2-residensi-kiara-jalil-2",
+        "kuala-lumpur::ayanna-resort-residences",
+        "kuala-lumpur::platinum-lake-pv-21",
+        "kuala-lumpur::kl-traders-square",
+        "kuala-lumpur::lavile-kuala-lumpur",
+        "kuala-lumpur::the-park-2",
+        "kuala-lumpur::the-era-duta-north",
+        "selangor::h2o-residences"
+      ]
+    },
+    "reference": {
+      "complete": false,
+      "expected_areas": 154,
+      "observed_areas": 0,
+      "complete_areas": 0,
+      "capped_areas": 0,
+      "failed_areas": 0,
+      "in_progress_areas": 0,
+      "blank_areas": 0,
+      "missing_areas": 154,
+      "missing_examples": [],
+      "generation_id": "",
+      "generation_scope": "",
+      "generation_outcome": "",
+      "generation_completed": false,
+      "status_counts": {}
+    },
+    "blocking_reasons": [
+      "acquisition coverage 10/154 areas complete (capped=34, failed=12, in_progress=0, blank=0, not_started=98)",
+      "rental search coverage 905/1248 projects have a successful fresh search",
+      "dedicated reference coverage 0/154 areas complete (capped=0, failed=0, in_progress=0, blank=0, not_started=154)"
+    ]
+  },
+  "evidence_adequacy": {
+    "status": "CALCULATION_ONLY",
+    "sale_fresh": false,
+    "rent_fresh": true,
+    "sale_watermark": "2026-12-16T17:16:48Z",
+    "rent_watermark": "2026-12-17T03:13:37Z",
+    "sale_oldest_observation": "2026-05-18 16:16:29",
+    "rent_oldest_observation": "2026-12-17T02:54:04Z",
+    "sale_age_days": 212.5273049696759,
+    "rent_age_days": 0.08453886809027777,
+    "sale_freshness_limit_days": 30.0,
+    "rent_freshness_limit_days": 30.0,
+    "sale_freshness": {
+      "fresh": false,
+      "basis": "ALL_SNAPSHOT_OBSERVATIONS_WITHIN_AGE_LIMIT",
+      "observation_count": 30029,
+      "snapshot_rows": 30029,
+      "fresh_observation_count": 4591,
+      "stale_observation_count": 25438,
+      "missing_timestamp_count": 0,
+      "invalid_timestamp_count": 0,
+      "oldest_observation": "2026-05-18 16:16:29",
+      "newest_observation": "2026-12-16T17:16:48Z",
+      "oldest_age_days": 212.5273049696759,
+      "newest_age_days": 0.4854171705092593,
+      "freshness_limit_days": 30.0
+    },
+    "rent_freshness": {
+      "fresh": true,
+      "basis": "ALL_SNAPSHOT_OBSERVATIONS_WITHIN_AGE_LIMIT",
+      "observation_count": 841,
+      "snapshot_rows": 30029,
+      "fresh_observation_count": 841,
+      "stale_observation_count": 0,
+      "missing_timestamp_count": 29188,
+      "invalid_timestamp_count": 0,
+      "oldest_observation": "2026-12-17T02:54:04Z",
+      "newest_observation": "2026-12-17T03:13:37Z",
+      "oldest_age_days": 0.08453886809027777,
+      "newest_age_days": 0.07096242519675926,
+      "freshness_limit_days": 30.0
+    },
+    "rental_search_coverage": {
+      "complete": false,
+      "basis": "FRESH_SUCCESSFUL_RENTAL_SEARCH",
+      "intended_projects": 1248,
+      "covered_projects": 905,
+      "uncovered_projects": 343,
+      "uncovered_examples": [
+        "kuala-lumpur::ayanna-resort-residences",
+        "kuala-lumpur::bloomsvale-menara-vista-petaling",
+        "kuala-lumpur::millerz-square",
+        "kuala-lumpur::ekocheras",
+        "kuala-lumpur::one-residence",
+        "selangor::trefoil",
+        "kuala-lumpur::stellaris-riana-dutamas",
+        "kuala-lumpur::river-park-bangsar-south",
+        "kuala-lumpur::serini-melawati",
+        "kuala-lumpur::the-link-2-bukit-jalil-serviced-residences",
+        "selangor::amara",
+        "kuala-lumpur::vogue-suites-one",
+        "kuala-lumpur::hampton-damansara",
+        "selangor::urban-360",
+        "kuala-lumpur::trinity-wellnessa",
+        "kuala-lumpur::unio-residence",
+        "selangor::sierra-residency",
+        "kuala-lumpur::centrio-pantai-hillpark",
+        "selangor::sri-bayu-apartments",
+        "kuala-lumpur::bayu-sentul"
+      ]
+    },
+    "compatible_rental_evidence": {
+      "sufficient": false,
+      "basis": "FRESH_SUPPORTED_RENTAL_EVIDENCE_PER_INTENDED_PROJECT",
+      "intended_projects": 1248,
+      "covered_projects": 17,
+      "uncovered_projects": 1231,
+      "uncovered_examples": [
+        "kuala-lumpur::the-park-sky-residence",
+        "kuala-lumpur::solaris-dutamas",
+        "kuala-lumpur::the-havre-bukit-jalil",
+        "kuala-lumpur::the-tropika",
+        "kuala-lumpur::the-z-residence",
+        "kuala-lumpur::arte-mont-kiara",
+        "kuala-lumpur::skyluxe-on-the-park-bukit-jalil",
+        "kuala-lumpur::oug-parklane",
+        "kuala-lumpur::twin-arkz",
+        "kuala-lumpur::united-point-residensi-berpadu",
+        "selangor::metropolitan-square",
+        "kuala-lumpur::residensi-bintang",
+        "kuala-lumpur::kiara-residence-2-residensi-kiara-jalil-2",
+        "kuala-lumpur::ayanna-resort-residences",
+        "kuala-lumpur::platinum-lake-pv-21",
+        "kuala-lumpur::kl-traders-square",
+        "kuala-lumpur::lavile-kuala-lumpur",
+        "kuala-lumpur::the-park-2",
+        "kuala-lumpur::the-era-duta-north",
+        "selangor::h2o-residences"
+      ],
+      "status": "INSUFFICIENT",
+      "sale_rows_total": 30029,
+      "sale_rows_with_compatible_rent_evidence": 841,
+      "rent_estimate_eligible_rows": 752
+    },
+    "investment_data_eligible_rows": 64,
+    "project_rank_eligible_rows": 64
+  },
+  "investment_attractiveness": {
+    "qualified_shortlist_properties": 0,
+    "qualified_project_rows": 0,
+    "ranked_projects": 0,
+    "data_qualified_unattractive_projects": 6,
+    "investment_data_eligible_rows": 64
+  },
+  "qualification": {
+    "configured_areas": 154,
+    "areas_with_sale_data": 65,
+    "sale_observations_total": 30029,
+    "financial_scored_properties": 752,
+    "investment_data_eligible_properties": 64,
+    "default_shortlist_qualified_properties": 0,
+    "qualified_project_rows": 0,
+    "qualified_project_rows_count": 0,
+    "ranked_projects": 0,
+    "data_qualified_unattractive_projects": 6,
+    "data_qualified_unattractive_segments": [
+      {
+        "project": "M City",
+        "segment": "1BR · 750-1000 sqft",
+        "median_gross_yield_pct": 6.52,
+        "median_5y_monthly_net_worth_rm": -673.0,
+        "reasons": "median_wealth_creation_not_positive; positive_wealth_creation_rate_below_threshold"
+      },
+      {
+        "project": "Serviced Residence @ Razak City Residences (RC Residences)",
+        "segment": "2BR · 750-1000 sqft",
+        "median_gross_yield_pct": 6.28,
+        "median_5y_monthly_net_worth_rm": -660.0,
+        "reasons": "median_wealth_creation_not_positive; positive_wealth_creation_rate_below_threshold"
+      },
+      {
+        "project": "The Leafz @ Dedaun",
+        "segment": "2BR · 1000-1300 sqft",
+        "median_gross_yield_pct": 5.35,
+        "median_5y_monthly_net_worth_rm": -1085.0,
+        "reasons": "median_wealth_creation_not_positive; positive_wealth_creation_rate_below_threshold"
+      },
+      {
+        "project": "Arte Plus",
+        "segment": "2BR · 750-1000 sqft",
+        "median_gross_yield_pct": 4.57,
+        "median_5y_monthly_net_worth_rm": -1144.0,
+        "reasons": "median_wealth_creation_not_positive; positive_wealth_creation_rate_below_threshold"
+      },
+      {
+        "project": "Suite Enesta",
+        "segment": "3BR · 1300-1600 sqft",
+        "median_gross_yield_pct": 5.24,
+        "median_5y_monthly_net_worth_rm": -1418.0,
+        "reasons": "median_wealth_creation_not_positive; positive_wealth_creation_rate_below_threshold"
+      },
+      {
+        "project": "Pantai Hillpark 5",
+        "segment": "3BR · 1000-1300 sqft",
+        "median_gross_yield_pct": 5.17,
+        "median_5y_monthly_net_worth_rm": -1107.0,
+        "reasons": "median_wealth_creation_not_positive; positive_wealth_creation_rate_below_threshold"
+      }
+    ]
+  },
+  "sale_freshness": {
+    "raw_observation_age_days_distribution": {
+      "0-7d": 4591,
+      "181-365d": 25438
+    },
+    "raw_observation_count": 30029,
+    "fresh_data_integrity_valid_sale_observations": 4305,
+    "fresh_data_integrity_valid_sale_units": 4255,
+    "freshness_limit_days": 30.0
+  },
+  "rental_freshness": {
+    "raw_observation_age_days_distribution": {
+      "0-7d": 13398
+    },
+    "raw_observation_count": 13398,
+    "fresh_supported_rental_observations": 401,
+    "legacy_unverified_rental_observations": 12831,
+    "freshness_limit_days": 30.0
+  },
+  "rental_provenance": {
+    "total_observations": 13398,
+    "legacy_v2_unverified": 12831,
+    "current_provenance": 567
+  },
+  "detail_evidence": {
+    "fully_matched_fresh_detail_evidence_observations": 97,
+    "fully_matched_fresh_detail_evidence_units": 97
+  },
+  "reference_observations": {
+    "dedicated_unrestricted": 430,
+    "dedicated_unrestricted_distinct_projects": 69,
+    "transaction_reference_observations": 0,
+    "supported_with_unrestricted_coverage": 6231,
+    "verdicts": {
+      "CONTRADICTORY": 445,
+      "INDICATIVE": 325,
+      "INSUFFICIENT": 14535,
+      "SUPPORTED": 14724
+    },
+    "source_population_breakdown": {
+      "rows": 30029,
+      "verdicts": {
+        "CONTRADICTORY": 445,
+        "INDICATIVE": 325,
+        "INSUFFICIENT": 14535,
+        "SUPPORTED": 14724
+      },
+      "subject_source_population": {
+        "ACQUISITION_BUDGET_FILTERED_ONLY": 10429,
+        "MIXED_DEDICATED_AND_ACQUISITION": 8036,
+        "NONE": 11564
+      },
+      "supported_rows": 14724,
+      "supported_by_source_population": {
+        "ACQUISITION_BUDGET_FILTERED_ONLY": 8493,
+        "MIXED_DEDICATED_AND_ACQUISITION": 6231
+      },
+      "supported_distinct_comparable_ids": 4438,
+      "supported_with_unrestricted_reference_coverage": 6231,
+      "dedicated_unrestricted_reference_observations_in_rows": 39921,
+      "transaction_reference_observations_in_rows": 0,
+      "acquisition_reference_observations_in_rows": 3627683,
+      "historical_reference_observations_in_rows": 0,
+      "supported_with_acquisition_budget_filtered_only": 8493,
+      "supported_with_material_low_anomaly_flag": 9
+    }
+  },
+  "exclusion_report": {
+    "path": "output/shortlist_exclusion_report.csv",
+    "rows": 64,
+    "all_investment_data_eligible_failing_default_shortlist": true,
+    "reason_counts": {
+      "net_worth_not_positive": 64
+    },
+    "gross_yield_pct_range": [
+      3.23,
+      6.96
+    ],
+    "after_tax_cash_flow_range": [
+      -2117.5724720798858,
+      -115.28288154273628
+    ],
+    "five_year_avg_monthly_net_worth_range": [
+      -2578.8624305052335,
+      -261.7771137541561
+    ],
+    "median_five_year_avg_monthly_net_worth": -1006.2606205642298
+  },
+  "financial_invariants": {
+    "rows_checked_for_rent_yield_financials": 752,
+    "financial_invariant_failure_count": 0,
+    "financial_invariant_failure_examples": [],
+    "annual_rent_identity_mismatch_count": 0
+  },
+  "remaining_evidence_gaps": {
+    "research_queue_rows": 4308,
+    "segments_below_min_compatible_rental_coverage": 4266,
+    "segments_below_mandatory_matched_detail_coverage": 4307,
+    "segments_with_unrestricted_reference_gap": 3972,
+    "targeted_plan_rows": 20,
+    "targeted_plan_request_shape": {
+      "rental": 0,
+      "reference": 40,
+      "detail": 85,
+      "total": 125
+    }
+  },
+  "requests_v314_production_attempt": {
+    "district_discovery": 3,
+    "sale_acquisition": 0,
+    "market_reference": 0,
+    "rent_refresh": 0,
+    "detail_verification": 0
+  },
+  "requests_v314_total": 3,
+  "access_restriction": {
+    "recorded_at": "2026-12-17T03:47:53Z",
+    "phase": "district_discovery",
+    "attempt": "v3.1.4 production acquisition batch preflight through discover_all_districts",
+    "requests_attempted": 3,
+    "http_403_responses": 3,
+    "consecutive_403_threshold": 3,
+    "circuit_breaker_tripped": true,
+    "outcome": "ACCESS_RESTRICTED",
+    "action_taken": "Collection stopped immediately. No acquisition, reference, rental or detail requests were made after the 403 responses. No production database was modified by the attempt; checkpoints preserved.",
+    "checkpoint_generation": "20261216T170148Z-acquisition-1774c717",
+    "checkpoint_scope": "max_areas=all",
+    "checkpoint_completed": false,
+    "production_run_status": "FULL_REFRESH_PARTIAL",
+    "raw_requests_recorded": {
+      "district_discovery": 3,
+      "sale_acquisition": 0,
+      "market_reference": 0,
+      "rent_refresh": 0,
+      "detail_verification": 0
+    },
+    "v315_attempt": {
+      "attempted": false,
+      "reason": "The last production attempt tripped the shared 3-consecutive-403 circuit breaker. No permitted access or authorised data source was established; the offline rescore created no network client and made zero requests.",
+      "status": "ACCESS_RESTRICTED",
+      "release_status": "FULL_REFRESH_PARTIAL"
+    }
+  },
+  "v313_prior_targeted_request_totals": {
+    "rental": 32,
+    "reference": 29,
+    "detail": 90,
+    "total": 151
+  },
+  "completion_accounting_checks_v315": {
+    "reviewed_commit": "24742ff00af0f1730fd6c82361b3164b12d8a1fd",
+    "reference_cap_resumes_from_saved_page": true,
+    "reference_unknown_page_count_not_complete": true,
+    "rental_search_coverage": 905,
+    "rental_search_intended": 1248,
+    "compatible_rental_evidence_projects": 17,
+    "compatible_rental_evidence_sufficient": false,
+    "sale_fresh": false,
+    "rent_fresh": true,
+    "sale_stale_observations": 25438,
+    "qualifying_history_observation_count": 0,
+    "qualifying_history_months": 0,
+    "duplicate_qualifying_months": 0,
+    "financial_invariant_failure_count": 0
+  },
+  "final_outcome": "ACCESS_RESTRICTED",
+  "final_release_status": "FULL_REFRESH_PARTIAL"
+}
