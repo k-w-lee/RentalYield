@@ -68,9 +68,10 @@ def export_workbook(
         sheet.freeze_panes = "A2"
         if rows:
             sheet.auto_filter.ref = f"A1:{get_column_letter(len(fields))}{len(rows) + 1}"
-        for row in rows:
+        for row_number, row in enumerate(rows, 2):
             values = [_clean_cell(row.get(field)) for field in fields]
-            row_number = sheet.max_row + 1
+            # Avoid sheet.max_row here: openpyxl scans every cell to compute
+            # it, making a large workbook loop quadratic.  Row 1 is the header.
             for column_index, value in enumerate(values, 1):
                 cell = sheet.cell(row=row_number, column=column_index)
                 _force_text_cell(cell, value)

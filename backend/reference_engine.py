@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import statistics
 from collections import Counter
+from functools import lru_cache
 import re
 import logging
 from datetime import datetime, timezone
@@ -43,16 +44,22 @@ _REFERENCE_EXCLUDE_TEXT = re.compile(
 )
 
 
+@lru_cache(maxsize=65536)
+def _reference_text_excluded_text(text: str) -> bool:
+    """Text-only pure classifier; memoized because reference scans are quadratic."""
+    filtered = re.sub(
+        r"(?i)\bnot\s+(?:an?\s+)?auction\b|\bbukan\s+lelong\b|不是拍卖|非拍卖",
+        " ", text,
+    )
+    return bool(_REFERENCE_EXCLUDE_TEXT.search(filtered))
+
+
 def _reference_text_excluded(row: Mapping[str, Any]) -> bool:
     text = " ".join(str(row.get(key) or "") for key in (
         "listing_title", "project_name", "listing_headline",
         "listing_description", "listing_meta_json",
     ))
-    text = re.sub(
-        r"(?i)\bnot\s+(?:an?\s+)?auction\b|\bbukan\s+lelong\b|不是拍卖|非拍卖",
-        " ", text,
-    )
-    return bool(_REFERENCE_EXCLUDE_TEXT.search(text))
+    return _reference_text_excluded_text(text)
 
 
 def _num(value: Any) -> float | None:

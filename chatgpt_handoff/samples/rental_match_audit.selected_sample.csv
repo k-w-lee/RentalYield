@@ -1,0 +1,13 @@
+listing_id,project_name,bedrooms,area_sqft,monthly_rent,estimated_contract_rent,rent_confidence,rent_basis,rent_sample_count,compatible_rent_count,independent_rent_count,rent_estimate_eligible,rent_exclusion_reason,rental_term_status,rental_frequency,matched_rent_listing_ids,matched_rent_unit_ids,gross_yield_pct,price
+501310464,Sunway Geo Residence,3,1200.0,,,none,none,0,0,0,False,not_whole_unit:20,,,,,,123000.0
+501119042,Montena,1,657.0,,,none,none,0,0,0,False,not_whole_unit:19,,,,,,171000.0
+502492948,Sunway Geo Residence,2,829.0,,,none,none,0,0,0,False,no_rental_observations_for_project,,,,,,423200.0
+501032108,Platinum Lake PV 21,2,883.0,,,none,none,0,0,0,False,not_whole_unit:20,,,,,,260800.0
+501988824,Bukit OUG Condominiums,1,775.0,,,none,none,0,0,0,False,no_rental_observations_for_project,,,,,,230000.0
+501060566,TRX Residences,4,1500.0,,,none,none,0,0,0,False,not_whole_unit:20,,,,,,550000.0
+502379806,Sunway Geo Residence,2,829.0,,,none,none,0,0,0,False,no_rental_observations_for_project,,,,,,825000.0
+40041472,TRX Service Apartment - FREEHOLD Prime Location Luxury Condominium [Completion in 2024],2,850.0,,,,,,0,0,False,,,,,,,1000000.0
+501048012,TRX Residences,4,1650.0,,,none,none,0,0,0,False,no_rental_observations_for_project,,,,,,600000.0
+41114698,SUNWAY from RM3xxk [Fully Furnished] [Move in 2026],3,1000.0,,,,,,0,0,False,,,,,,,310000.0
+41313950,Unbeatable Deals Foreigner MM2H Friendly Condo at KL Sentral,2,800.0,,,,,,0,0,False,,,,,,,500000.0
+40861786,Bukit Jalil Sky Semi-D Concept Condo [Freehold] [Fully Furnished] [Cashback] [Big Balcony],4,1680.0,,,,,,0,0,False,,,,,,,620000.0

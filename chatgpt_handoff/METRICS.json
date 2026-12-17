@@ -1,0 +1,264 @@
+{
+  "generated_from": [
+    "output/best_project_ranking.csv",
+    "output/project_segment_ranking.csv",
+    "output/data_integrity_audit.csv",
+    "output/rental_match_audit.csv",
+    "output/verification_audit.csv",
+    "output/run_metadata.json",
+    "market_history.db",
+    "scrape_state.db",
+    "rent_cache.db"
+  ],
+  "run": {
+    "run_id": "20261216T183238Z-021cc364",
+    "snapshot_date": "2026-12-17",
+    "evidence_coverage": "CALCULATION_ONLY",
+    "mode_runs_table": "RESCORE_ONLY",
+    "qualifying_history_observation": false,
+    "configuration_hash": "3a60ade7c542e653",
+    "generated_at": "2026-12-16T18:41:27Z"
+  },
+  "metadata_counts": {
+    "scored_listings": 0,
+    "unscored_listings": 30029,
+    "shortlist_eligible": 0,
+    "default_shortlist_eligible": 0,
+    "sale_listings_in_db": 30029,
+    "areas_defined": 154,
+    "areas_with_sale_data": 65,
+    "rent_listings_in_cache": 12944,
+    "rent_projects_with_data": 958,
+    "sale_data_age_days": 0,
+    "rent_data_age_days": 0
+  },
+  "metadata_v3": {
+    "credibility_eligible": 29588,
+    "risk_levels": {
+      "LOW": 28367,
+      "MEDIUM": 773,
+      "HIGH": 272,
+      "CRITICAL": 617
+    },
+    "detail_counts": {
+      "checked": 351,
+      "active": 44,
+      "inactive": 307,
+      "fetch_failed": 0
+    },
+    "suspicious_rows": 6103,
+    "project_rows": 1690,
+    "project_ranked": 0,
+    "project_provisional": 0,
+    "segment_ranked": 0,
+    "evidence_states": {
+      "data_integrity_valid": 4317,
+      "opportunity_eligible": 29588,
+      "price_reference_eligible": 4267,
+      "rent_estimate_eligible": 0,
+      "investment_data_eligible": 0,
+      "project_rank_eligible": 0,
+      "material_review_required": 1188
+    },
+    "accepted_price_corrections": 0
+  },
+  "best_project_ranking": {
+    "rows": 1690,
+    "rank_nonblank": 0,
+    "ranking_status": {
+      "UNRANKED": 1690
+    },
+    "ranking_confidence": {
+      "INSUFFICIENT_EVIDENCE": 1690
+    },
+    "ranking_basis": {
+      "UNQUALIFIED": 1690
+    },
+    "qualification_reasons": {
+      "no_project_rank_eligible_sale_units": 1690
+    },
+    "unique_qualified_sale_units_distribution": {
+      "0": 1690
+    },
+    "active_detail_confirmed_units_distribution": {
+      "0": 1690
+    },
+    "investment_score_nonblank": 0,
+    "project_name_nonblank": 1690
+  },
+  "project_segment_ranking": {
+    "rows": 1690,
+    "segment_rank_nonblank": 0,
+    "ranking_status": {
+      "UNRANKED": 1690
+    },
+    "qualification_reasons": {
+      "no_project_rank_eligible_sale_units": 1690
+    }
+  },
+  "data_integrity": {
+    "audit_rows_total": 30032,
+    "valid_sale_rows": 30029,
+    "invalid_or_rejected_tail_rows": 3,
+    "flag_true_counts": {
+      "data_integrity_valid": 4317,
+      "opportunity_eligible": 29588,
+      "price_reference_eligible": 4267,
+      "rent_estimate_eligible": 0,
+      "investment_data_eligible": 0,
+      "project_rank_eligible": 0,
+      "material_review_required": 1188
+    },
+    "price_reference_status": {
+      "INSUFFICIENT": 14763,
+      "SUPPORTED": 14714,
+      "CONTRADICTORY": 444,
+      "INDICATIVE": 108
+    },
+    "reference_basis": {
+      "NEARBY_PROJECT_ASKING": 14750,
+      "REFERENCE_INSUFFICIENT": 11804,
+      "SAME_PROJECT_ASKING": 3364,
+      "SMALL_SAMPLE_INDICATIVE": 111
+    },
+    "evidence_level": {
+      "SEARCH_CARD_ONLY": 29985,
+      "LIVE_PAGE_ONLY": 44
+    },
+    "verification_freshness_status": {
+      "NOT_CHECKED": 29678,
+      "INACTIVE": 307,
+      "ACTIVE": 30,
+      "PRICE_CHANGED": 14
+    },
+    "rent_confidence": {
+      "none": 29794,
+      "": 235
+    },
+    "compatible_rent_count": {
+      "0": 30029
+    },
+    "unscored_reason": {
+      "no compatible medium/high rent estimate": 29794,
+      "marketing title used as project name": 222,
+      "missing price or built-up area": 8,
+      "sale price semantics are not a supported whole-unit price": 5
+    },
+    "reason_contains_rent_estimate_not_qualified": 30029,
+    "reason_contains_evidence_level_search_card_only": 29985,
+    "reason_contains_verification_freshness_not_checked": 29678
+  },
+  "rental_match_audit": {
+    "rows": 30029,
+    "rent_confidence": {
+      "none": 29794,
+      "": 235
+    },
+    "rent_basis": {
+      "none": 29794,
+      "": 235
+    },
+    "rent_exclusion_category": {
+      "blank": 235,
+      "no_rental_observations_for_project": 6066,
+      "not_whole_unit": 23728
+    },
+    "monthly_rent_nonblank": 0,
+    "estimated_contract_rent_nonblank": 0,
+    "matched_rent_listing_ids_nonblank": 0
+  },
+  "verification_audit": {
+    "rows": 30029,
+    "default_shortlist_eligible_yes": 0,
+    "verification_status": {
+      "DETERMINISTIC_ONLY": 29103,
+      "MANUAL_REVIEW_REQUIRED": 448,
+      "REJECTED": 441,
+      "LIVE_PAGE_ONLY": 37
+    },
+    "detail_status": {
+      "": 29678,
+      "inactive": 307,
+      "active": 44
+    },
+    "detail_fields_matched_distribution": {
+      "": 29678,
+      "False": 351
+    },
+    "ai_called_nonblank": 0,
+    "wealth_creation_reconciliation_residual_nonblank": 0
+  },
+  "rent_cache": {
+    "rent_observations": 12944,
+    "observed_at_min_max": [
+      "2026-12-16T10:17:54Z",
+      "2026-12-16T10:42:52Z"
+    ],
+    "value_counts": {
+      "whole_unit_status": {
+        "unknown": 12944
+      },
+      "rental_term_status": {
+        "unknown": 12944
+      },
+      "price_semantic_status": {
+        "UNRESOLVED": 12944
+      },
+      "rental_frequency": {
+        "unknown": 12944
+      },
+      "area_unit_status": {
+        "<null>": 12944
+      },
+      "evidence_status": {
+        "legacy_v2_unverified": 12944
+      }
+    }
+  },
+  "market_history": {
+    "runs_count": 16,
+    "qualifying_history_sum": 0,
+    "latest_run": {
+      "run_id": "20261216T183238Z-021cc364",
+      "snapshot_date": "2026-12-17",
+      "snapshot_month": "2026-12",
+      "started_at": "2026-12-16T18:32:38Z",
+      "completed_at": "2026-12-16T18:40:13Z",
+      "completed": 1,
+      "mode": "RESCORE_ONLY",
+      "notes": "v3.1 evidence-qualified calculation",
+      "run_kind": "calculation_run",
+      "source_snapshot_id": "20261216T183238Z-021cc364",
+      "observation_period": "2026-12",
+      "sale_source_watermark": "2026-12-16T17:16:48Z",
+      "rent_source_watermark": "",
+      "evidence_coverage": "CALCULATION_ONLY",
+      "data_quality_version": "3.1",
+      "financial_model_version": "3.1",
+      "configuration_hash": "3a60ade7c542e653",
+      "qualifying_history_observation": 0,
+      "collection_generation": "20261216T183238Z-021cc364",
+      "collection_scope": "all",
+      "observation_ids_hash": "4e7957f5a0474a519c088d332873d73b734083239d74468fdd7927a0c618cb8d",
+      "sale_observation_ids_hash": "768a78a3bfb8508a3473e0b397866c621619948149440f176c22cc8075821308",
+      "rent_observation_ids_hash": "",
+      "source_data_hash": "b1951e767a3dc63d2b1d11bc77810ae001afc99b07cd16adc644b6b9932c0791",
+      "evidence_completeness": "PARTIAL:completed=10/173,capped=34,failed=12",
+      "is_new_observation": 0
+    }
+  },
+  "scrape_state": {
+    "sale_listings": 30029,
+    "sale_reference_listings": 0,
+    "sale_rejected_listings": 3,
+    "collection_generations": [
+      [
+        "20261216T170148Z-acquisition-1774c717",
+        "2026-12-16T17:01:48Z",
+        "max_areas=all",
+        "acquisition",
+        0
+      ]
+    ]
+  }
+}
