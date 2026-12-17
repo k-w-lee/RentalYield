@@ -1,0 +1,66 @@
+{
+  "created_at": "2026-12-17T03:44:14Z",
+  "method": "sqlite3.Connection.backup (SQLite online backup API)",
+  "databases": {
+    "scrape_state.db": {
+      "source": "scrape_state.db",
+      "backup": "scrape_state.v314-backup-20261217T034409Z.db",
+      "source_size_bytes": 32428032,
+      "backup_size_bytes": 32428032,
+      "source_integrity_check": "ok",
+      "backup_integrity_check": "ok",
+      "source_sha256": "a73e0295e4c25ff8ff413dc05a4b3e1dd2998dde5e72b28503567a8591881c86",
+      "backup_sha256": "c39c3f85f2aeae5c4d885fef4fddbe2b0ca6f57662eb2d83c5d9b968a18d1d8b",
+      "backup_content_sha256_note": "SQLite backup preserves logical content; file page layout may differ from the live source.",
+      "table_counts": {
+        "collection_generations": 1,
+        "sale_listings": 30029,
+        "sale_reference_listings": 430,
+        "sale_rejected_listings": 7,
+        "scrape_state": 173
+      }
+    },
+    "rent_cache.db": {
+      "source": "rent_cache.db",
+      "backup": "rent_cache.v314-backup-20261217T034409Z.db",
+      "source_size_bytes": 16003072,
+      "backup_size_bytes": 16003072,
+      "source_integrity_check": "ok",
+      "backup_integrity_check": "ok",
+      "source_sha256": "3e02f0d946e614e8d46b1f1ba3c48ad31920a003652c7578a6fc8ae8a1cdc5d1",
+      "backup_sha256": "a7a0c4f9f28a7188c5b6549627ffea44a03b9a91d536aa71a0dd32505795a7c1",
+      "backup_content_sha256_note": "SQLite backup preserves logical content; file page layout may differ from the live source.",
+      "table_counts": {
+        "rent_cache": 56,
+        "rent_listing_projects": 13423,
+        "rent_observations": 13398,
+        "rent_project_listings": 13423,
+        "rent_project_searches": 1163,
+        "rent_project_stats": 1163
+      }
+    },
+    "market_history.db": {
+      "source": "market_history.db",
+      "backup": "market_history.v314-backup-20261217T034409Z.db",
+      "source_size_bytes": 1607671808,
+      "backup_size_bytes": 1607671808,
+      "source_integrity_check": "ok",
+      "backup_integrity_check": "ok",
+      "source_sha256": "da7b86cb8b65304fe12baecfc6945b7a738c11f4d92c13f219dbd74055b2b9d6",
+      "backup_sha256": "1f105ad26f9beb2d913a8a5ee264fe0c59998b519f60d437e768fc2b85e9496f",
+      "backup_content_sha256_note": "SQLite backup preserves logical content; file page layout may differ from the live source.",
+      "table_counts": {
+        "listing_details": 469,
+        "listing_snapshots": 432429,
+        "listing_units": 30973,
+        "lost_and_found": 1,
+        "project_snapshots": 21390,
+        "runs": 18,
+        "segment_snapshots": 14095,
+        "unit_registry": 30416,
+        "verification_cache": 57,
+        "web_search_cache": 0
+      }
+    }
+  }
+}

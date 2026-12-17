@@ -1497,7 +1497,14 @@ def scrape_sale_area(
         == str(collection_generation or "")
     )
     if state_compatible and state_info and not state_info["completed"]:
-        last_page = state_info["last_page"]
+        # ``pages_fetched`` is the count of successfully fetched pages.  A
+        # failed page records its attempt number in ``last_page`` but must be
+        # retried on resume, not skipped.  Older compatible checkpoints use
+        # the same semantics for successful progressive pages.
+        last_page = min(
+            int(state_info.get("last_page") or 0),
+            int(state_info.get("pages_fetched") or 0),
+        )
         total_pages = state_info["total_pages"]
         log.info("Resuming %s [%s] from page %s/%s", area_name, state, last_page + 1, total_pages)
     elif resume and state_info and state_info["completed"] and state_compatible:
@@ -3096,6 +3103,7 @@ def write_run_metadata(
     history_db: str | None = None,
     output_path: Path | None = None,
     request_budget: RequestBudget | None = None,
+    phase_requests: Mapping[str, Any] | None = None,
     release_status: str = "FULL_REFRESH_PARTIAL",
     portal_access: dict | None = None,
 ) -> None:
@@ -3260,6 +3268,7 @@ def write_run_metadata(
                 "max_requests": request_budget.max_requests,
                 "requests": request_budget.requests,
                 "successes": request_budget.successes,
+                "by_phase": dict(phase_requests or {}),
             }
             if request_budget is not None
             else None
@@ -3386,6 +3395,30 @@ def write_run_metadata(
     }
     metadata["coverage_scope"] = (v3_result or {}).get("coverage_scope") or {}
     metadata["evidence_completeness"] = (v3_result or {}).get("evidence_completeness")
+    # Three independent release dimensions.  Collection completion is the
+    # release gate; evidence adequacy and investment attractiveness are
+    # reported separately and must not manufacture (or block) completion.
+    metadata["collection_completion"] = (
+        (v3_result or {}).get("collection_completion") or {}
+    )
+    metadata["evidence_adequacy"] = (
+        (v3_result or {}).get("evidence_adequacy") or {}
+    )
+    metadata["investment_attractiveness"] = {
+        "qualified_shortlist_properties": len(shortlist),
+        "qualified_project_rows": len(
+            (v3_result or {}).get("qualified_project_rows") or []
+        ),
+        "ranked_projects": (v3_result or {}).get("project_ranked", 0),
+        "data_qualified_unattractive_projects": sum(
+            1 for row in (v3_result or {}).get("project_rows") or []
+            if row.get("Ranking Category") == "DATA_QUALIFIED_UNATTRACTIVE"
+        ),
+        "investment_data_eligible_rows": sum(
+            1 for row in scored + unscored
+            if row.get("investment_data_eligible")
+        ),
+    }
     metadata["suspicious_classes"] = (
         (v3_result or {}).get("suspicious_class_counts") or {}
     )
@@ -3514,6 +3547,29 @@ def print_summary(scored: list[dict], shortlist: list[dict], unscored: list[dict
     print(f"{'─' * 78}")
 
 
+def collection_release_status(
+    *, execution_mode: str, rescore_only: bool = False,
+    targeted_mode: bool = False, access_restricted: bool = False,
+    detail_access_restricted: bool = False,
+    collection_completion: Mapping[str, Any] | None = None,
+) -> str:
+    """Release status from collection completion alone.
+
+    Evidence adequacy and investment attractiveness are reported separately
+    in run_metadata and are never prerequisites for a completed collection.
+    """
+    if (
+        str(execution_mode).upper() == "FULL_REFRESH"
+        and not rescore_only
+        and not targeted_mode
+        and not access_restricted
+        and not detail_access_restricted
+        and bool((collection_completion or {}).get("complete"))
+    ):
+        return "FULL_REFRESH_COMPLETED"
+    return "FULL_REFRESH_PARTIAL"
+
+
 # ── Main pipeline ───────────────────────────────────────────────────────────
 
 def run_scraper(
@@ -3534,8 +3590,16 @@ def run_scraper(
     max_rent_projects: int | None = None,
     execute_targeted_plan: str | None = None,
     targeted_plan_limit: int | None = None,
+    disable_ai: bool = False,
 ) -> None:
     config = load_config()
+    if disable_ai:
+        config = copy.deepcopy(config)
+        config.setdefault("verification", {}).setdefault("ai", {})[
+            "enabled"
+        ] = False
+        config["verification"]["ai"]["max_calls_per_run"] = 0
+        config["verification"]["ai"]["max_candidates_per_run"] = 0
     if (
         max_sale_pages_per_area is not None
         or reference_max_pages is not None
@@ -3693,6 +3757,7 @@ def run_scraper(
         and (budget is None or not budget.exhausted)
     )
     access_restricted = bool(portal_breaker.tripped)
+    request_phases: dict[str, dict[str, int]] = {}
     targeted_result: dict[str, Any] | None = None
     if targeted_mode:
         # Standalone targeted execution: no Phase A global district discovery,
@@ -3722,6 +3787,9 @@ def run_scraper(
         sale_active = bool(not skip_sale and not rescore_only and network_allowed)
     if sale_active and not pilot:
         log.info("Phase A: discovering live district codes...")
+        _phase_before = (
+            (budget.requests, budget.successes) if budget is not None else (0, 0)
+        )
         try:
             discovered = dd.discover_all_districts(
                 str(CITIES_FILE), scraper,
@@ -3737,6 +3805,11 @@ def run_scraper(
                 "portal collection and preserving checkpoints", exc,
             )
             discovered = {}
+        if budget is not None:
+            request_phases["district_discovery"] = {
+                "requests": budget.requests - _phase_before[0],
+                "successes": budget.successes - _phase_before[1],
+            }
         for key, info in discovered.items():
             if isinstance(info, dict):
                 district_map[key] = info.get("code") or ""
@@ -3757,6 +3830,9 @@ def run_scraper(
                 print(f"  {key} → code={district_map[key] or 'keyword'}")
         return
 
+    _sale_phase_before = (
+        (budget.requests, budget.successes) if budget is not None else (0, 0)
+    )
     if sale_active:
         log.info("Phase B: scraping sale listings...")
         create_state_schema(state_db)
@@ -3874,9 +3950,17 @@ def run_scraper(
         log.info("Skipping sale scrape; using existing sale_listings data.")
         if not Path(state_db).exists() or not Path(rent_db).exists():
             log.warning("State/rent DB missing; run a full scrape first.")
+    if budget is not None:
+        request_phases["sale_acquisition"] = {
+            "requests": budget.requests - _sale_phase_before[0],
+            "successes": budget.successes - _sale_phase_before[1],
+        }
 
     if scrape_reference and not rescore_only and network_allowed:
         log.info("Phase B2: scraping separate market-reference observations...")
+        _reference_phase_before = (
+            (budget.requests, budget.successes) if budget is not None else (0, 0)
+        )
         create_state_schema(state_db)
         cities = load_cities()
         reference_candidates = [
@@ -3900,26 +3984,35 @@ def run_scraper(
         reference_generation = ""
         reference_generation_started = ""
         reference_planned_scope = list(reference_candidates)
+        reference_scope = target_area or f"max_areas={max_areas or 'all'}"
         if resume:
             generation_info = latest_collection_generation(
                 state_db, "market_reference",
             )
-            if generation_info:
+            # Resume only into a generation with the same intended scope.
+            # A checkpoint from a narrower/different scope must not be
+            # silently extended into full-market reference coverage.
+            if (
+                generation_info
+                and str(generation_info.get("scope") or "") == reference_scope
+            ):
                 reference_generation = generation_info["generation_id"]
                 reference_generation_started = generation_info["started_at"]
             else:
                 reference_generation = new_collection_generation(
-                    "reference", "market_reference",
+                    reference_scope, "market_reference",
                 )
                 reference_generation_started = register_collection_generation(
-                    state_db, reference_generation, "reference", "market_reference",
+                    state_db, reference_generation, reference_scope,
+                    "market_reference",
                 )
         else:
             reference_generation = new_collection_generation(
-                "reference", "market_reference",
+                reference_scope, "market_reference",
             )
             reference_generation_started = register_collection_generation(
-                state_db, reference_generation, "reference", "market_reference",
+                state_db, reference_generation, reference_scope,
+                "market_reference",
             )
         for state, area_name in tqdm(
             reference_candidates, desc="Reference", unit="area", leave=True,
@@ -3964,10 +4057,18 @@ def run_scraper(
                 reference_generation, reference_outcome["outcome"],
                 json.dumps(reference_outcome["counts"], sort_keys=True),
             )
+        if budget is not None:
+            request_phases["market_reference"] = {
+                "requests": budget.requests - _reference_phase_before[0],
+                "successes": budget.successes - _reference_phase_before[1],
+            }
 
     create_state_schema(state_db)
     rp.create_rent_cache_schema(rent_db)
 
+    _rent_phase_before = (
+        (budget.requests, budget.successes) if budget is not None else (0, 0)
+    )
     if not rescore_only and network_allowed:
         log.info("Phase C: refreshing rents for stale projects...")
         projects = collect_unique_projects(state_db)
@@ -4016,6 +4117,11 @@ def run_scraper(
                 "ACCESS_RESTRICTED during rent refresh: %s; stopping portal "
                 "collection and keeping all checkpoints", exc,
             )
+    if budget is not None:
+        request_phases["rent_refresh"] = {
+            "requests": budget.requests - _rent_phase_before[0],
+            "successes": budget.successes - _rent_phase_before[1],
+        }
 
     log.info("Phase D/E: scoring, ranking and writing outputs...")
     scored, unscored = calculate_all_metrics(state_db, config, rent_db=rent_db)
@@ -4030,6 +4136,9 @@ def run_scraper(
             )
         )
     run_started_at = utc_now_iso()
+    _detail_phase_before = (
+        (budget.requests, budget.successes) if budget is not None else (0, 0)
+    )
     v3_result = v3_pipeline.process_v3(
         scored, unscored, config,
         state_db=state_db, rent_db=rent_db,
@@ -4054,6 +4163,11 @@ def run_scraper(
             )
         ),
     )
+    if budget is not None:
+        request_phases["detail_verification"] = {
+            "requests": budget.requests - _detail_phase_before[0],
+            "successes": budget.successes - _detail_phase_before[1],
+        }
     if targeted_result is not None:
         targeted_collection.apply_queue_gaps(
             targeted_result, v3_result.get("research_queue_rows") or [],
@@ -4335,20 +4449,26 @@ def run_scraper(
     portal_snapshot["network_client_created"] = scraper is not None
     if rescore_only and scraper is None:
         portal_snapshot["status"] = "OFFLINE_RESCORE_NO_NETWORK_REQUESTS"
-    release_status = "FULL_REFRESH_PARTIAL"
-    if (
-        not rescore_only
-        and not targeted_mode
-        and not access_restricted
-        and str(v3_result.get("evidence_completeness") or "").startswith("COMPLETE")
-        and v3_result.get("evidence_coverage") == "ADEQUATE"
-        and int(v3_result.get("project_ranked") or 0) > 0
-    ):
-        release_status = "FULL_REFRESH_COMPLETED"
+    detail_access_restricted = bool(
+        (v3_result.get("detail_request_stats") or {}).get("access_restricted")
+    )
+    # Collection completion is the release gate.  It requires actual terminal
+    # acquisition, rental and dedicated-reference coverage of the intended
+    # market scope -- never a profitable/ranked project.  Evidence adequacy
+    # and investment attractiveness are independent fields in run_metadata.
+    release_status = collection_release_status(
+        execution_mode=execution_mode,
+        rescore_only=rescore_only,
+        targeted_mode=targeted_mode,
+        access_restricted=access_restricted,
+        detail_access_restricted=detail_access_restricted,
+        collection_completion=v3_result.get("collection_completion"),
+    )
     write_run_metadata(
         config, scored, unscored, shortlist, v3_result,
         state_db=state_db, rent_db=rent_db, history_db=history_db,
         output_path=output("run_metadata.json"), request_budget=budget,
+        phase_requests=request_phases,
         release_status=release_status, portal_access=portal_snapshot,
     )
     print_summary(scored, shortlist, unscored)
@@ -4409,6 +4529,9 @@ def main() -> None:
     parser.add_argument("--targeted-plan-limit", type=int, default=None,
                         help="Execute only the first N ranked rows of the "
                              "targeted plan (used for the initial 5-segment batch)")
+    parser.add_argument("--disable-ai", action="store_true",
+                        help="Explicitly disable all paid AI classification and "
+                             "price-correction calls for this run")
     parser.add_argument("--verbose", "-v", action="store_true",
                         help="Verbose debug logging")
     args = parser.parse_args()
@@ -4492,6 +4615,7 @@ def main() -> None:
             max_rent_projects=args.max_rent_projects,
             execute_targeted_plan=args.execute_targeted_plan,
             targeted_plan_limit=args.targeted_plan_limit,
+            disable_ai=args.disable_ai,
         )
     except KeyboardInterrupt:
         log.info("Interrupted by user")

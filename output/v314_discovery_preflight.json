@@ -1,0 +1,11 @@
+{
+  "attempted_at": "2026-12-17T03:47:32Z",
+  "phase": "district_discovery",
+  "request_budget_max": 20,
+  "requests_attempted": 3,
+  "http_403_responses": 3,
+  "circuit_breaker": "tripped at 3 consecutive 403 responses",
+  "outcome": "ACCESS_RESTRICTED",
+  "districts_discovered": 0,
+  "action": "stopped; no further portal requests; checkpoints preserved"
+}

@@ -1,0 +1,22 @@
+{
+  "recorded_at": "2026-12-17T03:47:53Z",
+  "phase": "district_discovery",
+  "attempt": "v3.1.4 production acquisition batch preflight through discover_all_districts",
+  "requests_attempted": 3,
+  "http_403_responses": 3,
+  "consecutive_403_threshold": 3,
+  "circuit_breaker_tripped": true,
+  "outcome": "ACCESS_RESTRICTED",
+  "action_taken": "Collection stopped immediately. No acquisition, reference, rental or detail requests were made after the 403 responses. No production database was modified by the attempt; checkpoints preserved.",
+  "checkpoint_generation": "20261216T170148Z-acquisition-1774c717",
+  "checkpoint_scope": "max_areas=all",
+  "checkpoint_completed": false,
+  "production_run_status": "FULL_REFRESH_PARTIAL",
+  "raw_requests_recorded": {
+    "district_discovery": 3,
+    "sale_acquisition": 0,
+    "market_reference": 0,
+    "rent_refresh": 0,
+    "detail_verification": 0
+  }
+}

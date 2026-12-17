@@ -19,6 +19,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import yaml
@@ -290,17 +291,39 @@ class PositiveEndToEndTests(unittest.TestCase):
             canonical_project_id=self.valid_project_id, state=STATE,
             config=self.config,
         )
+        # This end-to-end fixture intentionally covers one configured area.
+        # Seed confirmed zero-result rental coverage for its other canonical
+        # projects so the fixture is a complete collection for that patched
+        # scope and can exercise the qualifying-history path.
+        for project in scraper.collect_unique_projects(self.state_db):
+            if project["canonical_project_id"] == self.valid_project_id:
+                continue
+            rp.replace_project_rents(
+                self.rent_db, project["project_name"], [],
+                searched_at=NOW_ISO,
+                meta={
+                    "page_count": 1, "result_count": 0, "matched_count": 0,
+                    "status": "ok", "message": "", "expected_pages": 1,
+                    "coverage_status": "COMPLETE",
+                },
+                canonical_project_id=project["canonical_project_id"],
+                state=project.get("state"), config=self.config,
+            )
         scored, unscored = scraper.calculate_all_metrics(
             self.state_db, self.config, rent_db=self.rent_db,
         )
-        result = v3_pipeline.process_v3(
-            scored, unscored, self.config, state_db=self.state_db,
-            rent_db=self.rent_db, history_db=self.history_db, scraper=fake,
-            verify_shortlist=False, rescore_only=False, run_id=run_id,
-            snapshot_date="2026-12-16", started_at=NOW_ISO,
-            mode="FULL_REFRESH", collection_generation=generation,
-            collection_scope="e2e",
-        )
+        with mock.patch.object(
+            v3_pipeline, "configured_area_pairs",
+            return_value={(STATE, AREA)},
+        ):
+            result = v3_pipeline.process_v3(
+                scored, unscored, self.config, state_db=self.state_db,
+                rent_db=self.rent_db, history_db=self.history_db, scraper=fake,
+                verify_shortlist=False, rescore_only=False, run_id=run_id,
+                snapshot_date="2026-12-16", started_at=NOW_ISO,
+                mode="FULL_REFRESH", collection_generation=generation,
+                collection_scope="e2e",
+            )
         return result, fake
 
     def test_positive_path_qualifies_and_contamination_stays_out(self):
@@ -410,14 +433,19 @@ class PositiveEndToEndTests(unittest.TestCase):
         scored_again, unscored_again = scraper.calculate_all_metrics(
             self.state_db, self.config, rent_db=self.rent_db,
         )
-        second = v3_pipeline.process_v3(
-            scored_again, unscored_again, self.config, state_db=self.state_db,
-            rent_db=self.rent_db, history_db=self.history_db, scraper=fake,
-            verify_shortlist=False, rescore_only=False, run_id="e2e-2",
-            snapshot_date="2026-12-16", started_at=NOW_ISO,
-            mode="FULL_REFRESH", collection_generation="e2e-2",
-            collection_scope="e2e",
-        )
+        with mock.patch.object(
+            v3_pipeline, "configured_area_pairs",
+            return_value={(STATE, AREA)},
+        ):
+            second = v3_pipeline.process_v3(
+                scored_again, unscored_again, self.config,
+                state_db=self.state_db, rent_db=self.rent_db,
+                history_db=self.history_db, scraper=fake,
+                verify_shortlist=False, rescore_only=False, run_id="e2e-2",
+                snapshot_date="2026-12-16", started_at=NOW_ISO,
+                mode="FULL_REFRESH", collection_generation="e2e-2",
+                collection_scope="e2e",
+            )
         self.assertFalse(second["qualifying_history_observation"])
         self.assertEqual(len(history.latest_completed_runs_by_month(
             self.history_db, qualifying_only=True,

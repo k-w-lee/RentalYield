@@ -21,6 +21,7 @@ import loan as loan_mod
 import portal_access
 import project_ranking
 import ranking_v3
+import rent_proxy as rp
 import research_queue
 import verification
 
@@ -624,13 +625,22 @@ def observation_identity(rows: list[dict[str, Any]]) -> dict[str, str]:
 
 def _configured_area_count() -> int:
     """Return the number of state-qualified configured areas (cities.json)."""
+    return len(configured_area_pairs())
+
+
+def configured_area_pairs() -> set[tuple[str, str]]:
+    """The intended full KL/Selangor market scope from cities.json."""
     try:
         cities = json.loads(Path(__file__).with_name("cities.json").read_text(
             encoding="utf-8",
         ))
-        return sum(len(areas) for areas in cities.values())
+        return {
+            (str(state), str(area))
+            for state, areas in cities.items()
+            for area in areas
+        }
     except Exception:
-        return 0
+        return set()
 
 
 def collection_completeness_detail(state_db: str) -> dict[str, Any]:
@@ -727,6 +737,216 @@ def collection_completeness(state_db: str) -> str:
     if complete == configured and configured:
         return "COMPLETE:" + ",".join(parts)
     return "PARTIAL:" + ",".join(parts)
+
+
+def _latest_generation(state_db: str, purpose: str) -> dict[str, Any] | None:
+    """Latest registered generation for one collection purpose."""
+    try:
+        conn = sqlite3.connect(state_db)
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute(
+                "SELECT generation_id, started_at, scope, completed, outcome "
+                "FROM collection_generations WHERE purpose = ? "
+                "ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                (purpose,),
+            ).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    return dict(row) if row else None
+
+
+def _area_phase_coverage(
+    state_db: str, purpose: str, listing_type: str,
+    expected_pairs: set[tuple[str, str]],
+) -> dict[str, Any]:
+    """Actual terminal coverage of one area-based collection phase.
+
+    Coverage is scoped to the latest generation for *that purpose* so rows
+    left by an older acquisition/reference generation cannot manufacture
+    completion.  A confirmed zero-result search is a successful terminal
+    outcome; CAPPED, FAILED, IN_PROGRESS and missing rows are not.
+    """
+    generation = _latest_generation(state_db, purpose)
+    success = {"COMPLETE", "CONFIRMED_ZERO_RESULT"}
+    detail: dict[str, Any] = {
+        "complete": False,
+        "expected_areas": len(expected_pairs),
+        "observed_areas": 0,
+        "complete_areas": 0,
+        "capped_areas": 0,
+        "failed_areas": 0,
+        "in_progress_areas": 0,
+        "blank_areas": 0,
+        "missing_areas": len(expected_pairs),
+        "missing_examples": [],
+        "generation_id": (generation or {}).get("generation_id") or "",
+        "generation_scope": (generation or {}).get("scope") or "",
+        "generation_outcome": (generation or {}).get("outcome") or "",
+        "generation_completed": bool((generation or {}).get("completed") or 0),
+        "status_counts": {},
+    }
+    if not generation or not expected_pairs:
+        return detail
+    try:
+        conn = sqlite3.connect(state_db)
+        try:
+            rows = conn.execute(
+                "SELECT state, area_name, coverage_status FROM scrape_state "
+                "WHERE listing_type = ? AND collection_generation = ?",
+                (listing_type, generation["generation_id"]),
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return detail
+    by_target = {
+        (str(state or "").strip(), str(area or "").strip()): str(status or "").upper()
+        for state, area, status in rows
+    }
+    counts: dict[str, int] = {}
+    for status in by_target.values():
+        counts[status or "BLANK"] = counts.get(status or "BLANK", 0) + 1
+    observed = set(by_target) & expected_pairs
+    missing = sorted(expected_pairs - set(by_target))
+    complete = sum(1 for key in observed if by_target[key] in success)
+    capped = sum(1 for key in observed if by_target[key] == "CAPPED")
+    failed = sum(1 for key in observed if by_target[key] == "FAILED")
+    in_progress = sum(
+        1 for key in observed
+        if by_target[key] in {"", "IN_PROGRESS", "PARTIAL"}
+    )
+    blank = len(observed) - complete - capped - failed - in_progress
+    detail.update({
+        "observed_areas": len(observed),
+        "complete_areas": complete,
+        "capped_areas": capped,
+        "failed_areas": failed,
+        "in_progress_areas": in_progress,
+        "blank_areas": blank,
+        "missing_areas": len(missing),
+        "missing_examples": [f"{state}::{area}" for state, area in missing[:10]],
+        "status_counts": dict(sorted(counts.items())),
+        "complete": bool(expected_pairs and not missing and complete == len(expected_pairs)),
+    })
+    return detail
+
+
+def _rental_coverage_detail(
+    state_db: str, rent_db: str, config: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Fresh supported rent coverage for every intended sale project.
+
+    The intended rental target set is the same identity-reconciled canonical
+    project set used by the rent refresh (``collect_unique_projects``), so a
+    stored search or observation for a renamed/duplicate legacy project ID
+    cannot mask a missing project.  Reusing fresh supported evidence is valid
+    coverage; a legacy-unverified, stale or insufficient cache is not.
+    """
+    detail: dict[str, Any] = {
+        "complete": False,
+        "intended_projects": 0,
+        "covered_projects": 0,
+        "uncovered_projects": 0,
+        "uncovered_examples": [],
+    }
+    try:
+        import scraper as scraper_mod
+        projects = scraper_mod.collect_unique_projects(state_db)
+    except Exception:
+        projects = []
+    if not projects:
+        return detail
+    ttl = int(config.get("scraper", {}).get("rent_cache_ttl_days", 31))
+    covered = 0
+    uncovered: list[str] = []
+    for project in projects:
+        canonical = str(project.get("canonical_project_id") or "")
+        name = str(project.get("project_name") or "")
+        try:
+            fresh = rp.is_project_rent_fresh(
+                rent_db, name, ttl, canonical_project_id=canonical,
+                config=config,
+            )
+        except Exception:
+            fresh = False
+        if fresh:
+            covered += 1
+        elif len(uncovered) < 20:
+            uncovered.append(canonical or name)
+    detail.update({
+        "intended_projects": len(projects),
+        "covered_projects": covered,
+        "uncovered_projects": len(projects) - covered,
+        "uncovered_examples": uncovered,
+        "complete": bool(projects and covered == len(projects)),
+    })
+    return detail
+
+
+def collection_completion_detail(
+    state_db: str, rent_db: str, config: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Explicit acquisition + rental + reference collection completion.
+
+    This is deliberately independent from evidence adequacy (are the
+    observations good enough to qualify) and investment attractiveness (is
+    any project profitable after the existing gates).  Completion means the
+    intended full configured area scope had terminal successful acquisition
+    and dedicated-reference collection, and every intended canonical sale
+    project had a fresh supported rental search in the same coverage
+    snapshot.  It is never established by completing only previously started
+    areas.
+    """
+    configured = configured_area_pairs()
+    acquisition = _area_phase_coverage(
+        state_db, "acquisition", "sale", configured,
+    )
+    reference = _area_phase_coverage(
+        state_db, "market_reference", "sale_reference", configured,
+    )
+    rental = _rental_coverage_detail(state_db, rent_db, config)
+    blocking: list[str] = []
+    if not acquisition["complete"]:
+        blocking.append(
+            "acquisition coverage {}/{} areas complete (capped={}, failed={}, "
+            "in_progress={}, blank={}, not_started={})".format(
+                acquisition["complete_areas"], acquisition["expected_areas"],
+                acquisition["capped_areas"], acquisition["failed_areas"],
+                acquisition["in_progress_areas"], acquisition["blank_areas"],
+                acquisition["missing_areas"],
+            )
+        )
+    if not rental["complete"]:
+        blocking.append(
+            "rental coverage {}/{} projects have fresh supported evidence".format(
+                rental["covered_projects"], rental["intended_projects"],
+            )
+        )
+    if not reference["complete"]:
+        blocking.append(
+            "dedicated reference coverage {}/{} areas complete (capped={}, "
+            "failed={}, in_progress={}, blank={}, not_started={})".format(
+                reference["complete_areas"], reference["expected_areas"],
+                reference["capped_areas"], reference["failed_areas"],
+                reference["in_progress_areas"], reference["blank_areas"],
+                reference["missing_areas"],
+            )
+        )
+    return {
+        "complete": bool(
+            acquisition["complete"] and rental["complete"]
+            and reference["complete"]
+        ),
+        "scope": "FULL_CONFIGURED_KL_SELANGOR_MARKET",
+        "configured_areas": len(configured),
+        "acquisition": acquisition,
+        "rental": rental,
+        "reference": reference,
+        "blocking_reasons": blocking,
+    }
 
 
 REFERENCE_AUDIT_FIELDS = [
@@ -1241,18 +1461,44 @@ def process_v3(
         all_rows, "rent_observed_at", "rent_data_as_of", "rent_scraped_at"
     )
     mode_upper = str(mode).upper()
+    collection_completion = collection_completion_detail(
+        state_db, rent_db, config,
+    )
+    dq = config.get("data_quality", {})
+    sale_age_days = evidence_mod.age_days(sale_watermark) if sale_watermark else None
+    rent_age_days = evidence_mod.age_days(rent_watermark) if rent_watermark else None
+    sale_fresh = bool(
+        sale_age_days is not None
+        and sale_age_days <= float(dq.get("max_sale_age_days", 30))
+    )
+    rent_fresh = bool(
+        rent_age_days is not None
+        and rent_age_days <= float(dq.get("max_rent_age_days", 30))
+    )
+    # Evidence adequacy (fresh sale/rent evidence) and investment
+    # attractiveness (qualified shortlist/project counts) are reported
+    # separately from collection completion above.  In particular, a
+    # complete collection is allowed to contain zero profitable projects.
+    evidence_adequacy = {
+        "status": evidence_coverage,
+        "sale_fresh": sale_fresh,
+        "rent_fresh": rent_fresh,
+        "sale_watermark": sale_watermark,
+        "rent_watermark": rent_watermark,
+        "sale_age_days": sale_age_days,
+        "rent_age_days": rent_age_days,
+        "sale_freshness_limit_days": float(dq.get("max_sale_age_days", 30)),
+        "rent_freshness_limit_days": float(dq.get("max_rent_age_days", 30)),
+        "investment_data_eligible_rows": sum(
+            1 for row in all_rows if row.get("investment_data_eligible")
+        ),
+        "project_rank_eligible_rows": sum(
+            1 for row in all_rows if row.get("project_rank_eligible")
+        ),
+    }
     identity_hashes = observation_identity(all_rows)
     completeness = collection_completeness(state_db)
     completeness_detail = collection_completeness_detail(state_db)
-    started_areas = int(
-        completeness_detail.get("state_qualified_scrape_state_rows") or 0
-    )
-    completed_started_areas = int(
-        completeness_detail.get("completed_state_qualified_areas") or 0
-    )
-    all_started_areas_complete = (
-        started_areas > 0 and completed_started_areas == started_areas
-    )
     latest_observation = history_mod.latest_observation_run(
         history_db, qualifying_only=True,
     )
@@ -1267,15 +1513,14 @@ def process_v3(
     rent_evidence_present = bool(identity_hashes.get("rent_observation_ids_hash"))
     qualifying_history_observation = bool(
         mode_upper in {"FULL_REFRESH", "FULL"}
-        and evidence_coverage not in {
-            "STALE_SALE_SNAPSHOT", "STALE_RENT_SNAPSHOT",
-            "INSUFFICIENT_QUALIFIED_EVIDENCE", "CALCULATION_ONLY", "PILOT_ONLY",
-            "TARGETED_SEGMENT_ONLY",
-        }
-        and (completeness.startswith("COMPLETE") or all_started_areas_complete)
+        # Full-market means the actual intended acquisition, rental and
+        # reference collection scope completed.  Completing only the areas
+        # that happened to be started is not full-market coverage.
+        and collection_completion["complete"]
+        and sale_fresh and rent_fresh
+        and not detail_request_stats.get("access_restricted")
         and sale_evidence_changed
         and rent_evidence_present
-        and any(row.get("project_rank_eligible") for row in all_rows)
     )
     # A repeated full refresh that reuses the same collected sale evidence
     # must not manufacture a new historical observation.
@@ -1396,6 +1641,8 @@ def process_v3(
         "run_id": run_id,
         "snapshot_date": snapshot_date,
         "evidence_coverage": evidence_coverage,
+        "collection_completion": collection_completion,
+        "evidence_adequacy": evidence_adequacy,
         "qualifying_history_observation": qualifying_history_observation,
         "evidence_completeness": completeness,
         "coverage_scope": completeness_detail,
