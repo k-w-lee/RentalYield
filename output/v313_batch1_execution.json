@@ -1,0 +1,423 @@
+{
+  "generated_at": "2026-12-17T02:54:36Z",
+  "plan_path": "output/targeted_collection_plan.csv",
+  "plan_rows": 5,
+  "outcome": "PARTIAL",
+  "access_restricted": false,
+  "budget_exhausted": false,
+  "request_budget": {
+    "max_requests": 45,
+    "requests_before": 0,
+    "requests_after": 42,
+    "responses_after": 42,
+    "requests_used": 42
+  },
+  "phase_totals": {
+    "rental": {
+      "requests": 7,
+      "responses": 7,
+      "successful_responses": 7,
+      "stored_observations": 130,
+      "usable_observations": 102,
+      "status": "NOT_ATTEMPTED",
+      "note": ""
+    },
+    "reference": {
+      "requests": 10,
+      "responses": 10,
+      "successful_responses": 10,
+      "stored_observations": 198,
+      "usable_observations": 198,
+      "status": "NOT_ATTEMPTED",
+      "note": ""
+    },
+    "detail": {
+      "requests": 25,
+      "responses": 25,
+      "successful_responses": 25,
+      "stored_observations": 25,
+      "usable_observations": 20,
+      "status": "NOT_ATTEMPTED",
+      "note": ""
+    }
+  },
+  "targets": [
+    {
+      "plan_rank": 1,
+      "canonical_project_id": "kuala-lumpur::bangsar-hill-park",
+      "segment_key": "kuala-lumpur::bangsar-hill-park|br-2|layout-standard|type-condo|size-750-1000",
+      "project_name": "Bangsar Hill Park",
+      "location": "Bangsar, Kuala Lumpur",
+      "status": "CAPPED",
+      "status_reason": "collection depth cap reached",
+      "phases": {
+        "rental": {
+          "requests": 0,
+          "responses": 0,
+          "successful_responses": 0,
+          "stored_observations": 0,
+          "usable_observations": 0,
+          "status": "NOT_NEEDED",
+          "note": "compatible rental evidence already sufficient"
+        },
+        "reference": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 38,
+          "usable_observations": 38,
+          "status": "CAPPED",
+          "note": "",
+          "page_capped": true
+        },
+        "detail": {
+          "requests": 5,
+          "responses": 5,
+          "successful_responses": 5,
+          "stored_observations": 5,
+          "usable_observations": 5,
+          "status": "COLLECTED",
+          "note": "",
+          "selected_ids": 5
+        }
+      },
+      "notes": [],
+      "requests_total": 7,
+      "responses_total": 7,
+      "remaining_gaps": {
+        "rental": 0,
+        "reference": 5,
+        "detail": 5
+      },
+      "detail_matched_units_before": 0,
+      "detail_matched_units_after": 5,
+      "rental_evidence_before": {
+        "shortage": false,
+        "independent_rent_count": 19,
+        "compatible_rent_count": 19,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "high"
+      },
+      "rental_evidence_after_collection": {
+        "shortage": false,
+        "independent_rent_count": 19,
+        "compatible_rent_count": 19,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "high"
+      },
+      "in_research_queue": true,
+      "queue_evidence": {
+        "supported_reference_count": 58,
+        "unrestricted_reference_count": 0,
+        "compatible_rental_count": 19,
+        "matched_detail_count": 0
+      }
+    },
+    {
+      "plan_rank": 2,
+      "canonical_project_id": "kuala-lumpur::casa-green-bukit-jalil",
+      "segment_key": "kuala-lumpur::casa-green-bukit-jalil|br-3|layout-standard|type-condo|size-1000-1300",
+      "project_name": "Casa Green @ Bukit Jalil",
+      "location": "Bukit Jalil, Kuala Lumpur",
+      "status": "CAPPED",
+      "status_reason": "collection depth cap reached",
+      "phases": {
+        "rental": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 40,
+          "usable_observations": 30,
+          "status": "COLLECTED",
+          "note": "",
+          "page_capped": true
+        },
+        "reference": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 40,
+          "usable_observations": 40,
+          "status": "CAPPED",
+          "note": "",
+          "page_capped": true
+        },
+        "detail": {
+          "requests": 5,
+          "responses": 5,
+          "successful_responses": 5,
+          "stored_observations": 5,
+          "usable_observations": 5,
+          "status": "COLLECTED",
+          "note": "",
+          "selected_ids": 5
+        }
+      },
+      "notes": [],
+      "requests_total": 9,
+      "responses_total": 9,
+      "remaining_gaps": {
+        "rental": 0,
+        "reference": 5,
+        "detail": 5
+      },
+      "detail_matched_units_before": 0,
+      "detail_matched_units_after": 5,
+      "rental_evidence_before": {
+        "shortage": true,
+        "independent_rent_count": 0,
+        "compatible_rent_count": 0,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "none"
+      },
+      "rental_evidence_after_collection": {
+        "shortage": false,
+        "independent_rent_count": 19,
+        "compatible_rent_count": 19,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "high"
+      },
+      "in_research_queue": true,
+      "queue_evidence": {
+        "supported_reference_count": 32,
+        "unrestricted_reference_count": 0,
+        "compatible_rental_count": 19,
+        "matched_detail_count": 0
+      }
+    },
+    {
+      "plan_rank": 3,
+      "canonical_project_id": "kuala-lumpur::noora",
+      "segment_key": "kuala-lumpur::noora|br-1|layout-standard|type-serviced|size-500-750",
+      "project_name": "Noora",
+      "location": "Desa Parkcity, Kuala Lumpur",
+      "status": "CAPPED",
+      "status_reason": "collection depth cap reached",
+      "phases": {
+        "rental": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 40,
+          "usable_observations": 40,
+          "status": "COLLECTED",
+          "note": ""
+        },
+        "reference": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 40,
+          "usable_observations": 40,
+          "status": "CAPPED",
+          "note": "",
+          "page_capped": true
+        },
+        "detail": {
+          "requests": 5,
+          "responses": 5,
+          "successful_responses": 5,
+          "stored_observations": 5,
+          "usable_observations": 5,
+          "status": "COLLECTED",
+          "note": "",
+          "selected_ids": 5
+        }
+      },
+      "notes": [],
+      "requests_total": 9,
+      "responses_total": 9,
+      "remaining_gaps": {
+        "rental": 0,
+        "reference": 5,
+        "detail": 5
+      },
+      "detail_matched_units_before": 0,
+      "detail_matched_units_after": 5,
+      "rental_evidence_before": {
+        "shortage": true,
+        "independent_rent_count": 0,
+        "compatible_rent_count": 0,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "none"
+      },
+      "rental_evidence_after_collection": {
+        "shortage": false,
+        "independent_rent_count": 10,
+        "compatible_rent_count": 10,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "high"
+      },
+      "in_research_queue": true,
+      "queue_evidence": {
+        "supported_reference_count": 34,
+        "unrestricted_reference_count": 0,
+        "compatible_rental_count": 10,
+        "matched_detail_count": 0
+      }
+    },
+    {
+      "plan_rank": 4,
+      "canonical_project_id": "kuala-lumpur::neu-suites",
+      "segment_key": "kuala-lumpur::neu-suites|br-2|layout-standard|type-serviced|size-0-500",
+      "project_name": "Neu Suites",
+      "location": "Ampang, Kuala Lumpur",
+      "status": "CAPPED",
+      "status_reason": "collection depth cap reached",
+      "phases": {
+        "rental": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 40,
+          "usable_observations": 22,
+          "status": "COLLECTED",
+          "note": "",
+          "page_capped": true
+        },
+        "reference": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 40,
+          "usable_observations": 40,
+          "status": "CAPPED",
+          "note": "",
+          "page_capped": true
+        },
+        "detail": {
+          "requests": 5,
+          "responses": 5,
+          "successful_responses": 5,
+          "stored_observations": 5,
+          "usable_observations": 5,
+          "status": "COLLECTED",
+          "note": "",
+          "selected_ids": 5
+        }
+      },
+      "notes": [],
+      "requests_total": 9,
+      "responses_total": 9,
+      "remaining_gaps": {
+        "rental": 0,
+        "reference": 5,
+        "detail": 3
+      },
+      "detail_matched_units_before": 0,
+      "detail_matched_units_after": 5,
+      "rental_evidence_before": {
+        "shortage": true,
+        "independent_rent_count": 0,
+        "compatible_rent_count": 0,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "none"
+      },
+      "rental_evidence_after_collection": {
+        "shortage": false,
+        "independent_rent_count": 19,
+        "compatible_rent_count": 19,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "high"
+      },
+      "in_research_queue": true,
+      "queue_evidence": {
+        "supported_reference_count": 19,
+        "unrestricted_reference_count": 0,
+        "compatible_rental_count": 19,
+        "matched_detail_count": 2
+      }
+    },
+    {
+      "plan_rank": 5,
+      "canonical_project_id": "selangor::symphony-heights-simfoni-heights",
+      "segment_key": "selangor::symphony-heights-simfoni-heights|br-3|layout-standard|type-condo|size-1000-1300",
+      "project_name": "Symphony Heights (Simfoni Heights)",
+      "location": "Batu Caves, Selangor",
+      "status": "CAPPED",
+      "status_reason": "collection depth cap reached",
+      "phases": {
+        "rental": {
+          "requests": 1,
+          "responses": 1,
+          "successful_responses": 1,
+          "stored_observations": 10,
+          "usable_observations": 10,
+          "status": "COLLECTED",
+          "note": ""
+        },
+        "reference": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 40,
+          "usable_observations": 40,
+          "status": "CAPPED",
+          "note": "",
+          "page_capped": true
+        },
+        "detail": {
+          "requests": 5,
+          "responses": 5,
+          "successful_responses": 5,
+          "stored_observations": 5,
+          "usable_observations": 0,
+          "status": "COLLECTED",
+          "note": "",
+          "selected_ids": 5
+        }
+      },
+      "notes": [],
+      "requests_total": 8,
+      "responses_total": 8,
+      "remaining_gaps": {
+        "rental": 0,
+        "reference": 5,
+        "detail": 5
+      },
+      "detail_matched_units_before": 0,
+      "detail_matched_units_after": 0,
+      "rental_evidence_before": {
+        "shortage": true,
+        "independent_rent_count": 0,
+        "compatible_rent_count": 0,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "none"
+      },
+      "rental_evidence_after_collection": {
+        "shortage": false,
+        "independent_rent_count": 5,
+        "compatible_rent_count": 5,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "high"
+      },
+      "in_research_queue": true,
+      "queue_evidence": {
+        "supported_reference_count": 31,
+        "unrestricted_reference_count": 0,
+        "compatible_rental_count": 7,
+        "matched_detail_count": 0
+      }
+    }
+  ],
+  "portal_breaker": {
+    "status": "OK",
+    "tripped": false,
+    "tripped_at": "",
+    "trip_reason": "",
+    "consecutive_blocked_responses": 0,
+    "total_blocked_responses": 0,
+    "total_responses": 42,
+    "threshold_consecutive": 3,
+    "blocking_status_codes": [
+      403
+    ],
+    "last_status": 200,
+    "last_url": "https://www.propertyguru.com.my/property-listing/symphony-heights-simfoni-heights-for-sale-by-wl-wan-501451808"
+  },
+  "remaining_gap_totals": {
+    "rental": 0,
+    "reference": 25,
+    "detail": 23
+  }
+}

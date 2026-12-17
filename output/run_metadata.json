@@ -1,58 +1,60 @@
 {
-  "generated_at": "2026-12-17T02:15:47Z",
-  "scored_listings": 0,
-  "unscored_listings": 30029,
-  "shortlist_eligible": 0,
+  "generated_at": "2026-12-17T04:01:11Z",
+  "scored_listings": 752,
+  "unscored_listings": 29277,
+  "shortlist_eligible": 752,
   "default_shortlist_eligible": 0,
   "sale_scraped_at": {
     "min": "2026-05-18 16:16:29",
     "max": "2026-12-16T17:16:48Z"
   },
   "rent_scraped_at": {
-    "min": "2026-12-16T10:42:52Z",
-    "max": "2026-12-16T10:42:52Z"
+    "min": "2026-12-17T02:54:04Z",
+    "max": "2026-12-17T03:13:37Z"
   },
   "sale_listings_in_db": 30029,
   "areas_defined": 154,
   "areas_with_sale_data": 65,
-  "rent_listings_in_cache": 12944,
-  "rent_projects_with_data": 958,
-  "live_verification": {},
+  "rent_listings_in_cache": 13423,
+  "rent_projects_with_data": 970,
+  "live_verification": {
+    "active": 90
+  },
   "v3": {
-    "run_id": "20261217T020037Z-7483a46a",
+    "run_id": "20261217T034819Z-b5f21dce",
     "snapshot_date": "2026-12-17",
-    "credibility_eligible": 29588,
+    "credibility_eligible": 29576,
     "risk_levels": {
-      "LOW": 28005,
-      "MEDIUM": 853,
-      "HIGH": 423,
-      "CRITICAL": 748
+      "LOW": 27993,
+      "MEDIUM": 849,
+      "HIGH": 410,
+      "CRITICAL": 777
     },
     "detail_counts": {
-      "checked": 351,
-      "active": 44,
+      "checked": 441,
+      "active": 134,
       "inactive": 307,
       "fetch_failed": 0
     },
-    "suspicious_rows": 5796,
+    "suspicious_rows": 5894,
     "project_rows": 1434,
     "project_ranked": 0,
     "project_provisional": 0,
     "segment_ranked": 0,
     "evidence_coverage": "CALCULATION_ONLY",
     "qualifying_history_observation": false,
-    "configuration_hash": "8490d5ea219b6455",
+    "configuration_hash": "9ba7d9106f6a5288",
     "accepted_price_corrections": 0,
     "evidence_states": {
-      "data_integrity_valid": 4317,
-      "opportunity_eligible": 29588,
-      "price_reference_eligible": 4267,
-      "rent_estimate_eligible": 0,
-      "investment_data_eligible": 0,
-      "project_rank_eligible": 0,
-      "material_review_required": 1433
+      "data_integrity_valid": 4305,
+      "opportunity_eligible": 29576,
+      "price_reference_eligible": 4254,
+      "rent_estimate_eligible": 752,
+      "investment_data_eligible": 64,
+      "project_rank_eligible": 64,
+      "material_review_required": 1455
     },
-    "history_database": "/tmp/ryv312_final/market_history.db"
+    "history_database": "/Users/morrislee/Projects/RentalYield/market_history.db"
   },
   "analysis_columns": {
     "prompt": "ChatGPT Verification Prompt",
@@ -68,7 +70,6 @@
   },
   "warnings": [
     "25438/30029 raw sale observations are older than 30 days (or have an unknown timestamp); the distribution is in freshness.sale.",
-    "12944/12944 rent observations are legacy-unverified and zero are fresh supported evidence; a refresh is required.",
     "Only 65/154 state-qualified areas have sale data; run a full scrape to fill the gaps.",
     "No live-active, credible, positive-net-worth default shortlist candidates were found. Review suspicious/audit outputs and consider deeper verification.",
     "No project met the v3.1 evidence-qualified segment thresholds. This can be the correct result for a stale or incomplete snapshot; do not relax data-quality gates merely to populate a ranking."
@@ -478,7 +479,7 @@
         "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
       },
       "ai": {
-        "enabled": true,
+        "enabled": false,
         "provider": "deepseek",
         "api_key_env": "DEEPSEEK_API_KEY",
         "base_url": "https://api.deepseek.com",
@@ -487,8 +488,8 @@
         "ca_bundle": "",
         "timeout_seconds": 60,
         "max_retries": 2,
-        "max_calls_per_run": 20,
-        "max_candidates_per_run": 20,
+        "max_calls_per_run": 0,
+        "max_candidates_per_run": 0,
         "max_tokens": 1000,
         "temperature": 0,
         "min_revised_score": 55,
@@ -551,56 +552,58 @@
   },
   "request_budget": null,
   "freshness": {
-    "as_of": "2026-12-17T02:15:47Z",
+    "as_of": "2026-12-17T04:01:11Z",
     "sale": {
       "raw_observation_age_days_distribution": {
         "0-7d": 4591,
         "181-365d": 25438
       },
       "raw_observation_count": 30029,
-      "fresh_data_integrity_valid_sale_observations": 4317,
-      "fresh_data_integrity_valid_sale_units": 4267,
+      "fresh_data_integrity_valid_sale_observations": 4305,
+      "fresh_data_integrity_valid_sale_units": 4255,
       "freshness_limit_days": 30.0
     },
     "rent": {
       "raw_observation_age_days_distribution": {
-        "0-7d": 12944
+        "0-7d": 13398
       },
-      "raw_observation_count": 12944,
-      "fresh_supported_rental_observations": 0,
-      "legacy_unverified_rental_observations": 12944,
+      "raw_observation_count": 13398,
+      "fresh_supported_rental_observations": 401,
+      "legacy_unverified_rental_observations": 12831,
       "freshness_limit_days": 30.0
     },
     "detail": {
-      "fully_matched_fresh_detail_evidence_observations": 18,
-      "fully_matched_fresh_detail_evidence_units": 18
+      "fully_matched_fresh_detail_evidence_observations": 97,
+      "fully_matched_fresh_detail_evidence_units": 97
     },
-    "qualified_financial_rows": 0,
-    "rows_with_gross_yield_financials": 0,
+    "qualified_financial_rows": 64,
+    "rows_with_gross_yield_financials": 752,
     "reference_coverage_by_source_population": {
       "rows": 30029,
       "verdicts": {
-        "CONTRADICTORY": 444,
-        "INDICATIVE": 327,
-        "INSUFFICIENT": 14475,
-        "SUPPORTED": 14783
+        "CONTRADICTORY": 445,
+        "INDICATIVE": 325,
+        "INSUFFICIENT": 14535,
+        "SUPPORTED": 14724
       },
       "subject_source_population": {
-        "ACQUISITION_BUDGET_FILTERED_ONLY": 18450,
-        "NONE": 11579
+        "ACQUISITION_BUDGET_FILTERED_ONLY": 10429,
+        "MIXED_DEDICATED_AND_ACQUISITION": 8036,
+        "NONE": 11564
       },
-      "supported_rows": 14783,
+      "supported_rows": 14724,
       "supported_by_source_population": {
-        "ACQUISITION_BUDGET_FILTERED_ONLY": 14783
+        "ACQUISITION_BUDGET_FILTERED_ONLY": 8493,
+        "MIXED_DEDICATED_AND_ACQUISITION": 6231
       },
-      "supported_distinct_comparable_ids": 4354,
-      "supported_with_unrestricted_reference_coverage": 0,
-      "dedicated_unrestricted_reference_observations_in_rows": 0,
+      "supported_distinct_comparable_ids": 4438,
+      "supported_with_unrestricted_reference_coverage": 6231,
+      "dedicated_unrestricted_reference_observations_in_rows": 39921,
       "transaction_reference_observations_in_rows": 0,
-      "acquisition_reference_observations_in_rows": 3638569,
+      "acquisition_reference_observations_in_rows": 3627683,
       "historical_reference_observations_in_rows": 0,
-      "supported_with_acquisition_budget_filtered_only": 14783,
-      "supported_with_material_low_anomaly_flag": 1
+      "supported_with_acquisition_budget_filtered_only": 8493,
+      "supported_with_material_low_anomaly_flag": 9
     }
   },
   "coverage_scope": {
@@ -616,19 +619,128 @@
     "status_blank": 17
   },
   "evidence_completeness": "PARTIAL:configured=154,completed=10/154,state_qualified_rows=73,not_started=81,capped=34,failed=12,status_blank=17,legacy_unqualified_rows_excluded=100",
+  "collection_completion": {
+    "complete": false,
+    "scope": "FULL_CONFIGURED_KL_SELANGOR_MARKET",
+    "configured_areas": 154,
+    "acquisition": {
+      "complete": false,
+      "expected_areas": 154,
+      "observed_areas": 56,
+      "complete_areas": 10,
+      "capped_areas": 34,
+      "failed_areas": 12,
+      "in_progress_areas": 0,
+      "blank_areas": 0,
+      "missing_areas": 98,
+      "missing_examples": [
+        "Selangor::Bandar Sungai Long",
+        "Selangor::Bandar Utama",
+        "Selangor::Bangi",
+        "Selangor::Banting",
+        "Selangor::Baru Hicom",
+        "Selangor::Batang Berjuntai",
+        "Selangor::Batang Kali",
+        "Selangor::Batu Arang",
+        "Selangor::Batu Caves",
+        "Selangor::Beranang"
+      ],
+      "generation_id": "20261216T170148Z-acquisition-1774c717",
+      "generation_scope": "max_areas=all",
+      "generation_outcome": "",
+      "generation_completed": false,
+      "status_counts": {
+        "CAPPED": 34,
+        "COMPLETE": 9,
+        "CONFIRMED_ZERO_RESULT": 1,
+        "FAILED": 12
+      }
+    },
+    "rental": {
+      "complete": false,
+      "intended_projects": 1248,
+      "covered_projects": 17,
+      "uncovered_projects": 1231,
+      "uncovered_examples": [
+        "kuala-lumpur::the-park-sky-residence",
+        "kuala-lumpur::solaris-dutamas",
+        "kuala-lumpur::the-havre-bukit-jalil",
+        "kuala-lumpur::the-tropika",
+        "kuala-lumpur::the-z-residence",
+        "kuala-lumpur::arte-mont-kiara",
+        "kuala-lumpur::skyluxe-on-the-park-bukit-jalil",
+        "kuala-lumpur::oug-parklane",
+        "kuala-lumpur::twin-arkz",
+        "kuala-lumpur::united-point-residensi-berpadu",
+        "selangor::metropolitan-square",
+        "kuala-lumpur::residensi-bintang",
+        "kuala-lumpur::kiara-residence-2-residensi-kiara-jalil-2",
+        "kuala-lumpur::ayanna-resort-residences",
+        "kuala-lumpur::platinum-lake-pv-21",
+        "kuala-lumpur::kl-traders-square",
+        "kuala-lumpur::lavile-kuala-lumpur",
+        "kuala-lumpur::the-park-2",
+        "kuala-lumpur::the-era-duta-north",
+        "selangor::h2o-residences"
+      ]
+    },
+    "reference": {
+      "complete": false,
+      "expected_areas": 154,
+      "observed_areas": 0,
+      "complete_areas": 0,
+      "capped_areas": 0,
+      "failed_areas": 0,
+      "in_progress_areas": 0,
+      "blank_areas": 0,
+      "missing_areas": 154,
+      "missing_examples": [],
+      "generation_id": "",
+      "generation_scope": "",
+      "generation_outcome": "",
+      "generation_completed": false,
+      "status_counts": {}
+    },
+    "blocking_reasons": [
+      "acquisition coverage 10/154 areas complete (capped=34, failed=12, in_progress=0, blank=0, not_started=98)",
+      "rental coverage 17/1248 projects have fresh supported evidence",
+      "dedicated reference coverage 0/154 areas complete (capped=0, failed=0, in_progress=0, blank=0, not_started=154)"
+    ]
+  },
+  "evidence_adequacy": {
+    "status": "CALCULATION_ONLY",
+    "sale_fresh": true,
+    "rent_fresh": true,
+    "sale_watermark": "2026-12-16T17:16:48Z",
+    "rent_watermark": "2026-12-17T03:13:37Z",
+    "sale_age_days": 0.44636533252314814,
+    "rent_age_days": 0.03190931403935185,
+    "sale_freshness_limit_days": 30.0,
+    "rent_freshness_limit_days": 30.0,
+    "investment_data_eligible_rows": 64,
+    "project_rank_eligible_rows": 64
+  },
+  "investment_attractiveness": {
+    "qualified_shortlist_properties": 0,
+    "qualified_project_rows": 0,
+    "ranked_projects": 0,
+    "data_qualified_unattractive_projects": 6,
+    "investment_data_eligible_rows": 64
+  },
   "suspicious_classes": {
-    "CONFIRMED_INVALID": 441,
-    "MATERIAL_CONTRADICTION": 914,
-    "ORDINARY_MISSING_EVIDENCE": 8,
-    "UNCHECKED": 4432,
+    "CONFIRMED_INVALID": 453,
+    "MATERIAL_CONTRADICTION": 935,
+    "ORDINARY_MISSING_EVIDENCE": 15,
+    "UNCHECKED": 4490,
     "UNRESOLVED_EVIDENCE": 1
   },
   "suspicious_categories_multilabel": {
-    "CONFIRMED_INVALID": 441,
+    "CONFIRMED_INVALID": 453,
     "INACTIVE": 307,
-    "MATERIAL_CONTRADICTION": 1355,
-    "ORDINARY_MISSING_EVIDENCE": 5796,
-    "UNCHECKED": 5471,
+    "MATERIAL_CONTRADICTION": 1388,
+    "ORDINARY_MISSING_EVIDENCE": 5894,
+    "QUALIFIED_INVESTMENT": 6,
+    "UNCHECKED": 5549,
     "UNRESOLVED_EVIDENCE": 437
   },
   "release_status": "FULL_REFRESH_PARTIAL",
@@ -655,15 +767,15 @@
     "qualified_projects": 0,
     "qualified_properties": 0,
     "evidence_recovery": {
-      "rent_observations_total": 12944,
+      "rent_observations_total": 13425,
       "rent_observations_recoverable": 0,
-      "rent_observations_unresolved_legacy_provenance": 12944,
+      "rent_observations_unresolved_legacy_provenance": 13425,
       "sale_observations_total": 30029,
       "legacy_sale_observations_missing_provenance": 25438,
       "sale_observations_recovered_from_cached_detail": 18,
-      "cached_detail_payloads_total": 379,
+      "cached_detail_payloads_total": 469,
       "cached_detail_payloads_recovered": 18,
-      "recovery_rows_total": 42973,
+      "recovery_rows_total": 43454,
       "recovered_rows_total": 18,
       "recoverable_rows_total": 18,
       "pilot_import_audit": {
@@ -682,15 +794,15 @@
     }
   },
   "evidence_recovery": {
-    "rent_observations_total": 12944,
+    "rent_observations_total": 13425,
     "rent_observations_recoverable": 0,
-    "rent_observations_unresolved_legacy_provenance": 12944,
+    "rent_observations_unresolved_legacy_provenance": 13425,
     "sale_observations_total": 30029,
     "legacy_sale_observations_missing_provenance": 25438,
     "sale_observations_recovered_from_cached_detail": 18,
-    "cached_detail_payloads_total": 379,
+    "cached_detail_payloads_total": 469,
     "cached_detail_payloads_recovered": 18,
-    "recovery_rows_total": 42973,
+    "recovery_rows_total": 43454,
     "recovered_rows_total": 18,
     "recoverable_rows_total": 18,
     "pilot_import_audit": {

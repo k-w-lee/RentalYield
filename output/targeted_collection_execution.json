@@ -1,0 +1,1128 @@
+{
+  "generated_at": "2026-12-17T03:10:59Z",
+  "plan_path": "output/targeted_collection_plan_batch2.csv",
+  "plan_rows": 15,
+  "outcome": "PARTIAL",
+  "access_restricted": false,
+  "budget_exhausted": false,
+  "request_budget": {
+    "max_requests": 136,
+    "requests_before": 0,
+    "requests_after": 107,
+    "responses_after": 107,
+    "requests_used": 107
+  },
+  "phase_totals": {
+    "rental": {
+      "requests": 24,
+      "responses": 24,
+      "successful_responses": 24,
+      "stored_observations": 407,
+      "usable_observations": 358,
+      "status": "NOT_ATTEMPTED",
+      "note": ""
+    },
+    "reference": {
+      "requests": 18,
+      "responses": 18,
+      "successful_responses": 18,
+      "stored_observations": 360,
+      "usable_observations": 360,
+      "status": "NOT_ATTEMPTED",
+      "note": ""
+    },
+    "detail": {
+      "requests": 65,
+      "responses": 65,
+      "successful_responses": 65,
+      "stored_observations": 65,
+      "usable_observations": 59,
+      "status": "NOT_ATTEMPTED",
+      "note": ""
+    }
+  },
+  "targets": [
+    {
+      "plan_rank": 1,
+      "canonical_project_id": "kuala-lumpur::casa-green-bukit-jalil",
+      "segment_key": "kuala-lumpur::casa-green-bukit-jalil|br-3|layout-standard|type-condo|size-750-1000",
+      "project_name": "Casa Green @ Bukit Jalil",
+      "location": "Bukit Jalil, Kuala Lumpur",
+      "status": "CAPPED",
+      "status_reason": "collection depth cap reached",
+      "phases": {
+        "rental": {
+          "requests": 0,
+          "responses": 0,
+          "successful_responses": 0,
+          "stored_observations": 0,
+          "usable_observations": 0,
+          "status": "NOT_NEEDED",
+          "note": "plan allocated no rental requests"
+        },
+        "reference": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 40,
+          "usable_observations": 40,
+          "status": "CAPPED",
+          "note": "",
+          "page_capped": true
+        },
+        "detail": {
+          "requests": 5,
+          "responses": 5,
+          "successful_responses": 5,
+          "stored_observations": 5,
+          "usable_observations": 5,
+          "status": "COLLECTED",
+          "note": "",
+          "selected_ids": 5
+        }
+      },
+      "notes": [],
+      "requests_total": 7,
+      "responses_total": 7,
+      "remaining_gaps": {
+        "rental": 0,
+        "reference": 5,
+        "detail": 5
+      },
+      "detail_matched_units_before": 0,
+      "detail_matched_units_after": 5,
+      "rental_evidence_after_collection": {
+        "shortage": false,
+        "independent_rent_count": 8,
+        "compatible_rent_count": 8,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "high"
+      },
+      "in_research_queue": true,
+      "queue_evidence": {
+        "supported_reference_count": 15,
+        "unrestricted_reference_count": 0,
+        "compatible_rental_count": 18,
+        "matched_detail_count": 0
+      }
+    },
+    {
+      "plan_rank": 2,
+      "canonical_project_id": "selangor::symphony-heights-simfoni-heights",
+      "segment_key": "selangor::symphony-heights-simfoni-heights|br-3|layout-standard|type-condo|size-750-1000",
+      "project_name": "Symphony Heights (Simfoni Heights)",
+      "location": "Batu Caves, Selangor",
+      "status": "PARTIAL",
+      "status_reason": "detail skipped after evidence-viability gate",
+      "phases": {
+        "rental": {
+          "requests": 1,
+          "responses": 1,
+          "successful_responses": 1,
+          "stored_observations": 10,
+          "usable_observations": 10,
+          "status": "COLLECTED",
+          "note": ""
+        },
+        "reference": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 40,
+          "usable_observations": 40,
+          "status": "CAPPED",
+          "note": "",
+          "page_capped": true
+        },
+        "detail": {
+          "requests": 0,
+          "responses": 0,
+          "successful_responses": 0,
+          "stored_observations": 0,
+          "usable_observations": 0,
+          "status": "SKIPPED",
+          "note": "skipped detail requests: target segment still lacks sufficient compatible whole-unit monthly rental evidence"
+        }
+      },
+      "notes": [
+        "detail requests skipped because rental evidence is still insufficient"
+      ],
+      "requests_total": 3,
+      "responses_total": 3,
+      "remaining_gaps": {
+        "rental": 1,
+        "reference": 5,
+        "detail": 5
+      },
+      "detail_matched_units_before": 0,
+      "detail_matched_units_after": 0,
+      "rental_evidence_before": {
+        "shortage": true,
+        "independent_rent_count": 2,
+        "compatible_rent_count": 2,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "low"
+      },
+      "rental_evidence_after_collection": {
+        "shortage": true,
+        "independent_rent_count": 2,
+        "compatible_rent_count": 2,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "low"
+      },
+      "in_research_queue": true,
+      "queue_evidence": {
+        "supported_reference_count": 24,
+        "unrestricted_reference_count": 0,
+        "compatible_rental_count": 4,
+        "matched_detail_count": 0
+      }
+    },
+    {
+      "plan_rank": 3,
+      "canonical_project_id": "kuala-lumpur::arte-plus",
+      "segment_key": "kuala-lumpur::arte-plus|br-2|layout-standard|type-serviced|size-750-1000",
+      "project_name": "Arte Plus",
+      "location": "Ampang, Kuala Lumpur",
+      "status": "CAPPED",
+      "status_reason": "collection depth cap reached",
+      "phases": {
+        "rental": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 40,
+          "usable_observations": 36,
+          "status": "COLLECTED",
+          "note": "",
+          "page_capped": true
+        },
+        "reference": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 40,
+          "usable_observations": 40,
+          "status": "CAPPED",
+          "note": "",
+          "page_capped": true
+        },
+        "detail": {
+          "requests": 5,
+          "responses": 5,
+          "successful_responses": 5,
+          "stored_observations": 5,
+          "usable_observations": 5,
+          "status": "COLLECTED",
+          "note": "",
+          "selected_ids": 5
+        }
+      },
+      "notes": [],
+      "requests_total": 9,
+      "responses_total": 9,
+      "remaining_gaps": {
+        "rental": 0,
+        "reference": 5,
+        "detail": 5
+      },
+      "detail_matched_units_before": 0,
+      "detail_matched_units_after": 5,
+      "rental_evidence_before": {
+        "shortage": true,
+        "independent_rent_count": 0,
+        "compatible_rent_count": 0,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "none"
+      },
+      "rental_evidence_after_collection": {
+        "shortage": false,
+        "independent_rent_count": 20,
+        "compatible_rent_count": 20,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "high"
+      },
+      "in_research_queue": true,
+      "queue_evidence": {
+        "supported_reference_count": 21,
+        "unrestricted_reference_count": 0,
+        "compatible_rental_count": 21,
+        "matched_detail_count": 0
+      }
+    },
+    {
+      "plan_rank": 4,
+      "canonical_project_id": "kuala-lumpur::serviced-residence-razak-city-residences-rc-residences",
+      "segment_key": "kuala-lumpur::serviced-residence-razak-city-residences-rc-residences|br-2|layout-standard|type-serviced|size-750-1000",
+      "project_name": "Serviced Residence @ Razak City Residences (RC Residences)",
+      "location": "Salak South, Kuala Lumpur",
+      "status": "CAPPED",
+      "status_reason": "collection depth cap reached",
+      "phases": {
+        "rental": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 40,
+          "usable_observations": 38,
+          "status": "COLLECTED",
+          "note": "",
+          "page_capped": true
+        },
+        "reference": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 40,
+          "usable_observations": 40,
+          "status": "CAPPED",
+          "note": "",
+          "page_capped": true
+        },
+        "detail": {
+          "requests": 5,
+          "responses": 5,
+          "successful_responses": 5,
+          "stored_observations": 5,
+          "usable_observations": 5,
+          "status": "COLLECTED",
+          "note": "",
+          "selected_ids": 5
+        }
+      },
+      "notes": [],
+      "requests_total": 9,
+      "responses_total": 9,
+      "remaining_gaps": {
+        "rental": 0,
+        "reference": 5,
+        "detail": 5
+      },
+      "detail_matched_units_before": 0,
+      "detail_matched_units_after": 5,
+      "rental_evidence_before": {
+        "shortage": true,
+        "independent_rent_count": 0,
+        "compatible_rent_count": 0,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "none"
+      },
+      "rental_evidence_after_collection": {
+        "shortage": false,
+        "independent_rent_count": 14,
+        "compatible_rent_count": 14,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "high"
+      },
+      "in_research_queue": true,
+      "queue_evidence": {
+        "supported_reference_count": 21,
+        "unrestricted_reference_count": 0,
+        "compatible_rental_count": 14,
+        "matched_detail_count": 0
+      }
+    },
+    {
+      "plan_rank": 5,
+      "canonical_project_id": "kuala-lumpur::pantai-hillpark-5",
+      "segment_key": "kuala-lumpur::pantai-hillpark-5|br-3|layout-standard|type-condo|size-1000-1300",
+      "project_name": "Pantai Hillpark 5",
+      "location": "Pantai, Kuala Lumpur",
+      "status": "CAPPED",
+      "status_reason": "collection depth cap reached",
+      "phases": {
+        "rental": {
+          "requests": 1,
+          "responses": 1,
+          "successful_responses": 1,
+          "stored_observations": 6,
+          "usable_observations": 6,
+          "status": "COLLECTED",
+          "note": ""
+        },
+        "reference": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 40,
+          "usable_observations": 40,
+          "status": "CAPPED",
+          "note": "",
+          "page_capped": true
+        },
+        "detail": {
+          "requests": 5,
+          "responses": 5,
+          "successful_responses": 5,
+          "stored_observations": 5,
+          "usable_observations": 5,
+          "status": "COLLECTED",
+          "note": "",
+          "selected_ids": 5
+        }
+      },
+      "notes": [],
+      "requests_total": 8,
+      "responses_total": 8,
+      "remaining_gaps": {
+        "rental": 0,
+        "reference": 5,
+        "detail": 5
+      },
+      "detail_matched_units_before": 0,
+      "detail_matched_units_after": 5,
+      "rental_evidence_before": {
+        "shortage": true,
+        "independent_rent_count": 0,
+        "compatible_rent_count": 0,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "none"
+      },
+      "rental_evidence_after_collection": {
+        "shortage": false,
+        "independent_rent_count": 6,
+        "compatible_rent_count": 6,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "high"
+      },
+      "in_research_queue": true,
+      "queue_evidence": {
+        "supported_reference_count": 19,
+        "unrestricted_reference_count": 0,
+        "compatible_rental_count": 6,
+        "matched_detail_count": 0
+      }
+    },
+    {
+      "plan_rank": 6,
+      "canonical_project_id": "kuala-lumpur::suite-enesta",
+      "segment_key": "kuala-lumpur::suite-enesta|br-3|layout-standard|type-serviced|size-1300-1600",
+      "project_name": "Suite Enesta",
+      "location": "Jinjang, Kuala Lumpur",
+      "status": "CAPPED",
+      "status_reason": "collection depth cap reached",
+      "phases": {
+        "rental": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 40,
+          "usable_observations": 36,
+          "status": "COLLECTED",
+          "note": ""
+        },
+        "reference": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 40,
+          "usable_observations": 40,
+          "status": "CAPPED",
+          "note": "",
+          "page_capped": true
+        },
+        "detail": {
+          "requests": 5,
+          "responses": 5,
+          "successful_responses": 5,
+          "stored_observations": 5,
+          "usable_observations": 5,
+          "status": "COLLECTED",
+          "note": "",
+          "selected_ids": 5
+        }
+      },
+      "notes": [],
+      "requests_total": 9,
+      "responses_total": 9,
+      "remaining_gaps": {
+        "rental": 0,
+        "reference": 5,
+        "detail": 5
+      },
+      "detail_matched_units_before": 0,
+      "detail_matched_units_after": 5,
+      "rental_evidence_before": {
+        "shortage": true,
+        "independent_rent_count": 0,
+        "compatible_rent_count": 0,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "none"
+      },
+      "rental_evidence_after_collection": {
+        "shortage": false,
+        "independent_rent_count": 11,
+        "compatible_rent_count": 11,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "high"
+      },
+      "in_research_queue": true,
+      "queue_evidence": {
+        "supported_reference_count": 18,
+        "unrestricted_reference_count": 0,
+        "compatible_rental_count": 11,
+        "matched_detail_count": 0
+      }
+    },
+    {
+      "plan_rank": 7,
+      "canonical_project_id": "kuala-lumpur::the-valley-residences-skysierra",
+      "segment_key": "kuala-lumpur::the-valley-residences-skysierra|br-3|layout-standard|type-condo|size-1000-1300",
+      "project_name": "The Valley Residences @ SkySierra",
+      "location": "Setiawangsa, Kuala Lumpur",
+      "status": "CAPPED",
+      "status_reason": "collection depth cap reached",
+      "phases": {
+        "rental": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 40,
+          "usable_observations": 33,
+          "status": "COLLECTED",
+          "note": "",
+          "page_capped": true
+        },
+        "reference": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 40,
+          "usable_observations": 40,
+          "status": "CAPPED",
+          "note": "",
+          "page_capped": true
+        },
+        "detail": {
+          "requests": 5,
+          "responses": 5,
+          "successful_responses": 5,
+          "stored_observations": 5,
+          "usable_observations": 5,
+          "status": "COLLECTED",
+          "note": "",
+          "selected_ids": 5
+        }
+      },
+      "notes": [],
+      "requests_total": 9,
+      "responses_total": 9,
+      "remaining_gaps": {
+        "rental": 0,
+        "reference": 5,
+        "detail": 4
+      },
+      "detail_matched_units_before": 0,
+      "detail_matched_units_after": 5,
+      "rental_evidence_before": {
+        "shortage": true,
+        "independent_rent_count": 0,
+        "compatible_rent_count": 0,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "none"
+      },
+      "rental_evidence_after_collection": {
+        "shortage": false,
+        "independent_rent_count": 13,
+        "compatible_rent_count": 13,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "high"
+      },
+      "in_research_queue": true,
+      "queue_evidence": {
+        "supported_reference_count": 19,
+        "unrestricted_reference_count": 0,
+        "compatible_rental_count": 13,
+        "matched_detail_count": 1
+      }
+    },
+    {
+      "plan_rank": 8,
+      "canonical_project_id": "kuala-lumpur::astoria-ampang",
+      "segment_key": "kuala-lumpur::astoria-ampang|br-2|layout-standard|type-serviced|size-500-750",
+      "project_name": "Astoria Ampang",
+      "location": "Ampang, Kuala Lumpur",
+      "status": "COMPLETE",
+      "status_reason": "",
+      "phases": {
+        "rental": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 40,
+          "usable_observations": 26,
+          "status": "COLLECTED",
+          "note": "",
+          "page_capped": true
+        },
+        "reference": {
+          "requests": 0,
+          "responses": 0,
+          "successful_responses": 0,
+          "stored_observations": 0,
+          "usable_observations": 0,
+          "status": "REUSED_IN_RUN",
+          "note": "reference search already performed for this area in this run"
+        },
+        "detail": {
+          "requests": 5,
+          "responses": 5,
+          "successful_responses": 5,
+          "stored_observations": 5,
+          "usable_observations": 5,
+          "status": "COLLECTED",
+          "note": "",
+          "selected_ids": 5
+        }
+      },
+      "notes": [],
+      "requests_total": 7,
+      "responses_total": 7,
+      "remaining_gaps": {
+        "rental": 0,
+        "reference": 5,
+        "detail": 0
+      },
+      "detail_matched_units_before": 0,
+      "detail_matched_units_after": 5,
+      "rental_evidence_before": {
+        "shortage": true,
+        "independent_rent_count": 0,
+        "compatible_rent_count": 0,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "none"
+      },
+      "rental_evidence_after_collection": {
+        "shortage": false,
+        "independent_rent_count": 6,
+        "compatible_rent_count": 6,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "high"
+      },
+      "in_research_queue": true,
+      "queue_evidence": {
+        "supported_reference_count": 26,
+        "unrestricted_reference_count": 0,
+        "compatible_rental_count": 6,
+        "matched_detail_count": 5
+      }
+    },
+    {
+      "plan_rank": 9,
+      "canonical_project_id": "kuala-lumpur::g-residence",
+      "segment_key": "kuala-lumpur::g-residence|br-2|layout-standard|type-serviced|size-1300-1600",
+      "project_name": "G Residence",
+      "location": "Ampang, Kuala Lumpur",
+      "status": "PARTIAL",
+      "status_reason": "detail skipped after evidence-viability gate",
+      "phases": {
+        "rental": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 14,
+          "usable_observations": 14,
+          "status": "COLLECTED",
+          "note": "",
+          "page_capped": true
+        },
+        "reference": {
+          "requests": 0,
+          "responses": 0,
+          "successful_responses": 0,
+          "stored_observations": 0,
+          "usable_observations": 0,
+          "status": "REUSED_IN_RUN",
+          "note": "reference search already performed for this area in this run"
+        },
+        "detail": {
+          "requests": 0,
+          "responses": 0,
+          "successful_responses": 0,
+          "stored_observations": 0,
+          "usable_observations": 0,
+          "status": "SKIPPED",
+          "note": "skipped detail requests: target segment still lacks sufficient compatible whole-unit monthly rental evidence"
+        }
+      },
+      "notes": [
+        "detail requests skipped because rental evidence is still insufficient"
+      ],
+      "requests_total": 2,
+      "responses_total": 2,
+      "remaining_gaps": {
+        "rental": 1,
+        "reference": 5,
+        "detail": 5
+      },
+      "detail_matched_units_before": 0,
+      "detail_matched_units_after": 0,
+      "rental_evidence_before": {
+        "shortage": true,
+        "independent_rent_count": 0,
+        "compatible_rent_count": 0,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "none"
+      },
+      "rental_evidence_after_collection": {
+        "shortage": true,
+        "independent_rent_count": 4,
+        "compatible_rent_count": 4,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "medium"
+      },
+      "in_research_queue": true,
+      "queue_evidence": {
+        "supported_reference_count": 21,
+        "unrestricted_reference_count": 0,
+        "compatible_rental_count": 4,
+        "matched_detail_count": 0
+      }
+    },
+    {
+      "plan_rank": 10,
+      "canonical_project_id": "kuala-lumpur::m-city",
+      "segment_key": "kuala-lumpur::m-city|br-1|layout-standard|type-serviced|size-750-1000",
+      "project_name": "M City",
+      "location": "Ampang, Kuala Lumpur",
+      "status": "COMPLETE",
+      "status_reason": "",
+      "phases": {
+        "rental": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 40,
+          "usable_observations": 36,
+          "status": "COLLECTED",
+          "note": "",
+          "page_capped": true
+        },
+        "reference": {
+          "requests": 0,
+          "responses": 0,
+          "successful_responses": 0,
+          "stored_observations": 0,
+          "usable_observations": 0,
+          "status": "REUSED_IN_RUN",
+          "note": "reference search already performed for this area in this run"
+        },
+        "detail": {
+          "requests": 5,
+          "responses": 5,
+          "successful_responses": 5,
+          "stored_observations": 5,
+          "usable_observations": 5,
+          "status": "COLLECTED",
+          "note": "",
+          "selected_ids": 5
+        }
+      },
+      "notes": [],
+      "requests_total": 7,
+      "responses_total": 7,
+      "remaining_gaps": {
+        "rental": 0,
+        "reference": 5,
+        "detail": 5
+      },
+      "detail_matched_units_before": 0,
+      "detail_matched_units_after": 5,
+      "rental_evidence_before": {
+        "shortage": true,
+        "independent_rent_count": 0,
+        "compatible_rent_count": 0,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "none"
+      },
+      "rental_evidence_after_collection": {
+        "shortage": false,
+        "independent_rent_count": 12,
+        "compatible_rent_count": 12,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "high"
+      },
+      "in_research_queue": true,
+      "queue_evidence": {
+        "supported_reference_count": 16,
+        "unrestricted_reference_count": 0,
+        "compatible_rental_count": 16,
+        "matched_detail_count": 0
+      }
+    },
+    {
+      "plan_rank": 11,
+      "canonical_project_id": "kuala-lumpur::serviced-residence-razak-city-residences-rc-residences",
+      "segment_key": "kuala-lumpur::serviced-residence-razak-city-residences-rc-residences|br-3|layout-standard|type-serviced|size-1000-1300",
+      "project_name": "Serviced Residence @ Razak City Residences (RC Residences)",
+      "location": "Salak South, Kuala Lumpur",
+      "status": "COMPLETE",
+      "status_reason": "",
+      "phases": {
+        "rental": {
+          "requests": 0,
+          "responses": 0,
+          "successful_responses": 0,
+          "stored_observations": 0,
+          "usable_observations": 0,
+          "status": "NOT_NEEDED",
+          "note": "compatible rental evidence already sufficient"
+        },
+        "reference": {
+          "requests": 0,
+          "responses": 0,
+          "successful_responses": 0,
+          "stored_observations": 0,
+          "usable_observations": 0,
+          "status": "REUSED_IN_RUN",
+          "note": "reference search already performed for this area in this run"
+        },
+        "detail": {
+          "requests": 5,
+          "responses": 5,
+          "successful_responses": 5,
+          "stored_observations": 5,
+          "usable_observations": 5,
+          "status": "COLLECTED",
+          "note": "",
+          "selected_ids": 5
+        }
+      },
+      "notes": [],
+      "requests_total": 5,
+      "responses_total": 5,
+      "remaining_gaps": {
+        "rental": 0,
+        "reference": 5,
+        "detail": 1
+      },
+      "detail_matched_units_before": 0,
+      "detail_matched_units_after": 5,
+      "rental_evidence_before": {
+        "shortage": false,
+        "independent_rent_count": 24,
+        "compatible_rent_count": 24,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "high"
+      },
+      "rental_evidence_after_collection": {
+        "shortage": false,
+        "independent_rent_count": 24,
+        "compatible_rent_count": 24,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "high"
+      },
+      "in_research_queue": true,
+      "queue_evidence": {
+        "supported_reference_count": 17,
+        "unrestricted_reference_count": 0,
+        "compatible_rental_count": 24,
+        "matched_detail_count": 4
+      }
+    },
+    {
+      "plan_rank": 12,
+      "canonical_project_id": "kuala-lumpur::residensi-estetik-8-est8",
+      "segment_key": "kuala-lumpur::residensi-estetik-8-est8|br-2|layout-standard|type-serviced|size-750-1000",
+      "project_name": "Residensi Estetik 8 (Est8)",
+      "location": "Seputeh, Kuala Lumpur",
+      "status": "CAPPED",
+      "status_reason": "collection depth cap reached",
+      "phases": {
+        "rental": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 40,
+          "usable_observations": 33,
+          "status": "COLLECTED",
+          "note": "",
+          "page_capped": true
+        },
+        "reference": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 40,
+          "usable_observations": 40,
+          "status": "CAPPED",
+          "note": "",
+          "page_capped": true
+        },
+        "detail": {
+          "requests": 5,
+          "responses": 5,
+          "successful_responses": 5,
+          "stored_observations": 5,
+          "usable_observations": 4,
+          "status": "COLLECTED",
+          "note": "",
+          "selected_ids": 5
+        }
+      },
+      "notes": [],
+      "requests_total": 9,
+      "responses_total": 9,
+      "remaining_gaps": {
+        "rental": 0,
+        "reference": 5,
+        "detail": 4
+      },
+      "detail_matched_units_before": 0,
+      "detail_matched_units_after": 4,
+      "rental_evidence_before": {
+        "shortage": true,
+        "independent_rent_count": 0,
+        "compatible_rent_count": 0,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "none"
+      },
+      "rental_evidence_after_collection": {
+        "shortage": false,
+        "independent_rent_count": 17,
+        "compatible_rent_count": 17,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "high"
+      },
+      "in_research_queue": true,
+      "queue_evidence": {
+        "supported_reference_count": 16,
+        "unrestricted_reference_count": 0,
+        "compatible_rental_count": 17,
+        "matched_detail_count": 1
+      }
+    },
+    {
+      "plan_rank": 13,
+      "canonical_project_id": "kuala-lumpur::kaleidoscope-residensi-setiawangsa",
+      "segment_key": "kuala-lumpur::kaleidoscope-residensi-setiawangsa|br-3|layout-standard|type-condo|size-1000-1300",
+      "project_name": "Kaleidoscope (Residensi Setiawangsa)",
+      "location": "Setiawangsa, Kuala Lumpur",
+      "status": "COMPLETE",
+      "status_reason": "",
+      "phases": {
+        "rental": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 32,
+          "usable_observations": 32,
+          "status": "COLLECTED",
+          "note": ""
+        },
+        "reference": {
+          "requests": 0,
+          "responses": 0,
+          "successful_responses": 0,
+          "stored_observations": 0,
+          "usable_observations": 0,
+          "status": "REUSED_IN_RUN",
+          "note": "reference search already performed for this area in this run"
+        },
+        "detail": {
+          "requests": 5,
+          "responses": 5,
+          "successful_responses": 5,
+          "stored_observations": 5,
+          "usable_observations": 5,
+          "status": "COLLECTED",
+          "note": "",
+          "selected_ids": 5
+        }
+      },
+      "notes": [],
+      "requests_total": 7,
+      "responses_total": 7,
+      "remaining_gaps": {
+        "rental": 0,
+        "reference": 5,
+        "detail": 3
+      },
+      "detail_matched_units_before": 0,
+      "detail_matched_units_after": 5,
+      "rental_evidence_before": {
+        "shortage": true,
+        "independent_rent_count": 0,
+        "compatible_rent_count": 0,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "none"
+      },
+      "rental_evidence_after_collection": {
+        "shortage": false,
+        "independent_rent_count": 27,
+        "compatible_rent_count": 27,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "high"
+      },
+      "in_research_queue": true,
+      "queue_evidence": {
+        "supported_reference_count": 19,
+        "unrestricted_reference_count": 0,
+        "compatible_rental_count": 27,
+        "matched_detail_count": 2
+      }
+    },
+    {
+      "plan_rank": 14,
+      "canonical_project_id": "kuala-lumpur::the-leafz-dedaun",
+      "segment_key": "kuala-lumpur::the-leafz-dedaun|br-2|layout-standard|type-serviced|size-1000-1300",
+      "project_name": "The Leafz @ Dedaun",
+      "location": "Salak Selatan, Kuala Lumpur",
+      "status": "CAPPED",
+      "status_reason": "collection depth cap reached",
+      "phases": {
+        "rental": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 25,
+          "usable_observations": 24,
+          "status": "COLLECTED",
+          "note": ""
+        },
+        "reference": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 40,
+          "usable_observations": 40,
+          "status": "CAPPED",
+          "note": "",
+          "page_capped": true
+        },
+        "detail": {
+          "requests": 5,
+          "responses": 5,
+          "successful_responses": 5,
+          "stored_observations": 5,
+          "usable_observations": 5,
+          "status": "COLLECTED",
+          "note": "",
+          "selected_ids": 5
+        }
+      },
+      "notes": [],
+      "requests_total": 9,
+      "responses_total": 9,
+      "remaining_gaps": {
+        "rental": 0,
+        "reference": 0,
+        "detail": 5
+      },
+      "detail_matched_units_before": 0,
+      "detail_matched_units_after": 5,
+      "rental_evidence_before": {
+        "shortage": true,
+        "independent_rent_count": 0,
+        "compatible_rent_count": 0,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "none"
+      },
+      "rental_evidence_after_collection": {
+        "shortage": false,
+        "independent_rent_count": 13,
+        "compatible_rent_count": 13,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "high"
+      },
+      "in_research_queue": true,
+      "queue_evidence": {
+        "supported_reference_count": 14,
+        "unrestricted_reference_count": 14,
+        "compatible_rental_count": 14,
+        "matched_detail_count": 0
+      }
+    },
+    {
+      "plan_rank": 15,
+      "canonical_project_id": "selangor::168-park-residensi-selayang",
+      "segment_key": "selangor::168-park-residensi-selayang|br-3|layout-standard|type-serviced|size-750-1000",
+      "project_name": "168 Park Residensi Selayang",
+      "location": "Batu Caves, Selangor",
+      "status": "COMPLETE",
+      "status_reason": "",
+      "phases": {
+        "rental": {
+          "requests": 2,
+          "responses": 2,
+          "successful_responses": 2,
+          "stored_observations": 40,
+          "usable_observations": 34,
+          "status": "COLLECTED",
+          "note": "",
+          "page_capped": true
+        },
+        "reference": {
+          "requests": 0,
+          "responses": 0,
+          "successful_responses": 0,
+          "stored_observations": 0,
+          "usable_observations": 0,
+          "status": "REUSED_IN_RUN",
+          "note": "reference search already performed for this area in this run"
+        },
+        "detail": {
+          "requests": 5,
+          "responses": 5,
+          "successful_responses": 5,
+          "stored_observations": 5,
+          "usable_observations": 0,
+          "status": "COLLECTED",
+          "note": "",
+          "selected_ids": 5
+        }
+      },
+      "notes": [],
+      "requests_total": 7,
+      "responses_total": 7,
+      "remaining_gaps": {
+        "rental": 0,
+        "reference": 5,
+        "detail": 5
+      },
+      "detail_matched_units_before": 0,
+      "detail_matched_units_after": 0,
+      "rental_evidence_before": {
+        "shortage": true,
+        "independent_rent_count": 0,
+        "compatible_rent_count": 0,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "none"
+      },
+      "rental_evidence_after_collection": {
+        "shortage": false,
+        "independent_rent_count": 15,
+        "compatible_rent_count": 15,
+        "min_high_confidence_comps": 5,
+        "rent_confidence": "high"
+      },
+      "in_research_queue": true,
+      "queue_evidence": {
+        "supported_reference_count": 18,
+        "unrestricted_reference_count": 0,
+        "compatible_rental_count": 18,
+        "matched_detail_count": 0
+      }
+    }
+  ],
+  "portal_breaker": {
+    "status": "OK",
+    "tripped": false,
+    "tripped_at": "",
+    "trip_reason": "",
+    "consecutive_blocked_responses": 0,
+    "total_blocked_responses": 0,
+    "total_responses": 107,
+    "threshold_consecutive": 3,
+    "blocking_status_codes": [
+      403
+    ],
+    "last_status": 200,
+    "last_url": "https://www.propertyguru.com.my/property-listing/168-park-residensi-selayang-for-sale-by-jack-yap-502541299"
+  },
+  "remaining_gap_totals": {
+    "rental": 2,
+    "reference": 70,
+    "detail": 62
+  }
+}

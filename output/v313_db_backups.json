@@ -1,0 +1,20 @@
+{
+  "stamp": "20261217T025320Z",
+  "backups": {
+    "scrape_state.db": {
+      "backup": "scrape_state.v313-backup-20261217T025320Z.db",
+      "sha256": "8862323f222a726f96513ea18b05c3f66558960c150bb56b3cbe403cf5220e84",
+      "size": 30564352
+    },
+    "rent_cache.db": {
+      "backup": "rent_cache.v313-backup-20261217T025320Z.db",
+      "sha256": "6ab4b3da1169d87db6743db5712b96d01ba88a96300b4afa23a9afde51e40aa5",
+      "size": 14655488
+    },
+    "market_history.db": {
+      "backup": "market_history.v313-backup-20261217T025320Z.db",
+      "sha256": "8ed4166afeb124f082a7e5cab70251316f724b9ed0992140219c067c32d646eb",
+      "size": 1261830144
+    }
+  }
+}
