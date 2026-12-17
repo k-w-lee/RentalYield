@@ -2,8 +2,8 @@
   "recorded_at": "2026-12-17T05:01:44Z",
   "status": "ACCESS_RESTRICTED",
   "release_status": "FULL_REFRESH_PARTIAL",
-  "attempted_this_review": false,
-  "reason": "The last production attempt tripped the shared 3-consecutive-403 circuit breaker. No permitted access or authorised alternative data source was established. Automated collection was not restarted; this review was an offline rescore only.",
+  "attempted_this_review": true,
+  "reason": "A single bounded follow-up probe after the operator asked to proceed returned HTTP 403; access remains restricted, so collection was not restarted.",
   "last_production_attempt": {
     "recorded_at": "2026-12-17T03:47:53Z",
     "phase": "district_discovery",
@@ -38,5 +38,15 @@
   "checkpoint_generation": "20261216T170148Z-acquisition-1774c717",
   "checkpoint_scope": "max_areas=all",
   "checkpoint_completed": false,
-  "offline_rescore_run": "20261217T044348Z-4911277c"
+  "offline_rescore_run": "20261217T044348Z-4911277c",
+  "followup_attempt": {
+    "checked_at": "2026-12-17T11:32:04Z",
+    "triggered_by": "operator instruction to proceed with the full market scrape",
+    "phase": "portal_access_preflight",
+    "requests_attempted": 1,
+    "http_403_responses": 1,
+    "outcome": "ACCESS_RESTRICTED",
+    "action_taken": "One bounded probe returned HTTP 403. Collection was not started and no further request was made. The circuit breaker did not trip at one response; the process terminated because access remains restricted.",
+    "probe_file": "output/v315_access_probe.json"
+  }
 }

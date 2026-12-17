@@ -1,0 +1,24 @@
+{
+  "checked_at": "2026-12-17T11:32:04Z",
+  "purpose": "single bounded portal access preflight before resuming full collection",
+  "url": "https://www.propertyguru.com.my/property-for-sale?listingType=sale&page=1&propertyTypeGroup=N&propertyTypeCode=APT&propertyTypeCode=CONDO&propertyTypeCode=FLAT&propertyTypeCode=SRES&isCommercial=false&minTopYear=2009&maxTopYear=2026",
+  "requests": 1,
+  "http_status": 403,
+  "response_bytes": 6247,
+  "outcome": "ACCESS_NOT_ALLOWED",
+  "breaker": {
+    "status": "OK",
+    "tripped": false,
+    "tripped_at": "",
+    "trip_reason": "",
+    "consecutive_blocked_responses": 1,
+    "total_blocked_responses": 1,
+    "total_responses": 1,
+    "threshold_consecutive": 3,
+    "blocking_status_codes": [
+      403
+    ],
+    "last_status": 403,
+    "last_url": "https://www.propertyguru.com.my/property-for-sale?listingType=sale&page=1&propertyTypeGroup=N&propertyTypeCode=APT&propertyTypeCode=CONDO&propertyTypeCode=FLAT&propertyTypeCode=SRES&isCommercial=false&minTopYear=2009&maxTopYear=2026"
+  }
+}

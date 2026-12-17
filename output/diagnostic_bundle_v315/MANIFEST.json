@@ -3,24 +3,28 @@
   "run_id": "20261217T044348Z-4911277c",
   "files": {
     "METRICS.json": {
-      "bytes": 16835,
-      "sha256": "fcf079e7d56bbe1609baf67032c3799de2eb98a8d9be044f402cfe4f69209e1c"
+      "bytes": 18028,
+      "sha256": "8f6e89ea0e621b979b2cdb60a5d742557a58a7d56f9e288f6ef106db12ca945d"
     },
     "README.md": {
-      "bytes": 3185,
-      "sha256": "e84fd1488f9e6bc03b34ec39036a7ee653ea5772a95a2692978de242503f3f21"
+      "bytes": 3272,
+      "sha256": "6d3eb1c4b3d07524a683745f7d3560f54dc160e0dee55df185c722d56f6c5936"
+    },
+    "access_probe.json": {
+      "bytes": 1037,
+      "sha256": "c5bcabd7e71d882afc63549184ada4e4764160010edfba0fe0de0995234c18ca"
     },
     "db_backups.json": {
       "bytes": 2807,
       "sha256": "993307270fe3a038d13634aadae31108d411164d635286c38e5740ff6f723e5f"
     },
     "portal_access.json": {
-      "bytes": 1796,
-      "sha256": "c138db6f56310fe2d2d4222b2afdd295d9ac45a80bcb7dfcd0b8faa3f02920c2"
+      "bytes": 2271,
+      "sha256": "b4fc71562551087ba301252b5231badd5d17a37f287b01b5dfeceff28e987542"
     },
     "production_refresh_report.md": {
-      "bytes": 14663,
-      "sha256": "64ab5910b1f4a617aba292d6f82564881bcdbdff26d24970e0c78bb66c09d05c"
+      "bytes": 15534,
+      "sha256": "73c962b02848f1a1fd72be896d349c58c8260826716dce7b554354df7045f3c4"
     },
     "production_test_results.txt": {
       "bytes": 5829,

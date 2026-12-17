@@ -212,6 +212,20 @@ final outcome is **`ACCESS_RESTRICTED`** and **`FULL_REFRESH_PARTIAL`**; no
 `FULL_REFRESH_COMPLETED` is claimed because the defined collection scope did
 not complete.
 
+### 5.1 Follow-up access preflight after operator instruction
+
+At `2026-12-17T11:32:04Z`, after the operator instructed "proceed with the full
+market scrape", a single bounded preflight request used the same generic sale
+search URL as district discovery. It returned **HTTP 403** (6,247 response
+bytes). Only **1 request** was sent. The shared breaker recorded one
+consecutive blocked response (threshold 3, so it did not need to trip), and
+collection was not started: no acquisition, reference, rental or detail
+request was made, no database was modified, and the probe was not retried.
+The probe is recorded in `output/v315_access_probe.json` and the updated
+record is `output/v315_portal_access.json`. The terminal outcome remains
+**`ACCESS_RESTRICTED`** and **`FULL_REFRESH_PARTIAL`**; the compatible
+checkpoint `20261216T170148Z-acquisition-1774c717` is unchanged.
+
 When permitted access is obtained, resume the existing checkpoint
 `20261216T170148Z-acquisition-1774c717` (scope `max_areas=all`), continue the
 remaining acquisition areas with explicit bounded request budgets, run
