@@ -1,27 +1,27 @@
 {
-  "rows": 30029,
+  "rows": 30178,
   "verdicts": {
     "CONTRADICTORY": 445,
-    "INDICATIVE": 325,
-    "INSUFFICIENT": 14535,
-    "SUPPORTED": 14724
+    "INDICATIVE": 308,
+    "INSUFFICIENT": 14413,
+    "SUPPORTED": 15012
   },
   "subject_source_population": {
-    "ACQUISITION_BUDGET_FILTERED_ONLY": 10429,
-    "MIXED_DEDICATED_AND_ACQUISITION": 8036,
-    "NONE": 11564
+    "ACQUISITION_BUDGET_FILTERED_ONLY": 10653,
+    "MIXED_DEDICATED_AND_ACQUISITION": 7971,
+    "NONE": 11554
   },
-  "supported_rows": 14724,
+  "supported_rows": 15012,
   "supported_by_source_population": {
-    "ACQUISITION_BUDGET_FILTERED_ONLY": 8493,
-    "MIXED_DEDICATED_AND_ACQUISITION": 6231
+    "ACQUISITION_BUDGET_FILTERED_ONLY": 8763,
+    "MIXED_DEDICATED_AND_ACQUISITION": 6249
   },
-  "supported_distinct_comparable_ids": 4438,
-  "supported_with_unrestricted_reference_coverage": 6231,
-  "dedicated_unrestricted_reference_observations_in_rows": 39921,
+  "supported_distinct_comparable_ids": 4756,
+  "supported_with_unrestricted_reference_coverage": 6249,
+  "dedicated_unrestricted_reference_observations_in_rows": 39779,
   "transaction_reference_observations_in_rows": 0,
-  "acquisition_reference_observations_in_rows": 3627683,
+  "acquisition_reference_observations_in_rows": 3935252,
   "historical_reference_observations_in_rows": 0,
-  "supported_with_acquisition_budget_filtered_only": 8493,
+  "supported_with_acquisition_budget_filtered_only": 8763,
   "supported_with_material_low_anomaly_flag": 9
 }

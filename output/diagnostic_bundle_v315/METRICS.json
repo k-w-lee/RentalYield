@@ -1,13 +1,13 @@
 {
-  "generated_at": "2026-12-17T12:25:48Z",
+  "generated_at": "2026-12-19T15:32:34Z",
   "run": {
-    "run_id": "20261217T120430Z-4b1592d1",
-    "generated_at": "2026-12-17T12:23:28Z",
+    "run_id": "20261219T150003Z-fbd06b24",
+    "generated_at": "2026-12-19T15:31:40Z",
     "release_status": "FULL_REFRESH_PARTIAL",
     "evidence_coverage": "STALE_SALE_SNAPSHOT",
     "qualifying_history_observation": false,
-    "configuration_hash": "5c2711c2d13a605c",
-    "mode": "FULL_REFRESH_ATTEMPT_WITH_ACCESS_RESTRICTION"
+    "configuration_hash": "6cb8389f82eed1d2",
+    "mode": "FULL_REFRESH"
   },
   "collection_completion": {
     "complete": false,
@@ -18,9 +18,9 @@
       "expected_areas": 154,
       "observed_areas": 56,
       "complete_areas": 10,
-      "capped_areas": 34,
+      "capped_areas": 33,
       "failed_areas": 12,
-      "in_progress_areas": 0,
+      "in_progress_areas": 1,
       "blank_areas": 0,
       "missing_areas": 98,
       "missing_examples": [
@@ -37,21 +37,22 @@
       ],
       "generation_id": "20261216T170148Z-acquisition-1774c717",
       "generation_scope": "max_areas=all",
-      "generation_outcome": "",
+      "generation_outcome": "ACCESS_RESTRICTED",
       "generation_completed": false,
       "status_counts": {
-        "CAPPED": 34,
+        "CAPPED": 33,
         "COMPLETE": 9,
         "CONFIRMED_ZERO_RESULT": 1,
-        "FAILED": 12
+        "FAILED": 12,
+        "IN_PROGRESS": 1
       }
     },
     "rental": {
       "complete": false,
       "basis": "FRESH_SUCCESSFUL_RENTAL_SEARCH",
-      "intended_projects": 1248,
-      "covered_projects": 905,
-      "uncovered_projects": 343,
+      "intended_projects": 1256,
+      "covered_projects": 910,
+      "uncovered_projects": 346,
       "uncovered_examples": [
         "kuala-lumpur::ayanna-resort-residences",
         "kuala-lumpur::bloomsvale-menara-vista-petaling",
@@ -78,9 +79,9 @@
     "rental_evidence_sufficiency": {
       "sufficient": false,
       "basis": "FRESH_SUPPORTED_RENTAL_EVIDENCE_PER_INTENDED_PROJECT",
-      "intended_projects": 1248,
+      "intended_projects": 1256,
       "covered_projects": 17,
-      "uncovered_projects": 1231,
+      "uncovered_projects": 1239,
       "uncovered_examples": [
         "kuala-lumpur::the-park-sky-residence",
         "kuala-lumpur::solaris-dutamas",
@@ -92,6 +93,7 @@
         "kuala-lumpur::oug-parklane",
         "kuala-lumpur::twin-arkz",
         "kuala-lumpur::united-point-residensi-berpadu",
+        "kuala-lumpur::lakeville-residence",
         "selangor::metropolitan-square",
         "kuala-lumpur::residensi-bintang",
         "kuala-lumpur::kiara-residence-2-residensi-kiara-jalil-2",
@@ -100,8 +102,7 @@
         "kuala-lumpur::kl-traders-square",
         "kuala-lumpur::lavile-kuala-lumpur",
         "kuala-lumpur::the-park-2",
-        "kuala-lumpur::the-era-duta-north",
-        "selangor::h2o-residences"
+        "kuala-lumpur::the-era-duta-north"
       ]
     },
     "reference": {
@@ -122,8 +123,8 @@
       "status_counts": {}
     },
     "blocking_reasons": [
-      "acquisition coverage 10/154 areas complete (capped=34, failed=12, in_progress=0, blank=0, not_started=98)",
-      "rental search coverage 905/1248 projects have a successful fresh search",
+      "acquisition coverage 10/154 areas complete (capped=33, failed=12, in_progress=1, blank=0, not_started=98)",
+      "rental search coverage 910/1256 projects have a successful fresh search",
       "dedicated reference coverage 0/154 areas complete (capped=0, failed=0, in_progress=0, blank=0, not_started=154)"
     ]
   },
@@ -131,50 +132,50 @@
     "status": "STALE_SALE_SNAPSHOT",
     "sale_fresh": false,
     "rent_fresh": true,
-    "sale_watermark": "2026-12-16T17:16:48Z",
+    "sale_watermark": "2026-12-19T14:59:31Z",
     "rent_watermark": "2026-12-17T03:13:37Z",
-    "sale_oldest_observation": "2026-05-18 16:16:29",
+    "sale_oldest_observation": "2026-05-19 17:40:53",
     "rent_oldest_observation": "2026-12-17T02:54:04Z",
-    "sale_age_days": 212.83679111239582,
-    "rent_age_days": 0.39402497197916664,
+    "sale_age_days": 213.90705523135418,
+    "rent_age_days": 2.5229003345833334,
     "sale_freshness_limit_days": 30.0,
     "rent_freshness_limit_days": 30.0,
     "sale_freshness": {
       "fresh": false,
       "basis": "ALL_SNAPSHOT_OBSERVATIONS_WITHIN_AGE_LIMIT",
-      "observation_count": 30029,
-      "snapshot_rows": 30029,
-      "fresh_observation_count": 4591,
-      "stale_observation_count": 25438,
+      "observation_count": 30178,
+      "snapshot_rows": 30178,
+      "fresh_observation_count": 4932,
+      "stale_observation_count": 25246,
       "missing_timestamp_count": 0,
       "invalid_timestamp_count": 0,
-      "oldest_observation": "2026-05-18 16:16:29",
-      "newest_observation": "2026-12-16T17:16:48Z",
-      "oldest_age_days": 212.83679111239582,
-      "newest_age_days": 0.7949038986226852,
+      "oldest_observation": "2026-05-19 17:40:53",
+      "newest_observation": "2026-12-19T14:59:31Z",
+      "oldest_age_days": 213.90705523135418,
+      "newest_age_days": 0.019114107708333335,
       "freshness_limit_days": 30.0
     },
     "rent_freshness": {
       "fresh": true,
       "basis": "ALL_SNAPSHOT_OBSERVATIONS_WITHIN_AGE_LIMIT",
       "observation_count": 841,
-      "snapshot_rows": 30029,
+      "snapshot_rows": 30178,
       "fresh_observation_count": 841,
       "stale_observation_count": 0,
-      "missing_timestamp_count": 29188,
+      "missing_timestamp_count": 29337,
       "invalid_timestamp_count": 0,
       "oldest_observation": "2026-12-17T02:54:04Z",
       "newest_observation": "2026-12-17T03:13:37Z",
-      "oldest_age_days": 0.39402497197916664,
-      "newest_age_days": 0.38044855561342594,
+      "oldest_age_days": 2.5229003345833334,
+      "newest_age_days": 2.5093237898726852,
       "freshness_limit_days": 30.0
     },
     "rental_search_coverage": {
       "complete": false,
       "basis": "FRESH_SUCCESSFUL_RENTAL_SEARCH",
-      "intended_projects": 1248,
-      "covered_projects": 905,
-      "uncovered_projects": 343,
+      "intended_projects": 1256,
+      "covered_projects": 910,
+      "uncovered_projects": 346,
       "uncovered_examples": [
         "kuala-lumpur::ayanna-resort-residences",
         "kuala-lumpur::bloomsvale-menara-vista-petaling",
@@ -201,9 +202,9 @@
     "compatible_rental_evidence": {
       "sufficient": false,
       "basis": "FRESH_SUPPORTED_RENTAL_EVIDENCE_PER_INTENDED_PROJECT",
-      "intended_projects": 1248,
+      "intended_projects": 1256,
       "covered_projects": 17,
-      "uncovered_projects": 1231,
+      "uncovered_projects": 1239,
       "uncovered_examples": [
         "kuala-lumpur::the-park-sky-residence",
         "kuala-lumpur::solaris-dutamas",
@@ -215,6 +216,7 @@
         "kuala-lumpur::oug-parklane",
         "kuala-lumpur::twin-arkz",
         "kuala-lumpur::united-point-residensi-berpadu",
+        "kuala-lumpur::lakeville-residence",
         "selangor::metropolitan-square",
         "kuala-lumpur::residensi-bintang",
         "kuala-lumpur::kiara-residence-2-residensi-kiara-jalil-2",
@@ -223,11 +225,10 @@
         "kuala-lumpur::kl-traders-square",
         "kuala-lumpur::lavile-kuala-lumpur",
         "kuala-lumpur::the-park-2",
-        "kuala-lumpur::the-era-duta-north",
-        "selangor::h2o-residences"
+        "kuala-lumpur::the-era-duta-north"
       ],
       "status": "INSUFFICIENT",
-      "sale_rows_total": 30029,
+      "sale_rows_total": 30178,
       "sale_rows_with_compatible_rent_evidence": 841,
       "rent_estimate_eligible_rows": 752
     },
@@ -244,7 +245,7 @@
   "qualification": {
     "configured_areas": 154,
     "areas_with_sale_data": 65,
-    "sale_observations_total": 30029,
+    "sale_observations_total": 30178,
     "financial_scored_properties": 752,
     "investment_data_eligible_properties": 64,
     "default_shortlist_qualified_properties": 0,
@@ -299,12 +300,12 @@
   },
   "sale_freshness": {
     "raw_observation_age_days_distribution": {
-      "0-7d": 4591,
-      "181-365d": 25438
+      "0-7d": 4932,
+      "181-365d": 25246
     },
-    "raw_observation_count": 30029,
-    "fresh_data_integrity_valid_sale_observations": 4305,
-    "fresh_data_integrity_valid_sale_units": 4255,
+    "raw_observation_count": 30178,
+    "fresh_data_integrity_valid_sale_observations": 4630,
+    "fresh_data_integrity_valid_sale_units": 4580,
     "freshness_limit_days": 30.0
   },
   "rental_freshness": {
@@ -332,35 +333,35 @@
     "supported_with_unrestricted_coverage": 6231,
     "verdicts": {
       "CONTRADICTORY": 445,
-      "INDICATIVE": 325,
-      "INSUFFICIENT": 14535,
-      "SUPPORTED": 14724
+      "INDICATIVE": 308,
+      "INSUFFICIENT": 14413,
+      "SUPPORTED": 15012
     },
     "source_population_breakdown": {
-      "rows": 30029,
+      "rows": 30178,
       "verdicts": {
         "CONTRADICTORY": 445,
-        "INDICATIVE": 325,
-        "INSUFFICIENT": 14535,
-        "SUPPORTED": 14724
+        "INDICATIVE": 308,
+        "INSUFFICIENT": 14413,
+        "SUPPORTED": 15012
       },
       "subject_source_population": {
-        "ACQUISITION_BUDGET_FILTERED_ONLY": 10429,
-        "MIXED_DEDICATED_AND_ACQUISITION": 8036,
-        "NONE": 11564
+        "ACQUISITION_BUDGET_FILTERED_ONLY": 10653,
+        "MIXED_DEDICATED_AND_ACQUISITION": 7971,
+        "NONE": 11554
       },
-      "supported_rows": 14724,
+      "supported_rows": 15012,
       "supported_by_source_population": {
-        "ACQUISITION_BUDGET_FILTERED_ONLY": 8493,
-        "MIXED_DEDICATED_AND_ACQUISITION": 6231
+        "ACQUISITION_BUDGET_FILTERED_ONLY": 8763,
+        "MIXED_DEDICATED_AND_ACQUISITION": 6249
       },
-      "supported_distinct_comparable_ids": 4438,
-      "supported_with_unrestricted_reference_coverage": 6231,
-      "dedicated_unrestricted_reference_observations_in_rows": 39921,
+      "supported_distinct_comparable_ids": 4756,
+      "supported_with_unrestricted_reference_coverage": 6249,
+      "dedicated_unrestricted_reference_observations_in_rows": 39779,
       "transaction_reference_observations_in_rows": 0,
-      "acquisition_reference_observations_in_rows": 3627683,
+      "acquisition_reference_observations_in_rows": 3935252,
       "historical_reference_observations_in_rows": 0,
-      "supported_with_acquisition_budget_filtered_only": 8493,
+      "supported_with_acquisition_budget_filtered_only": 8763,
       "supported_with_material_low_anomaly_flag": 9
     }
   },
@@ -392,10 +393,10 @@
     "annual_rent_identity_mismatch_count": 0
   },
   "remaining_evidence_gaps": {
-    "research_queue_rows": 4308,
-    "segments_below_min_compatible_rental_coverage": 4266,
-    "segments_below_mandatory_matched_detail_coverage": 4307,
-    "segments_with_unrestricted_reference_gap": 3972,
+    "research_queue_rows": 4324,
+    "segments_below_min_compatible_rental_coverage": 4282,
+    "segments_below_mandatory_matched_detail_coverage": 4323,
+    "segments_with_unrestricted_reference_gap": 3990,
     "targeted_plan_rows": 20,
     "targeted_plan_request_shape": {
       "rental": 0,
@@ -466,7 +467,8 @@
     "browser_fetcher_canary_http_status": 200,
     "browser_attempt_http_403_responses": 3,
     "browser_attempt_outcome": "ACCESS_RESTRICTED",
-    "test_count": 316
+    "test_count": 316,
+    "latest_recovery_attempt": "ACCESS_RESTRICTED; 51 requests (47 2xx, 4 x403); 1 area completed, 149 new sale rows"
   },
   "final_outcome": "ACCESS_RESTRICTED",
   "final_release_status": "FULL_REFRESH_PARTIAL",
@@ -562,5 +564,83 @@
     "action_taken": "Stopped after one request; no collection was started and no further request was made.",
     "release_status": "FULL_REFRESH_PARTIAL",
     "checkpoint_generation": "20261216T170148Z-acquisition-1774c717"
+  },
+  "recovery_attempt_20261219": {
+    "checked_at_utc": "2026-12-19T14:54:09Z",
+    "triggered_by": "operator asked to try the old checkpoint (318c2ed1a94cfa5e56eb5520c4c6ca1678a7c163) in another folder and see whether scraping works",
+    "old_checkpoint_probe": {
+      "commit": "318c2ed1a94cfa5e56eb5520c4c6ca1678a7c163",
+      "isolated_worktree": "/tmp/ry_old_318c2ed",
+      "url_kind": "old build_sale_url keyword path (_freetextDisplay=Cheras, minPrice/maxPrice present)",
+      "http_status": 200,
+      "response_bytes": 1639328,
+      "has_next_data": true,
+      "seconds": 1.4,
+      "note": "Old URL responds again. It still does not actually apply the intended area filter via freetext, so this is not valid coverage evidence."
+    },
+    "current_url_probe": {
+      "http_status": 200,
+      "response_bytes": 1249318,
+      "has_next_data": true,
+      "seconds": 1.0,
+      "note": "Current freetext URL also responded after the old-path probe."
+    },
+    "resumed_attempt": {
+      "started_at": "2026-12-19T22:54:47+08:00",
+      "driver": "backend/full_market_resume_run.py (cloudscraper, 5s sale delay, max_keyword_pages=500, reference_max_pages=1000)",
+      "request_budget_max": 20000,
+      "requests": 51,
+      "successes_2xx_3xx": 47,
+      "http_403_responses": 4,
+      "breaker_tripped_at": "2026-12-19T14:59:57Z",
+      "discovery": {
+        "requests": 20,
+        "successes": 19,
+        "districts_extracted": 63,
+        "district_codes_matched": 48,
+        "keyword_fallback": 106
+      },
+      "progress_before_block": {
+        "areas_completed": [
+          "Bandar Menjalara"
+        ],
+        "listings_parsed": 149,
+        "sale_rows_after": 30178,
+        "note": "Bandar Menjalara completed 10/10 pages (187 parsed; 186 stale purged). Batu Caves was restarted from page 1 after its stored search parameters no longer matched, reached page 20, then returned HTTP 403 and stopped."
+      },
+      "by_phase": {
+        "district_discovery": {
+          "requests": 20,
+          "successes": 19
+        },
+        "sale_acquisition": {
+          "requests": 31,
+          "successes": 28
+        },
+        "rent_refresh": {
+          "requests": 0,
+          "successes": 0
+        },
+        "detail_verification": {
+          "requests": 0,
+          "successes": 0
+        }
+      },
+      "outcome": "ACCESS_RESTRICTED",
+      "release_status": "FULL_REFRESH_PARTIAL",
+      "run_id": "20261219T150003Z-fbd06b24",
+      "evidence_coverage": "STALE_SALE_SNAPSHOT",
+      "qualifying_history_observation": false,
+      "state_after": {
+        "acquisition_complete_areas": 10,
+        "acquisition_capped_areas": 33,
+        "acquisition_failed_areas": 12,
+        "acquisition_in_progress_areas": 1,
+        "acquisition_missing_areas": 98,
+        "rental_search_coverage": 910,
+        "rental_search_intended": 1256
+      },
+      "notes": "After the 3x403 breaker trip no further portal request was made. The run only continued its normal offline rescore/export."
+    }
   }
 }

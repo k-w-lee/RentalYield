@@ -116,5 +116,83 @@
     "action_taken": "Stopped after one request; no collection was started and no further request was made.",
     "release_status": "FULL_REFRESH_PARTIAL",
     "checkpoint_generation": "20261216T170148Z-acquisition-1774c717"
+  },
+  "recovery_attempt_20261219": {
+    "checked_at_utc": "2026-12-19T14:54:09Z",
+    "triggered_by": "operator asked to try the old checkpoint (318c2ed1a94cfa5e56eb5520c4c6ca1678a7c163) in another folder and see whether scraping works",
+    "old_checkpoint_probe": {
+      "commit": "318c2ed1a94cfa5e56eb5520c4c6ca1678a7c163",
+      "isolated_worktree": "/tmp/ry_old_318c2ed",
+      "url_kind": "old build_sale_url keyword path (_freetextDisplay=Cheras, minPrice/maxPrice present)",
+      "http_status": 200,
+      "response_bytes": 1639328,
+      "has_next_data": true,
+      "seconds": 1.4,
+      "note": "Old URL responds again. It still does not actually apply the intended area filter via freetext, so this is not valid coverage evidence."
+    },
+    "current_url_probe": {
+      "http_status": 200,
+      "response_bytes": 1249318,
+      "has_next_data": true,
+      "seconds": 1.0,
+      "note": "Current freetext URL also responded after the old-path probe."
+    },
+    "resumed_attempt": {
+      "started_at": "2026-12-19T22:54:47+08:00",
+      "driver": "backend/full_market_resume_run.py (cloudscraper, 5s sale delay, max_keyword_pages=500, reference_max_pages=1000)",
+      "request_budget_max": 20000,
+      "requests": 51,
+      "successes_2xx_3xx": 47,
+      "http_403_responses": 4,
+      "breaker_tripped_at": "2026-12-19T14:59:57Z",
+      "discovery": {
+        "requests": 20,
+        "successes": 19,
+        "districts_extracted": 63,
+        "district_codes_matched": 48,
+        "keyword_fallback": 106
+      },
+      "progress_before_block": {
+        "areas_completed": [
+          "Bandar Menjalara"
+        ],
+        "listings_parsed": 149,
+        "sale_rows_after": 30178,
+        "note": "Bandar Menjalara completed 10/10 pages (187 parsed; 186 stale purged). Batu Caves was restarted from page 1 after its stored search parameters no longer matched, reached page 20, then returned HTTP 403 and stopped."
+      },
+      "by_phase": {
+        "district_discovery": {
+          "requests": 20,
+          "successes": 19
+        },
+        "sale_acquisition": {
+          "requests": 31,
+          "successes": 28
+        },
+        "rent_refresh": {
+          "requests": 0,
+          "successes": 0
+        },
+        "detail_verification": {
+          "requests": 0,
+          "successes": 0
+        }
+      },
+      "outcome": "ACCESS_RESTRICTED",
+      "release_status": "FULL_REFRESH_PARTIAL",
+      "run_id": "20261219T150003Z-fbd06b24",
+      "evidence_coverage": "STALE_SALE_SNAPSHOT",
+      "qualifying_history_observation": false,
+      "state_after": {
+        "acquisition_complete_areas": 10,
+        "acquisition_capped_areas": 33,
+        "acquisition_failed_areas": 12,
+        "acquisition_in_progress_areas": 1,
+        "acquisition_missing_areas": 98,
+        "rental_search_coverage": 910,
+        "rental_search_intended": 1256
+      },
+      "notes": "After the 3x403 breaker trip no further portal request was made. The run only continued its normal offline rescore/export."
+    }
   }
 }

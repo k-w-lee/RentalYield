@@ -3,10 +3,10 @@
 **Date:** 2026-12-17 (Asia/Kuala_Lumpur)  
 **Reviewed baseline commit:** `24742ff00af0f1730fd6c82361b3164b12d8a1fd`  
 **Final release status:** `FULL_REFRESH_PARTIAL`  
-**Portal outcome:** `ACCESS_RESTRICTED` (still restricted after two follow-up attempts)  
-**Latest run:** `20261217T120430Z-4b1592d1` (browser attempt; no new collection; `STALE_SALE_SNAPSHOT`)  
-**Previous offline rescore:** `20261217T044348Z-4911277c` (`RESCORE_ONLY`, `CALCULATION_ONLY`; generated `2026-12-17T04:57:40Z`)  
-**Qualifying history observations:** **0** (21 runs total; 0 `qualifying_history_observation=1`; 0 `is_new_observation=1`)  
+**Portal outcome:** `ACCESS_RESTRICTED` (access flickered on 2026-12-19 then blocked again after 20 pages)  
+**Latest run:** `20261219T150003Z-fbd06b24` (`FULL_REFRESH` attempt; 1 new complete area; `STALE_SALE_SNAPSHOT`; generated `2026-12-19T15:31:40Z`)  
+**Previous offline rescore:** `20261217T044348Z-4911277c` (`RESCORE_ONLY`, `CALCULATION_ONLY`)  
+**Qualifying history observations:** **0** (22 runs total; 0 `qualifying_history_observation=1`; 0 `is_new_observation=1`)  
 **Financial invariant failures:** **0 / 752** scored rows  
 **Test suite:** **316 tests, OK** (306-test v3.1.4 baseline preserved; 10 new regression tests)
 
@@ -269,6 +269,34 @@ acquisition checkpoint remains unchanged and the outcome is still
 **`ACCESS_RESTRICTED` / `FULL_REFRESH_PARTIAL`**. The record is
 `output/v315_access_probe_20261219.json` (also copied into
 `output/v315_portal_access.json`).
+
+### 5.4 Old-checkpoint probe and short access window (2026-12-19)
+
+The operator asked whether the old checkpoint `318c2ed…` would scrape. I
+created an isolated worktree at `/tmp/ry_old_318c2ed` (production databases
+untouched) and sent one request through its old URL builder: **HTTP 200**,
+1,639,328 bytes with `__NEXT_DATA__`. The current freetext URL then also
+returned HTTP 200. This was a real recovery of access after the 50-hour gap.
+
+I immediately resumed the current checkpoint with the normal cloudscraper
+driver, a 5-second sale delay, 20,000 explicit request budget and the required
+keyword/reference page-cap overrides (500 / 1000). Discovery made 20 requests
+(19 successful; one transient 403 followed by success). **Bandar Menjalara**
+completed 10/10 pages (187 parsed; 186 stale listings purged), taking the sale
+table to **30,178** rows. **Batu Caves** restarted from page 1 because the new
+discovery gave it a different search parameter hash; it reached page 20, then
+received three consecutive HTTP 403 responses. The breaker tripped at
+`2026-12-19T14:59:57Z`: 51 requests (47 2xx, 4 x403), no rent/reference/detail
+request after the trip. This is only ~20 successful sale pages in this window
+before the portal blocked again.
+
+The old `318c2ed` URL uses `_freetextDisplay` and is not actually area-filtered;
+its HTTP 200 does not make its data collection valid, and its code is not used
+for the resumed run. After this attempt: **10/154 complete, 33 capped, 1 in
+progress, 12 failed, 98 not started; 30,178 sale rows; rental search 910/1,256;
+0/154 reference**. The outcome remains **`ACCESS_RESTRICTED`** and
+**`FULL_REFRESH_PARTIAL`**. The full record is
+`output/v315_recovery_attempt_20261219.json`.
 
 When permitted access is obtained, resume the existing checkpoint
 `20261216T170148Z-acquisition-1774c717` (scope `max_areas=all`), continue the
