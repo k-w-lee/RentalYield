@@ -1,0 +1,14 @@
+{
+  "checked_at": "2026-12-19T14:46:12Z",
+  "triggered_by": "operator instruction to try the full market scrape after a ~50 hour cooldown",
+  "method": "headful Chrome via BrowserFetcher (same single bounded browser probe URL)",
+  "requests": 1,
+  "http_status": 403,
+  "response_bytes": 46237,
+  "has_next_data": false,
+  "outcome": "ACCESS_RESTRICTED",
+  "cooldown_hours_since_last_attempt": 50.7,
+  "action_taken": "Stopped after one request; no collection was started and no further request was made.",
+  "release_status": "FULL_REFRESH_PARTIAL",
+  "checkpoint_generation": "20261216T170148Z-acquisition-1774c717"
+}

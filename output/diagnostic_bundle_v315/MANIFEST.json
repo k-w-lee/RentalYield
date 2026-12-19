@@ -3,8 +3,8 @@
   "run_id": "20261217T044348Z-4911277c",
   "files": {
     "METRICS.json": {
-      "bytes": 20536,
-      "sha256": "70f02430abb31551938dc7d089338c1e0c09cf28e71ef9491078f3109e52591f"
+      "bytes": 21212,
+      "sha256": "73c4364d57b79baefd6f05a282292846399d7521899980161a1bca3ea607360a"
     },
     "README.md": {
       "bytes": 3458,
@@ -13,6 +13,10 @@
     "access_probe.json": {
       "bytes": 1037,
       "sha256": "c5bcabd7e71d882afc63549184ada4e4764160010edfba0fe0de0995234c18ca"
+    },
+    "access_probe_20261219.json": {
+      "bytes": 620,
+      "sha256": "a9e3682413fb663b79e162db15190a790a962804869c408db953e2f8d609180c"
     },
     "browser_attempt.json": {
       "bytes": 2171,
@@ -23,12 +27,12 @@
       "sha256": "993307270fe3a038d13634aadae31108d411164d635286c38e5740ff6f723e5f"
     },
     "portal_access.json": {
-      "bytes": 4356,
-      "sha256": "b539322a39640fe4144d6b4ec0af61442fe3ad733686139f7d4f5f4cb9de6cbb"
+      "bytes": 5032,
+      "sha256": "06c487947956bd3b9ab99fb7041db9d721b5d58ea6fff4174ccbf296eb5650fd"
     },
     "production_refresh_report.md": {
-      "bytes": 17609,
-      "sha256": "e591c32adce857852bf689b7971a020978081c19a8e833f7ce87f951acdffacd"
+      "bytes": 18263,
+      "sha256": "b20bb139508dc274da4e7b0a0e3bd1f173c1a0e3b83710eb0c081a3ba5bf55ac"
     },
     "production_test_results.txt": {
       "bytes": 5830,

@@ -258,6 +258,18 @@ returned response, including HTTP 403, was counted as a success). The browser
 attempt metadata was corrected in place to **3 requests, 0 successful**; the
 portal breaker snapshot records **3 responses, 3 blocked**.
 
+### 5.3 Post-cooldown retry (2026-12-19)
+
+After a ~50-hour period with no portal requests, the operator asked to try the
+full market scrape again at `2026-12-19T14:45Z`. A single bounded headful-Chrome
+probe of the same sale search URL returned **HTTP 403** again (46,237 response
+bytes, no `__NEXT_DATA__`). Only **1 request** was sent; collection was not
+started, no database was modified, and no further request was made. The
+acquisition checkpoint remains unchanged and the outcome is still
+**`ACCESS_RESTRICTED` / `FULL_REFRESH_PARTIAL`**. The record is
+`output/v315_access_probe_20261219.json` (also copied into
+`output/v315_portal_access.json`).
+
 When permitted access is obtained, resume the existing checkpoint
 `20261216T170148Z-acquisition-1774c717` (scope `max_areas=all`), continue the
 remaining acquisition areas with explicit bounded request budgets, run
